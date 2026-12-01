@@ -906,7 +906,9 @@ begin
       start := 0;
       pa := pointer(a);
       pb := pointer(b);
-      while pa[start] = pb[start] do
+      while (start < length(a)) and
+            (start < length(b)) and
+            (pa[start] = pb[start]) do
         inc(start);
       dec(start, 20);
       if start < 50 then
@@ -1155,20 +1157,31 @@ end;
 
 procedure TSynTestCase.Run(const OnTask: TNotifyEvent; Sender: TObject;
   const TaskName: RawUtf8; Threaded, NotifyTask, ForcedThreaded: boolean);
+var
+  start: int64;
+  log: ISynLog;
 begin
   if NotifyTask or
      ((not fOwner.fMultiThread) and
       (not ForcedThreaded)) or
      not Threaded then
+  begin
     NotifyProgress([TaskName]);
+    NotifyTask := true;
+  end;
   if not Assigned(OnTask) then
     exit;
   if ((not fOwner.fMultiThread) or // avoid timeout e.g. on slow VMs
       (not Threaded)) and
      not ForcedThreaded then
   begin
-    fOwner.DoLog(sllDebug, 'Run [%]', [TaskName]);
+    TSynLogTestLog.EnterLocal(log, 'Run [%] direct', [TaskName], self);
+    if NotifyTask then
+      QueryPerformanceMicroSeconds(start);
     OnTask(Sender); // run in main thread
+    if NotifyTask then
+      NotifyProgress([MicroSecFrom(start)]);
+    log := nil;
   end
   else
   begin
@@ -1550,7 +1563,7 @@ var
   log: IUnknown;
 begin
   result := true;
-  if Executable.Command.Option('multithread')
+  if Executable.Command.Option('multithrea&d')
      {$ifdef OSWINDOWS} and not (wsFavorFewThreads in WindowsSpecs) {$endif} then
     fMultiThread := SystemInfo.dwNumberOfProcessors > 2; // enabled with 3 cores
   if Executable.Command.Option('&methods') then
@@ -1857,7 +1870,7 @@ begin
     'list all class name(s) as expected by --test');
   Executable.Command.Option('&methods',
     'list all method name(s) of #class as specified to --test');
-  Executable.Command.Option('multithread',
+  Executable.Command.Option('multithrea&d',
     'parallelize tests execution on multi-core CPU');
   if Executable.Command.Option('&verbose',
        'run logs in verbose mode: enabled only with --test') and

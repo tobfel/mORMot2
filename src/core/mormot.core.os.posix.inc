@@ -1834,6 +1834,13 @@ begin
             (PosixRename(aOld, aNew) >= 0);
 end;
 
+function ReplaceFile(const aOld, aNew: TFileName): boolean;
+begin
+  result := (aOld <> '') and
+            (aNew <> '') and
+            (PosixRename(aOld, aNew) >= 0);
+end;
+
 function RemoveDir(const aDirName: TFileName): boolean;
 begin
   result := (aDirName <> '') and
@@ -2788,6 +2795,8 @@ end;
 
 procedure LinuxEventFDWrite(fd: integer; count: QWord);
 begin
+  if fd > 0 then
+    FpWrite(fd, @count, SizeOf(count)); // minimal implementation
 end;
 
 function LinuxEventFDWait(fd: integer; ms: integer): boolean;
@@ -3245,9 +3254,12 @@ begin
   {$endif CPUINTEL}
   PCardinal(@info)^ := SMB_FLAGS; // mark as retrieved from cache
   info.Data := StringFromFile(SMB_CACHE); // cache is better than PosixInject
-  if (info.Data <> '') and
-     (CompressSynLZ(info.Data, {compress=}false) = '') then
-    info.Data := ''; // tampered file
+  if info.Data <> '' then
+    try
+     CompressSynLZ(info.Data, {compress=}false);
+    except
+      info.Data := ''; // tampered file
+    end;
   if info.Data = '' then
     if Assigned(PosixInject.GetSmbiosData) then
     begin
@@ -5143,7 +5155,16 @@ end;
 
 procedure SigPipeIntercept;
 begin
-  // do nothing by now
+  if fSigPipeDisabled in _F1 then
+    exit; // quickly return if already done
+  OSSafe.Lock;
+  try
+    if not (fSigPipeDisabled in _F1) and
+       (fpsigignore(SIGPIPE) = 0) then
+      include(_F1, fSigPipeDisabled); // set once AFTER disabling it
+  finally
+    OSSafe.UnLock;
+  end;
 end;
 
 {$endif FPC}

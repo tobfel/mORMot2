@@ -9299,10 +9299,10 @@ begin
       if result.VCount = 0 then
         SetLength(result.VValue, n); // prepare for maximum capacity
       result.AddItem(PVariant(dv)^);
+      dec(aLimit);
+      if aLimit = 0 then
+        exit;
     end;
-    dec(aLimit);
-    if aLimit = 0 then
-      exit;
     inc(v);
     dec(n);
   until n = 0;

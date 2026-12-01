@@ -117,6 +117,9 @@ const
   /// the minimal possible Code Page (Cyrillic-Asian)
   CP_MIN = 154;
 
+  /// character set of the original IBM PC used e.g. for .zip encoding
+  CP_437 = 437;
+
   /// the RFC 1842 Code Page of HZ-GB2312 simplified Chinese
   CP_HZ = 52936;
 
@@ -549,6 +552,10 @@ type
     class procedure RaiseFmt(caller: TObject; const Fmt: string;
       const Args: array of const);
   end;
+  /// internal exception type to identify e.g. HTTP payload overflows
+  ESizeOverflow = class(ExceptionWithProps);
+  /// internal exception type raised by CompressSynLZ() wrapper function
+  ESynLZ = class(ExceptionWithProps);
 
   /// a parent TObject class with a virtual constructor and RTTI generated
   // for its published properties
@@ -3859,6 +3866,8 @@ type
     /// add one AnsiChar to the internal buffer
     procedure Add(c: AnsiChar); overload;
       {$ifdef HASINLINE}inline;{$endif}
+    /// append some bytes encoded as hexadecimal to the internal buffer
+    procedure AddHex(const hex: RawUtf8);
     /// add one repeated AnsiChar to the internal buffer
     procedure AddChars(c: AnsiChar; n: PtrInt);
     /// append some bytes to the internal buffer
@@ -4223,8 +4232,7 @@ function SynLZcompress1pas(src: PAnsiChar; size: integer; dst: PAnsiChar): integ
 function SynLZdecompress1pas(src: PAnsiChar; size: integer; dst: PAnsiChar): integer;
 
 /// SynLZ decompression algorithm with memory boundaries check
-// - this function is slower, but will allow to uncompress only the start
-// of the content (e.g. to read some metadata header)
+// - only 10% slower but allow partial decompression with no buffer overflow
 // - it will also check for dst buffer overflow and detect invalid input
 // - so will be more secure than other functions, which expect the content to be
 // from a trusted source and verified ahead of time e.g. via a CRC/GMAC
@@ -4250,9 +4258,16 @@ function SynLZdecompress1(src: PAnsiChar; size: integer; dst: PAnsiChar): intege
 /// compress a data content using the SynLZ algorithm
 // - as expected by THttpClientSocket/THttpServerGeneric.RegisterCompress
 // - will return 'synlz' as ACCEPT-ENCODING: header parameter
-// - will store a hash of both compressed and uncompressed stream: if the
-// data is corrupted during transmission, will instantly return ''
-function CompressSynLZ(var Data: RawByteString; Compress: boolean): RawUtf8;
+// - will store a Hash32() of both compressed and uncompressed stream: if the
+// data is corrupted during transmission, will raise an exception
+function CompressSynLZ(var Data: RawByteString; Compress: boolean;
+  MaxSize: PtrUInt = 0): RawUtf8;
+
+/// compress a data content for trusted in-process with no hash
+function SynLZComp(const Source: RawByteString): RawByteString;
+
+/// compress a data content from trusted in-process with no hash nor checks
+function SynLZDecomp(const Source: RawByteString): RawByteString;
 
 /// return the Hash32() 32-bit CRC of CompressSynLZ() uncompressed data
 // - will first check the CRC of the supplied compressed Data
@@ -12556,39 +12571,79 @@ begin
   result := SynLZdecompress1partialsub(ctx); // returns bytes written in dst[]
 end;
 
-function CompressSynLZ(var Data: RawByteString; Compress: boolean): RawUtf8;
+function SynLZComp(const Source: RawByteString): RawByteString;
 var
-  datalen, len: integer;
-  p: PAnsiChar;
-  tmp: TSynTempBuffer;
+  s: PAnsiChar;
+  l: PtrInt;
+  tmp: TSynTempBuffer; // won't over-allocate
 begin
-  datalen := length(Data);
-  if datalen <> 0 then // '' is compressed and uncompressed to ''
+  FastAssignNew(result);
+  s := pointer(Source);
+  if s = nil then
+    exit;
+  l := PStrLen(s - _STRLEN)^;
+  tmp.Init(SynLZcompressdestlen(l));
+  FastSetRawByteString(result, tmp.buf, SynLZcompress1(s, l, tmp.buf));
+  tmp.Done;
+end;
+
+function SynLZDecomp(const Source: RawByteString): RawByteString;
+var
+  s: PAnsiChar;
+begin
+  s := pointer(Source);
+  if s = nil then
+    FastAssignNew(result)
+  else
+    SynLZdecompress1(s, PStrLen(s - _STRLEN)^,
+      FastNewRawByteString(result, SynLZdecompressdestlen(s)));
+end;
+
+function CompressSynLZ(var Data: RawByteString; Compress: boolean;
+  MaxSize: PtrUInt): RawUtf8;
+var
+  slen, dlen: integer;
+  s, d: PAnsiChar;
+begin
+  s := pointer(Data);
+  if s <> nil then // '' is compressed and uncompressed to ''
+  begin
+    slen := PStrLen(s - _STRLEN)^;
     if Compress then
     begin
-      len := SynLZcompressdestlen(datalen) + 8;
-      p := tmp.Init(len);
-      PCardinal(p)^ := Hash32(pointer(Data), datalen);
-      len := SynLZcompress1(pointer(Data), datalen, p + 8);
-      PCardinal(p + 4)^ := Hash32(pointer(p + 8), len);
-      FastSetRawByteString(Data, p, len + 8);
-      {%H-}tmp.Done;
+      d := FastNewString(SynLZcompressdestlen(slen) + 8); // pre-allocate max
+      PCardinal(d)^ := Hash32(pointer(s), slen);
+      dlen := SynLZcompress1(s, slen, d + 8);
+      PCardinal(d + 4)^ := Hash32(pointer(d + 8), dlen);
+      inc(dlen, 8);
+      PStrLen(d - _STRLEN)^ := dlen; // in-place truncate to eventual length
+      PCardinal(d + dlen)^ := 0;
     end
     else
     begin
-      FastAssignNew(result);
-      p := pointer(Data);
-      if (datalen <= 8) or
-         (Hash32(pointer(p + 8), datalen - 8) <> PCardinal(p + 4)^) then
-        exit;
-      len := SynLZdecompressdestlen(p + 8);
-      tmp.Init(len);
-      if (len = 0) or
-         ((SynLZDecompress1(p + 8, datalen - 8, tmp.buf) = len) and
-          (Hash32(tmp.buf, len) = PCardinal(p)^)) then
-        FastSetRawByteString(Data, tmp.buf, len);
-      {%H-}tmp.Done;
+      d := s + 8;
+      dec(slen, 8);
+      if (slen < 2) or
+         (((PWord(d)^ and $8000) <> 0) and
+          (slen < 4)) or
+         (Hash32(pointer(d), slen) <> PCardinal(s + 4)^) then
+        raise ESynLZ.Create('CompressSynLZ: invalid input');
+      dlen := SynLZdecompressdestlen(d);
+      if dlen <= 0 then
+        raise ESynLZ.Create('CompressSynLZ: void input');
+      if (MaxSize <> 0) and
+         (PtrUInt(dlen) > MaxSize) then
+        raise ESizeOverflow.Create('CompressSynLZ');
+      d := FastNewString(dlen);
+      if (SynLZdecompress1partial(s + 8, slen, d, dlen) <> dlen) or // safe
+         (Hash32(pointer(d), dlen) <> PCardinal(s)^) then
+      begin
+        FreeMem(d - _STRRECSIZE); // no memory leak
+        raise ESynLZ.Create('CompressSynLZ: invalid output');
+      end;
     end;
+    FastAssignNew(Data, d);
+  end;
   result := 'synlz';
 end;
 
@@ -12968,6 +13023,19 @@ procedure TSynTempAdder.AddShort(const s: ShortString);
 begin
   if s[0] <> #0 then
     MoveFast(s[1], Add(ord(s[0]))^, ord(s[0]));
+end;
+
+procedure TSynTempAdder.AddHex(const hex: RawUtf8);
+var
+  n: PtrInt;
+  p: pointer;
+begin
+  n := length(hex);
+  if (n = 0) or
+     ((n and 1) <> 0) then
+    exit;
+  p := Prepare(n shr 1);
+  inc(Store.added, (ParseHex(pointer(hex), p, n) - pointer(hex)) shr 1);
 end;
 
 procedure TSynTempAdder.AddDirect(c: AnsiChar);

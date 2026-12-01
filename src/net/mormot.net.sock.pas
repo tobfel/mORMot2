@@ -1407,6 +1407,7 @@ type
   TPollAbstract = class
   protected
     fCount: integer;
+    fTerminated: boolean;
   public
     /// track status modifications on one specified TSocket
     // - you can specify which events are monitored - pseError and pseClosed
@@ -1416,8 +1417,11 @@ type
     // - similar to epoll's EPOLL_CTL_ADD control interface
     function Subscribe(socket: TNetSocket; events: TPollSocketEvents;
       tag: TPollSocketTag): boolean; virtual; abstract;
-    /// should finalize this processing before shutdown
+    /// should finalize this processing before shutdown and set Terminated=true
     procedure Terminate; virtual;
+    /// boolean flag set by the Terminate method
+    property Terminated: boolean
+      read fTerminated;
   published
     /// how many TSocket instances are currently tracked
     property Count: integer
@@ -1508,7 +1512,6 @@ type
     fPending: TPollSocketResults;
     fPendingIndex: PtrInt;
     fPollIndex: integer;
-    fTerminated: boolean;
     fUnsubscribeShutdownSocket: boolean;
     fPollClass: TPollSocketClass;
     fOnLog: TSynLogProc;
@@ -1603,9 +1606,6 @@ type
     property OnGetOneIdle: TOnPollSocketsIdle
       read fOnGetOneIdle write fOnGetOneIdle;
   published
-    /// is set to true by the Terminate method
-    property Terminated: boolean
-      read fTerminated;
     /// the index of the last notified event in the internal queue
     property PendingIndex: PtrInt
       read fPendingIndex;
@@ -1765,8 +1765,12 @@ type
     // - for wieAccept, call then GetNextAccept() and PrepareNext()
     // - for wieConnect, start using the socket, e.g. with wieRecv/wieSend events
     // - for wieCustom*, it depends on your own custom logic
+    // - every non-nil result owns an active reference until FinishNext()
     function GetNext(timeoutms: cardinal;
       out event: TWinIocpEvent; out bytes: cardinal): PWinIocpSubscription;
+    /// release a non-nil GetNext() result exactly once, in a finally block
+    // - also required for direct Enqueue events, possibly on another IOCP
+    procedure FinishNext(one: PWinIocpSubscription);
     /// retrieve the new socket and remote address after a GetNext(wieAccept)
     function GetNextAccept(one: PWinIocpSubscription;
       out Socket: TNetSocket; out Remote: TNetAddr): boolean;
@@ -5169,6 +5173,7 @@ end;
 
 procedure TPollAbstract.Terminate;
 begin
+  fTerminated := true;
 end;
 
 
@@ -5559,8 +5564,8 @@ begin
         (sub.UnsubscribeCount <> 0))then
       fOnLog(sllTrace, 'PollForPendingEvents sub=% unsub=%',
         [sub.SubscribeCount, sub.UnsubscribeCount], self);
-    // ensure subscribe + unsubscribe pairs are ignored
-    if not fUnsubscribeShutdownSocket then
+    // cancel pending subscribe + unsubscribe pairs before polling
+    if sub.SubscribeCount <> 0 then
       for u := 0 to sub.UnsubscribeCount - 1 do
       begin
         sock := sub.Unsubscribe[u];
@@ -5572,6 +5577,8 @@ begin
                 [pointer(sock)], self);
             sub.Unsubscribe[u] := nil; // mark both no op
             sub.Subscribe[s].socket := nil;
+            if fUnsubscribeShutdownSocket then
+              sock.ShutdownAndClose({rdwr=}false);
             break;
           end;
       end;
@@ -5861,9 +5868,7 @@ procedure TPollSockets.Terminate;
 var
   i: PtrInt;
 begin
-  if self = nil then
-    exit;
-  fTerminated := true;
+  inherited Terminate; // set fTerminated flag
   for i := 0 to high(fPoll) do
     fPoll[i].Terminate;
 end;
@@ -8205,6 +8210,9 @@ function TCrtSocket.SockReceivePending(TimeOutMS: integer;
   loerr: PNetErrorInt): TCrtSocketPending;
 var
   events: TNetEvents;
+  {$ifdef OSWINDOWS}
+  peek: byte;
+  {$endif OSWINDOWS}
 begin
   if loerr <> nil then
     loerr^ := 0;
@@ -8226,7 +8234,7 @@ begin
   else if neRead in events then
     {$ifdef OSWINDOWS}
     // inlined fSock.Available seems safer on Windows
-    case mormot.net.sock.recv(TSocket(fSock), @events, 1, MSG_PEEK) of
+    case mormot.net.sock.recv(TSocket(fSock), @peek, 1, MSG_PEEK) of
       0:
         result := cspSocketClosed;  // WSACONNRESET with recv() returning 0
       1:
@@ -8498,6 +8506,8 @@ begin
     exit;
   if fSock.Accept(client, addr, Async) <> nrOK then
     exit;
+  if Assigned(OnLog) then
+    OnLog(sllTrace, 'AcceptIncoming %', [client], self);
   if ResultClass = nil then
     ResultClass := TCrtSocket;
   result := ResultClass.Create(0);

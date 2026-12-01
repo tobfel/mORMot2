@@ -109,12 +109,14 @@ type
   /// a TStream descendant for uncompressing data into a stream using Zip/Deflate
   // - supports forward only Write() decompression
   TSynZipDecompressor = class(TSynZipStream)
+  protected
+    fMaxSize: QWord;
   public
     /// create a decompression stream, writing the uncompressed data into
     // the specified stream (e.g. a file stream)
     // - only supported formats are szcfRaw and szcfZip (not szcfGZ)
     constructor Create(outStream: TStream;
-      Format: TSynZipCompressorFormat = szcfRaw);
+      Format: TSynZipCompressorFormat = szcfRaw; MaxSize: QWord = 0);
     /// release memory
     destructor Destroy; override;
     /// decompress some data and update the global CRC
@@ -147,8 +149,8 @@ type
     // - on success, return true and fill complen/uncomplen32/crc32c properties
     function Init(gz: PAnsiChar; gzLen: PtrInt; noHCRCcheck: boolean = false): boolean;
     /// uncompress the .gz content into a memory buffer
-    // - warning: won't work as expected if uncomplen32 was truncated to 2^32
-    function ToMem: RawByteString;
+    // - warning: output could be truncated to uncomplen32 32-bit overflow
+    function ToMem(E: ExceptionClass = nil): RawByteString;
     /// uncompress the .gz content into a memory buffer
     // - warning: dest should be at least uncomplen32 in size (works only if
     // was not truncated to 2^32)
@@ -203,6 +205,15 @@ function GZFile(const orig, destgz: TFileName;
 // use during (huge) file compression
 function GZFile(buf: pointer; len: PtrInt; const destgz: TFileName;
   CompressionLevel: integer = Z_USUAL_COMPRESSION): boolean; overload;
+
+{$ifdef LIBDEFLATESTATIC}
+var
+  // libdeflate + AVX is much faster than zlib, but its API expects only buffers
+  // - files or buffers up to 64MB (on 32-bit OS) or 128MB (on 64-bit OS) will
+  // call libdeflate and a temporary memory buffer
+  // - at startup, on a PC with more than 4/8GB of RAM, allow up to 256/512MB
+  LIBDEFLATE_MAXSIZE: Int64 = {$ifdef CPU32} 64 {$else} 128 {$endif} shl 20;
+{$endif LIBDEFLATESTATIC}
 
 
 { ************  .ZIP Archive File Support }
@@ -262,7 +273,7 @@ type
       {$ifdef HASINLINE}inline;{$endif}
   end;
 
-  //// extra file information structure header
+  /// extra file information structure header
   TFileInfoExtra = record
     /// contains the ID of the block, e.g. ZIP64_EXTRA_ID or UNICODEPATH_EXTRA_ID
     id: word;
@@ -271,7 +282,7 @@ type
   end;
   PFileInfoExtra = ^TFileInfoExtra;
 
-  //// extra file information structure, as used in zip64 file format
+  /// extra file information structure, as used in zip64 file format
   // - warning: some fields may be missing on disk - here only if ZIP32_MAXSIZE
   TFileInfoExtra64 = record
     /// contains ZIP64_EXTRA_ID = 0x0001
@@ -288,7 +299,7 @@ type
   end;
   PFileInfoExtra64 = ^TFileInfoExtra64;
 
-  //// extra file information structure, storing UTF-8 path name
+  /// extra file information structure, storing UTF-8 path name
   // - as generated e.g. by the build-in zip on latest Windows 10 Home
   // - see 'Unicode Path Extra Field' in PKware appnote
   TFileInfoExtraName = record
@@ -299,20 +310,21 @@ type
     /// version of this extra field, currently 1
     version: byte;
     /// File Name Field CRC32 Checksum
-    nameCRC32: cardinal;
+    nameCrc32: cardinal;
     /// UTF-8 version of the entry File Name of size bytes length
     utf8Name: AnsiChar;
   end;
   PFileInfoExtraName = ^TFileInfoExtraName;
 
-  //// extra file information structure, as used by WinZip AES encryption
+  /// WinZip AES extra field ($9901), AE-1/2 or AE-3 AES-256-GCM
   // - see https://www.winzip.com/en/support/aes-encryption
+  // - AE-3's extra field is 2 bytes longer (13 bytes) than AE-1/2 (11 bytes)
   TFileInfoExtraAes = record
     /// contains AES_EXTRA_ID = $9901
     id: word;
-    /// block size = 7
+    /// 7 bytes for AE-1/2, 9 for AE-3
     size: word;
-    /// 1 for AE-1 (with crc32), or 2 for AE-2 (crc32 = 0)
+    /// 1=AE-1 (crc32), 2=AE-2 (no crc32), 3=AE-3 (AES-256-GCM)
     version: word;
     /// 'AE' as vendor ID
     vendor: word;
@@ -320,6 +332,9 @@ type
     strength: byte;
     /// the actual compression method, e.g. Z_STORED or Z_DEFLATED
     method: word;
+    /// AE-3 only: PBKDF2 iteration count in units of 10,000 (60 = 600,000)
+    // - won't read this field when size = 7 (AE-1 or AE-2)
+    iterations: word;
   end;
   PFileInfoExtraAes = ^TFileInfoExtraAes;
 
@@ -335,7 +350,7 @@ type
     localsize: PtrInt;
   end;
 
-  //// directory file information structure, as used in .zip file format
+  /// directory file information structure, as used in .zip file format
   // - used at the end of the zip file to recap all entries
   {$ifdef USERECORDWITHMETHODS}
   TFileHeader = record
@@ -371,7 +386,7 @@ type
   end;
   PFileHeader = ^TFileHeader;
 
-  //// internal file information structure, as used in .zip file format
+  /// internal file information structure, as used in .zip file format
   // - used locally inside the file stream, followed by the name and the data
   {$ifdef USERECORDWITHMETHODS}
   TLocalFileHeader = record
@@ -398,7 +413,7 @@ type
   end;
   PLocalFileHeader = ^TLocalFileHeader;
 
-  //// last header structure, as used in .zip file format
+  /// last header structure, as used in .zip file format
   // - those 22 bytes end the file and are used to find the TFileHeader entries
   // - in practice, this is the minimal size of a valid but void .zip file
   TLastHeader = record
@@ -421,7 +436,7 @@ type
   end;
   PLastHeader = ^TLastHeader;
 
-  //// last header structure, as used in zip64 file format
+  /// last header structure, as used in zip64 file format
   // - this header ends the file and is used to find the TFileHeader entries
   TLastHeader64 = record
     /// $06064b50 PK#6#6 = LASTHEADER64_SIGNATURE_INC - 1
@@ -514,15 +529,18 @@ const
 
 type
   /// abstract encryption algorithm of .zip entries, as used by TZipWrite/TZipRead
-  // - both the traditional PKWARE encryption (ZipCrypto) and the WinZip AES
-  // encryption are implemented in the mormot.crypt.zip unit, and registered
-  // into the global ZipCryptClass[] variable
+  // - never instantiate this abstract class
+  // - traditional PKWARE encryption (ZipCrypto) and WinZip AES encryptions
+  // (AE-1, AE-2 and even latest AE-3 with AES-GCM) are implemented in the
+  // mormot.crypt.zip unit, and registered into global ZipCryptClass[] variable
   TZipCrypt = class
   protected
     fHeaderLen, fTrailerLen, fAesStrength: byte;
+    fAesIterations: cardinal;
   public
     /// initialize this encryption instance
-    // - AesStrength is 0 for ZipCrypto, or 1/2/3 for AES-128/AES-192/AES-256
+    // - AesStrength is 0 for ZipCrypto, or 1/2/3 for AES-128/AES-192/AES-256,
+    // or 4 as an internal discriminator for AE-3 AES-256-GCM
     constructor Create(AesStrength: integer); virtual;
     /// initialize the encryption of a new entry
     // - fill HeaderLen bytes into Header, to be written before the data
@@ -537,6 +555,10 @@ type
     // - returns false if Password is incorrect
     function DecryptInit(const Password: RawByteString; const Info: TFileInfo;
       Header: PByteArray): boolean; virtual; abstract;
+    /// restart decryption after an authenticated first pass
+    // - defaults to DecryptInit() for algorithms without a fast reset
+    function DecryptReset(const Password: RawByteString; const Info: TFileInfo;
+      Header: PByteArray): boolean; virtual;
     /// in-place decryption of some entry data
     procedure Decrypt(Data: PByteArray; Len: PtrInt;
       AuthOnly: boolean = false); virtual; abstract;
@@ -549,9 +571,12 @@ type
     /// number of bytes stored after the encrypted data
     property TrailerLen: byte
       read fTrailerLen;
-    /// 0 for ZipCrypto, or 1/2/3 for AES-128/AES-192/AES-256
+    /// 0 for ZipCrypto, 1/2/3 for AES-128/AES-192/AES-256, or 4 for AE-3
     property AesStrength: byte
       read fAesStrength;
+    /// AE-3 PBKDF2 work factor, set from the zip entry's validated extra field
+    property AesIterations: cardinal
+      read fAesIterations write fAesIterations;
   end;
 
   /// meta-class of the .zip encryption algorithms
@@ -561,10 +586,12 @@ type
   // - zeAes256 is the WinZip AE-2 format, supported e.g. by 7-Zip, WinZip,
   // WinRAR or libarchive/bsdtar - this is the default and secure algorithm
   // - zeZipCrypto is the only one supported by the Windows Explorer, but is weak
-  // - both algorithms require the mormot.crypt.zip unit to be used
+  // - zeAes256Gcm is WinZip's 2026 AE-3 format, not understood by old unzip
+  // - all those algorithms require the mormot.crypt.zip unit to be used
   TZipEncryption = (
     zeAes256,
-    zeZipCrypto);
+    zeZipCrypto,
+    zeAes256Gcm);
 
 var
   /// the encryption classes, as registered by the mormot.crypt.zip unit
@@ -645,13 +672,14 @@ type
     procedure LocateCentralDirectory(BufZip: PByteArray; Size: PtrInt;
       Offset: Int64);
     function UnZipStream(aIndex: integer; const aInfo: TFileInfoFull;
-      aDest: TStream): boolean;
+      aDest: TStream; AuthenticateFirst: boolean = true): boolean;
     // return the actual compression method, and the TZipCrypt if encrypted
     function CryptPrepare(e: PZipReadEntry; const info: TFileInfoFull;
       out method: integer): TZipCrypt;
     // validate the encryption header of an encrypted entry
     procedure CryptHeader(c: TZipCrypt; e: PZipReadEntry;
-      const info: TFileInfoFull; head: PByteArray);
+      const info: TFileInfoFull; head: PByteArray;
+      Reset: boolean = false);
     // load and decrypt an entry into tmp from memory or fSource
     // - returns the plain data, or nil on authentication failure
     function CryptLoad(c: TZipCrypt; e: PZipReadEntry;
@@ -773,8 +801,10 @@ type
     fOnCreateFromFilesIgnore: TFileNameDynArray;
     fOnProgressStep: TOnZipWriteStep;
     fEncryption: TZipEncryption;
+    fAe3Iterations: cardinal; // 0 = the secure 600k-iteration default
     fCryptWriter: TStream;
     procedure SetEncryption(Value: TZipEncryption);
+    procedure SetAe3Iterations(Value: cardinal);
     function OnCreateFrom(const Entry: TZipReadEntry): boolean;
     // returns @Entry[Count], allocating if necessary
     function NextEntry: PZipWriteEntry;
@@ -905,11 +935,18 @@ type
       read fForceZip64 write fForceZip64;
     /// the encryption algorithm used when Password is set
     // - default zeAes256 is secure - zeZipCrypto is weak, but the only one
-    // the Windows Explorer can extract
-    // - both algorithms require the mormot.crypt.zip unit: setting an
-    // unavailable algorithm will raise an ESynZip
+    // the Windows Explorer can extract - zeAes256Gcm selects AE-3 (AES-256-GCM),
+    // introduced with WinZip 77.2 in 2026, safer much less widely adopted
+    // - all those algorithms require the mormot.crypt.zip unit in your project
+    // "uses" clause, otherwise it will raise an ESynZip
     property Encryption: TZipEncryption
       read fEncryption write SetEncryption;
+    /// optional AE-3 PBKDF2 iterations for newly encrypted ZIP entries
+    // - 0 (default) means 600,000 iterations
+    // - otherwise, valid values are 320,000..5,000,000, in 10,000 steps
+    // - use only with zeAes256Gcm; it does not affect AE-1/2 or ZipCrypto
+    property Ae3Iterations: cardinal
+      read fAe3Iterations write SetAe3Iterations;
     /// some details about the context when OnProgress is called
     property OnProgressStep: TOnZipWriteStep
       read fOnProgressStep;
@@ -981,7 +1018,8 @@ procedure ZipAppendFiles(const MainFile, NewFile: TFileName;
 // - use internally a level compression of 1, i.e. fastest available (content of
 // 4803 bytes is compressed into 700, and request is 440 us instead of 220 us)
 // - can use faster libdeflate instead of plain zlib if available
-function CompressGZip(var Data: RawByteString; Compress: boolean): RawUtf8;
+function CompressGZip(var Data: RawByteString; Compress: boolean;
+  MaxSize: PtrUInt = 0): RawUtf8;
 
 /// (un)compress a data content using the Deflate algorithm (i.e. "raw deflate")
 // - as expected by THttpClientSocket/THttpServerGeneric.RegisterCompress
@@ -989,7 +1027,8 @@ function CompressGZip(var Data: RawByteString; Compress: boolean): RawUtf8;
 // - HTTP 'Content-Encoding: deflate' is pretty inconsistent in practice on client
 // side, so use CompressGZip() instead - https://stackoverflow.com/a/5186177
 // - can use faster libdeflate instead of plain zlib if available
-function CompressDeflate(var Data: RawByteString; Compress: boolean): RawUtf8;
+function CompressDeflate(var Data: RawByteString; Compress: boolean;
+  MaxSize: PtrUInt = 0): RawUtf8;
 
 /// (un)compress a data content using the zlib algorithm
 // - as expected by THttpClientSocket/THttpServerGeneric.RegisterCompress
@@ -997,7 +1036,8 @@ function CompressDeflate(var Data: RawByteString; Compress: boolean): RawUtf8;
 // - HTTP 'Content-Encoding: zlib' is pretty inconsistent in practice on client
 // side, so use CompressGZip() instead - https://stackoverflow.com/a/5186177
 // - can use faster libdeflate instead of plain zlib if available
-function CompressZLib(var Data: RawByteString; Compress: boolean): RawUtf8;
+function CompressZLib(var Data: RawByteString; Compress: boolean;
+  MaxSize: PtrUInt = 0): RawUtf8;
 
 {$ifndef PUREMORMOT2}
 // backward compatibility functions
@@ -1076,15 +1116,6 @@ const
   // the .gz file ends with the crc32c and the uncompressed size of the content
   GZHEAD: array[0..2] of cardinal = (
     GZ_MAGIC, 0, 0);
-
-{$ifdef LIBDEFLATESTATIC}
-var
-  // libdeflate + AVX is much faster than zlib, but its API expects only buffers
-  // - files or buffers up to 64MB (on 32-bit OS) or 128MB (on 64-bit OS) will
-  // call libdeflate and a temporary memory buffer
-  // - at startup, on a PC with more than 4/8GB of RAM, allow up to 256/512MB
-  LIBDEFLATE_MAXSIZE: Int64 = {$ifdef CPU32} 64 {$else} 128 {$endif} shl 20;
-{$endif LIBDEFLATESTATIC}
 
 
 { TSynZipStream }
@@ -1221,12 +1252,13 @@ end;
 { TSynZipDecompressor }
 
 constructor TSynZipDecompressor.Create(outStream: TStream;
-  Format: TSynZipCompressorFormat);
+  Format: TSynZipCompressorFormat; MaxSize: QWord);
 begin
   if fFormat = szcfGZ then
     RaiseStreamError(self, 'Create: unsupported szcfGZ');
   fDestStream := outStream;
   fFormat := Format;
+  fMaxSize := MaxSize;;
   Z.Init(nil, 0, outStream, @fCrc, nil, 0, 256 shl 10); // use 256KB buffers
   fInitialized := Z.UncompressInit(fFormat = szcfZip);
 end;
@@ -1263,7 +1295,7 @@ begin
     result := Z.Check(Z.Uncompress(Z_NO_FLUSH), [Z_OK, Z_STREAM_END],
       'TSynZipDecompressor.Write');
     if Z.Stream.avail_out = 0 then
-      Z.DoFlush(Z_OK);
+      Z.DoFlush(Z_OK, fMaxSize);
     if result = Z_STREAM_END then
       break;
   end;
@@ -1280,8 +1312,8 @@ begin
   while (Z.Check(Z.Uncompress(Z_FINISH),
           [Z_OK, Z_STREAM_END], 'TSynZipDecompressor.Flush') <> Z_STREAM_END) and
         (Z.Stream.avail_out = 0) do
-    Z.DoFlush(Z_OK);
-  Z.DoFlush(Z_STREAM_END);
+    Z.DoFlush(Z_OK, fMaxSize);
+  Z.DoFlush(Z_STREAM_END, fMaxSize);
   fSizeOut := Z.Written;
 end;
 
@@ -1358,13 +1390,17 @@ begin
   result := true;
 end;
 
-function TGZRead.ToMem: RawByteString;
+function TGZRead.ToMem(E: ExceptionClass): RawByteString;
 begin
   if (comp = nil) or
      ((uncomplen32 = 0) and
       (crc32 = 0)) or
      not ToBuffer(FastSetString(RawUtf8(result{%H-}), uncomplen32)) then
-    FastAssignNew(result); // invalid CRC or truncated uncomplen32
+    // invalid CRC or truncated uncomplen32
+    if E = nil then
+      FastAssignNew(result)
+    else
+      raise E.Create('TGZRead.ToMem failure');
 end;
 
 function TGZRead.ToBuffer(dest: PAnsiChar; maxDest: PtrInt;
@@ -1676,10 +1712,12 @@ const
   Z_AES = 99;
   AES_EXTRA_ID = $9901;
   AES_EXTRA_SIZE = 7;
+  AES_EXTRA_SIZE_AE3 = AES_EXTRA_SIZE + 2;
   AES_VENDOR = ord('A') + ord('E') shl 8;
-  AES_STRENGTH: array[TZipEncryption] of byte = (3, 0);
+  // strength 4 is a TZipCrypt-internal mode selector, not a ZIP strength byte
+  AES_STRENGTH: array[TZipEncryption] of byte = (3, 0, 4);
   ENCRYPTION_NAME: array[TZipEncryption] of RawUtf8 = (
-    'WinZip AES', 'ZipCrypto');
+    'WinZip AES', 'ZipCrypto', 'WinZip AES-GCM');
 
 
 { TZipCrypt }
@@ -1691,6 +1729,12 @@ end;
 
 procedure TZipCrypt.EncryptDone(Trailer: PByteArray);
 begin
+end;
+
+function TZipCrypt.DecryptReset(const Password: RawByteString;
+  const Info: TFileInfo; Header: PByteArray): boolean;
+begin
+  result := DecryptInit(Password, Info, Header);
 end;
 
 function TZipCrypt.DecryptDone(Trailer: PByteArray): boolean;
@@ -1886,12 +1930,16 @@ begin
      (fCrypt.AesStrength <> AesStrength) then
   begin
     FreeAndNil(fCrypt);
-    if AesStrength = 0 then
-      enc := zeZipCrypto
+    case AesStrength of
+      0:
+        enc := zeZipCrypto;
+      4:
+        enc := zeAes256Gcm;
     else
-      enc := zeAes256;
+      enc := zeAes256; // 1/2/3
+    end;
     if ZipCryptClass[enc] = nil then
-      ESynZip.RaiseUtf8('%: % requires the mormot.crypt.zip unit',
+      ESynZip.RaiseUtf8('%.GetCrypt: % requires the mormot.crypt.zip unit',
         [self, ENCRYPTION_NAME[enc]]);
     fCrypt := ZipCryptClass[enc].Create(AesStrength);
   end;
@@ -2026,7 +2074,9 @@ begin
           d^.h32.fileInfo := info.f32;
           if s^.aes <> nil then
           begin
-            d^.aes := s^.aes^;
+            // AE-1/2 contains only 11 bytes; never over-read the trailing 2
+            FillCharFast(d^.aes, SizeOf(d^.aes), 0);
+            MoveFast(s^.aes^, d^.aes, SizeOf(TFileInfoExtra) + s^.aes^.size);
             include(d^.flags, zweAes);
           end;
           if tomove then
@@ -2077,14 +2127,14 @@ begin
               d^.h32.localHeadOff := writepos;
               d^.h32.fileInfo.extraLen := 0; // FinalFlush writes our extras
               if zweAes in d^.flags then
-                d^.h32.fileInfo.extraLen := SizeOf(d^.aes);
+                d^.h32.fileInfo.extraLen := SizeOf(TFileInfoExtra) + d^.aes.size;
             end
             else
             begin
               // zip64 input
               len := SizeOf(d^.h64);
               if zweAes in d^.flags then
-                inc(len, SizeOf(d^.aes));
+                inc(len, SizeOf(TFileInfoExtra) + d^.aes.size);
               if d^.h32.fileInfo.extraLen <> len then
                 // e.g. TFileInfoExtra64 with TFileInfoExtraName extension
                 ESynZip.RaiseUtf8(
@@ -2149,9 +2199,20 @@ begin
   fEncryption := Value;
 end;
 
+procedure TZipWrite.SetAe3Iterations(Value: cardinal);
+begin
+  if (Value <> 0) and
+     ((Value < 320000) or (Value > 5000000) or
+      (Value mod 10000 <> 0)) then
+    ESynZip.RaiseUtf8('%.Ae3Iterations: invalid work factor %',
+      [self, Value]);
+  fAe3Iterations := Value;
+end;
+
 destructor TZipWrite.Destroy;
 begin
-  FinalFlush;
+  if fDest <> nil then
+    FinalFlush; // write central directory to disk
   inherited Destroy;
   fCryptWriter.Free;
   if fDestOwned then
@@ -2208,7 +2269,7 @@ begin
       h32.fileInfo.extraLen  := 0; // AddFromZip() source may have something here
     end;
     if zweAes in flags then
-      inc(h32.fileInfo.extraLen, SizeOf(aes));
+      inc(h32.fileInfo.extraLen, SizeOf(TFileInfoExtra) + aes.size);
     {$ifdef UNICODE}
     if IsAnsiCompatibleW(pointer(zipName)) then
     {$else}
@@ -2253,7 +2314,7 @@ begin
       inc(P, SizeOf(h64) - SizeOf(h64.offset));
     end;
     if zweAes in flags then
-      MoveFast(aes, P^, SizeOf(aes));
+      MoveFast(aes, P^, SizeOf(TFileInfoExtra) + aes.size);
     fDest.WriteBuffer(tmp.buf^, tmp.len); // write once to disk/stream
     result := tmp.Len; // returns the number of bytes written
     tmp.Done;
@@ -2265,7 +2326,7 @@ function TZipWrite.WriteHeaderDest(const zipName: TFileName;
 var
   c: TZipCrypt;
   e: PZipWriteEntry;
-  head: TTemp64;
+  head: THash512;
 begin
   result := fDest;
   if fPassword = '' then
@@ -2274,24 +2335,41 @@ begin
     exit;
   end;
   c := GetCrypt(AES_STRENGTH[fEncryption]);
+  if c.AesStrength = 4 then
+    if fAe3Iterations = 0 then
+      c.AesIterations := 600000 // restore default AE-3 if previously customized
+    else
+      c.AesIterations := fAe3Iterations;
   e := @Entry[Count];
   e^.h32.fileInfo.flags := e^.h32.fileInfo.flags or FLAG_ENCRYPTED;
   inc(e^.h64.zzipSize, c.HeaderLen + c.TrailerLen);
   if c.AesStrength <> 0 then
   begin
     e^.aes.id := AES_EXTRA_ID;
-    e^.aes.size := SizeOf(e^.aes) - 4;
-    if e^.h64.zfullSize >= 20 then
-      // follow WinZip 11: use AE-1 for files >= 20 bytes
-      e^.aes.version := 1
+    if c.AesStrength = 4 then
+    begin
+      // AE-3: 9 bytes of extra data and no unencrypted CRC32
+      e^.aes.size := AES_EXTRA_SIZE_AE3;
+      e^.aes.version := 3;
+      e^.aes.strength := 3; // wire format uses AES-256 strength 3
+      e^.aes.iterations := c.AesIterations div 10000;
+      e^.h32.fileInfo.zcrc32 := 0;
+    end
     else
     begin
-      // AE-2 prevents CRC-based plaintext disclosure on tiny files
-      e^.aes.version := 2;
-      e^.h32.fileInfo.zcrc32 := 0;
+      e^.aes.size := AES_EXTRA_SIZE;
+      if e^.h64.zfullSize >= 20 then
+        // follow WinZip 11: use AE-1 for files >= 20 bytes
+        e^.aes.version := 1
+      else
+      begin
+        // AE-2 prevents CRC-based plaintext disclosure on tiny files
+        e^.aes.version := 2;
+        e^.h32.fileInfo.zcrc32 := 0;
+      end;
+      e^.aes.strength := c.AesStrength;
     end;
     e^.aes.vendor := AES_VENDOR;
-    e^.aes.strength := c.AesStrength;
     e^.aes.method := e^.h32.fileInfo.zzipMethod;
     e^.h32.fileInfo.zzipMethod := Z_AES;
     include(e^.flags, zweAes);
@@ -2516,7 +2594,7 @@ begin
             WriteTrailer(dest);
             if zweAes in flags then
             begin
-              if aes.version = 2 then // default AE-1 retains the computed CRC32
+              if aes.version in [2, 3] then // AE-2/3 never store a CRC32
                 h32.fileInfo.zcrc32 := 0;
             end
             else if h32.fileInfo.zcrc32 <> crc then
@@ -2577,9 +2655,11 @@ begin
       h32.fileInfo.zzipSize  := fSizeOut;
     end;
     if zweAes in flags then
-      // follow WinZip 11 behavior: favor AE-1 with crc
-      if fSizeIn >= 20 then
+      if aes.version = 3 then
+        h32.fileInfo.zcrc32 := 0 // AE-3 never includes a ZIP CRC32
+      else if fSizeIn >= 20 then
       begin
+        // follow WinZip 11 behavior: favor AE-1 with crc
         aes.version := 1; // AE-1
         h32.fileInfo.zcrc32 := fCrc;
       end
@@ -2715,7 +2795,8 @@ begin
       flags := [];
       if z^.aes <> nil then
       begin
-        aes := z^.aes^;
+        FillCharFast(aes, SizeOf(aes), 0);
+        MoveFast(z^.aes^, aes, SizeOf(TFileInfoExtra) + z^.aes^.size);
         include(flags, zweAes);
       end;
       // append new header and file content
@@ -2772,7 +2853,7 @@ begin
         inc(lh64.headerSize, SizeOf(h64));
       end;
       if zweAes in flags then
-        inc(lh64.headerSize, SizeOf(aes));
+        inc(lh64.headerSize, SizeOf(TFileInfoExtra) + aes.size);
     end;
   P := FastNewString(lh64.headerSize + SizeOf(lh) + SizeOf(lh64) + SizeOf(loc64));
   pointer(tmp) := P;
@@ -2790,8 +2871,8 @@ begin
       end;
       if zweAes in flags then
       begin
-        MoveFast(aes, P^, SizeOf(aes));
-        inc(P, SizeOf(aes));
+        MoveFast(aes, P^, SizeOf(TFileInfoExtra) + aes.size);
+        inc(P, SizeOf(TFileInfoExtra) + aes.size);
       end;
     end;
   assert(P - pointer(tmp) = lh64.headerSize);
@@ -2833,41 +2914,6 @@ begin
   inc(PLastHeader(P));
   fDest.WriteBuffer(pointer(tmp)^, P - pointer(tmp)); // write at once to fDest
   fDest.Size := fDest.Position; // files need to be truncated
-end;
-
-const
-  /// direct conversion from code page 437 to UTF-16, as PKware appnote requires
-  // - on POSIX, a constant table is easier and lighter than running external
-  // iconv/ICU from mormot.core.os (in UTF-8 POSIX, we don't need code pages)
-  CP_437: array[128..255] of word = (
-    $00C7, $00FC, $00E9, $00E2, $00E4, $00E0, $00E5, $00E7, $00EA, $00EB, $00E8,
-    $00EF, $00EE, $00EC, $00C4, $00C5, $00C9, $00E6, $00C6, $00F4, $00F6, $00F2,
-    $00FB, $00F9, $00FF, $00D6, $00DC, $00A2, $00A3, $00A5, $20A7, $0192, $00E1,
-    $00ED, $00F3, $00FA, $00F1, $00D1, $00AA, $00BA, $00BF, $2310, $00AC, $00BD,
-    $00BC, $00A1, $00AB, $00BB, $2591, $2592, $2593, $2502, $2524, $2561, $2562,
-    $2556, $2555, $2563, $2551, $2557, $255D, $255C, $255B, $2510, $2514, $2534,
-    $252C, $251C, $2500, $253C, $255E, $255F, $255A, $2554, $2569, $2566, $2560,
-    $2550, $256C, $2567, $2568, $2564, $2565, $2559, $2558, $2552, $2553, $256B,
-    $256A, $2518, $250C, $2588, $2584, $258C, $2590, $2580, $03B1, $00DF, $0393,
-    $03C0, $03A3, $03C3, $03BC, $03C4, $03A6, $0398, $03A9, $03B4, $221E, $03C6,
-    $03B5, $2229, $2261, $00B1, $2265, $2264, $2320, $2321, $00F7, $2248, $00B0,
-    $2219, $00B7, $221A, $207F, $00B2, $25A0, $00A0);
-
-procedure Cp437ToFileName(oem: PByteArray; len: PtrInt; var filename: TFileName);
-var
-  i, c: PtrInt;
-  utf16: array[0 .. ZIP_MAXNAMELEN - 1] of word;
-begin
-  if len > high(utf16) then
-    exit; // paranoid - IsZipStart() checked nameLen < ZIP_MAXNAMELEN
-  for i := 0 to len - 1 do
-  begin
-    c := oem[i];
-    if c > 127 then
-      c := CP_437[c];
-    utf16[i] := c;
-  end;
-  RawUnicodeToString(@utf16, len, string(filename));
 end;
 
 function FindZipStart(P: pointer; Last: PtrInt = 0): PtrInt;
@@ -2938,7 +2984,7 @@ end;
 function TZipReadEntry.HasCrc: boolean;
 begin
   result := (aes = nil) or
-            (aes^.version <> 2); // WinZip AE-2 stores no crc32
+            (aes^.version = 1); // WinZip AE-2/3 stores no crc32
 end;
 
 
@@ -2987,7 +3033,7 @@ var
   h, hnext: PFileHeader;
   extraname: PFileInfoExtraName;
   e, prev: PZipReadEntry;
-  i: PtrInt;
+  i, needed: PtrInt;
   p64: PQWord;
   tmp: RawByteString;
 begin
@@ -3035,20 +3081,28 @@ begin
     begin
       extraname := h^.LocateExtra(UNICODEPATH_EXTRA_ID);
       if extraname <> nil then
+        if extraname^.size < 5 then // at least version + nameCrc
+          ESynZip.RaiseUtf8('%.Create: truncated Unicode Path extra in %',
+            [self, fFileName])
+        else if (extraname^.version <> 1) or
+                (extraname^.nameCrc32 <>
+                   mormot.lib.z.crc32(0, e^.storedName, h^.fileInfo.nameLen)) or
+                (extraname^.size = 5) then
+          extraname := nil; // skip unsupported/stale Unicode Path metadata
+      if extraname <> nil then
       begin
         // unicode path stored in file info extra block
-        SetString(tmp, PAnsiChar(@extraname.utf8Name),
-          extraname.size - 5{version+nameCrc});
+        SetString(tmp, PAnsiChar(@extraname.utf8Name), extraname.size - 5);
         Utf8ToFileName(tmp, e^.zipName)
       end
       else if h^.fileInfo.GetUtf8FileNameFlag or
               IsValidUtf8Small(tmp) then
         // flag let decode UTF-8 file name into native string/TFileName type
-        // also detects UTF-8 without the flag (happens from POSIX zippers)
+        // also detects UTF-8/Ascii7 without the flag (e.g. from POSIX zippers)
         Utf8ToFileName(tmp, e^.zipName)
       else
-        // legacy Windows-OEM-CP437 encoding
-        Cp437ToFileName(pointer(tmp), length(tmp), e^.zipName);
+        // fallback to legacy Windows-OEM-CP437 encoding
+        e^.zipName := AnsiToString(tmp, CP_437);
     end;
     // validate entry
     if h^.fileInfo.zZipMethod = Z_AES then
@@ -3059,13 +3113,24 @@ begin
          (h^.fileInfo.flags and FLAG_ENCRYPTED = 0) then
         ESynZip.RaiseUtf8('%.Create: invalid AES header for %',
           [self, e^.zipName]);
-      if e^.aes^.size <> AES_EXTRA_SIZE then
-        ESynZip.RaiseUtf8('%.Create: invalid AES extra size for %',
-          [self, e^.zipName]);
-      if not (e^.aes^.version in [1, 2]) or
-         (e^.aes^.vendor <> AES_VENDOR) or
-         not (e^.aes^.strength in [1 .. 3]) or
+      if (e^.aes^.vendor <> AES_VENDOR) or
          not (e^.aes^.method in [Z_STORED, Z_DEFLATED]) then
+        ESynZip.RaiseUtf8('%.Create: unsupported AES format for %',
+          [self, e^.zipName]);
+      if e^.aes^.version = 3 then
+      begin
+        // Check size before reading AE-3-only iterations (absent from AE-1/2).
+        if (e^.aes^.size <> AES_EXTRA_SIZE_AE3) or
+           (e^.aes^.strength <> 3) or
+           // bound KDF work when archives are supplied by untrusted parties
+           (e^.aes^.iterations < 32) or
+           (e^.aes^.iterations > 500) then
+          ESynZip.RaiseUtf8('%.Create: unsupported AES-3 format for %',
+            [self, e^.zipName]);
+      end
+      else if not (e^.aes^.version in [1, 2]) or
+              (e^.aes^.size <> AES_EXTRA_SIZE) or
+              not (e^.aes^.strength in [1 .. 3]) then
         ESynZip.RaiseUtf8('%.Create: unsupported AES format for %',
           [self, e^.zipName]);
     end
@@ -3074,34 +3139,42 @@ begin
       ESynZip.RaiseUtf8('%.Create: Unsupported zipmethod % for % in %',
         [self, h^.fileInfo.zZipMethod, e^.zipName, fFileName]);
     // proper zip64 support
+    needed := 0;
     { TFileInfoExtra64 is the layout of the zip64 extended info "extra" block.
       If one of the size or offset fields in the Local or Central directory
       record is too small to hold the required data, a zip64 extended information
       record is created. The order of the fields in the zip64 extended information
       record is fixed, but the fields **MUST only appear** if the corresponding
       Local or Central directory record field is set to 0xFFFF or 0xFFFFFFFF. }
-    if (h^.localHeadOff       = ZIP32_MAXSIZE) or
-       (h^.fileInfo.zfullSize = ZIP32_MAXSIZE) or
-       (h^.fileInfo.zzipSize  = ZIP32_MAXSIZE) then
-      // zip64 format: retrieve TFileInfoExtra64 position in dir64
-      if h^.fileInfo.IsZip64 then
-      begin
-        e^.dir64 := h^.LocateExtra(ZIP64_EXTRA_ID);
-        if e^.dir64 = nil then
-          ESynZip.RaiseUtf8('%.Create: zip64 extra not found for % in %',
-            [self, e^.zipName, fFileName]);
-        e^.fileinfo.zip64id := ZIP64_EXTRA_ID;
-        e^.fileinfo.size := 3 * SizeOf(QWord);
-      end
-      else
+    if h^.fileInfo.zfullSize = ZIP32_MAXSIZE then
+      inc(needed, SizeOf(QWord));
+    if h^.fileInfo.zzipSize = ZIP32_MAXSIZE then
+      inc(needed, SizeOf(QWord));
+    if h^.localHeadOff = ZIP32_MAXSIZE then
+      inc(needed, SizeOf(QWord));
+    if needed <> 0 then
+    begin
+      if not h^.fileInfo.IsZip64 then
         ESynZip.RaiseUtf8('%.Create: zip64 version % error for % in %',
           [self, ToByte(h^.fileInfo.neededVersion), e^.zipName, fFileName]);
-    p64 := @e^.dir64^.zfullSize; // where 64-bit field(s) may appear
+      e^.dir64 := h^.LocateExtra(ZIP64_EXTRA_ID);
+      if e^.dir64 = nil then
+        ESynZip.RaiseUtf8('%.Create: zip64 extra not found for % in %',
+          [self, e^.zipName, fFileName]);
+      if e^.dir64^.size < needed then
+        ESynZip.RaiseUtf8('%.Create: zip64 truncated extra (% < %) for %',
+          [self, e^.dir64^.size, needed, e^.zipName]);
+      e^.fileinfo.zip64id := ZIP64_EXTRA_ID;
+      e^.fileinfo.size := 3 * SizeOf(QWord);
+    end;
+    p64 := nil;
+    if e^.dir64 <> nil then
+      p64 := @e^.dir64^.zfullSize;
     if e^.dir^.fileInfo.zfullSize = ZIP32_MAXSIZE then
     begin
-      if e^.dir64 = nil then
-        ESynZip.RaiseUtf8('zip64 FullSize format error for % in %',
-          [e^.zipName, fFileName]);
+      if e^.dir64 = nil then // also ensure
+        ESynZip.RaiseUtf8('%.Create: zip64 FullSize format error for % in %',
+          [self, e^.zipName, fFileName]);
       e^.fileinfo.zfullSize := p64^;
       inc(p64); // go to the next field
     end
@@ -3110,8 +3183,8 @@ begin
     if e^.dir^.fileInfo.zzipSize = ZIP32_MAXSIZE then
     begin
       if e^.dir64 = nil then
-        ESynZip.RaiseUtf8('zip64 ZipSize format error for % in %',
-          [e^.zipName, fFileName]);
+        ESynZip.RaiseUtf8('%.Create: zip64 ZipSize format error for % in %',
+          [self, e^.zipName, fFileName]);
       e^.fileinfo.zzipSize := p64^;
       inc(p64);
     end
@@ -3119,8 +3192,8 @@ begin
       e^.fileinfo.zzipSize := e^.dir^.fileInfo.zzipSize;
     if e^.dir^.localHeadOff = ZIP32_MAXSIZE then
       if e^.dir64 = nil then
-        ESynZip.RaiseUtf8('zip64 LocalHeadOff format error for % in %',
-          [e^.zipName, fFileName])
+        ESynZip.RaiseUtf8('%.Create: zip64 LocalHeadOff format error for % in %',
+          [self, e^.zipName, fFileName])
       else
         e^.fileinfo.offset := p64^
     else
@@ -3128,6 +3201,13 @@ begin
     // prepare for direct in-memory access, if possible
     if e^.fileinfo.offset >= QWord(Offset) then
     begin
+      // check size metadata against actual file layout
+      if (Size < SizeOf(TLocalFileHeader)) or
+         (e^.fileinfo.offset >= QWord(fCentralDirectoryOffset)) then
+        ESynZip.RaiseUtf8('%.Create: invalid local offset', [self]);
+      if e^.fileinfo.offset - QWord(Offset) >
+         QWord(Size - SizeOf(TLocalFileHeader)) then
+        ESynZip.RaiseUtf8('%.Create: truncated local header', [self]);
       // we can unzip directly from the existing memory buffer: store pointer
       e^.local := @BufZip[Int64(e^.fileinfo.offset) - Offset];
       with e^.local^.fileInfo do
@@ -3351,15 +3431,17 @@ function TZipRead.RetrieveFileInfo(Index: integer;
   out Info: TFileInfoFull): boolean;
 var
   e: PZipReadEntry;
+  remaining: QWord;
   local: TLocalFileHeader;
 
-  procedure SearchFromDataDescriptor; // seldom called sub-function
+  function SearchFromDataDescriptor: boolean; // seldom called sub-function
   var
     desc: ^TDataDescriptor;
     descmin, tmpLen: PtrUInt;
     posi: Int64;
     tmp: array[0..63] of TDataDescriptor; // enough to search a few iterations
   begin
+    result := true;
     descmin := 0;
     if e^.local <> nil then
       descmin := PtrUInt(e^.local^.Data);
@@ -3419,7 +3501,6 @@ begin
      (cardinal(Index) >= cardinal(Count)) then
     exit;
   // try to get information from central directory
-  result := true;
   e := @Entry[Index];
   Info.f32 := e^.dir^.fileInfo;
   FillCharFast(Info.f64, SizeOf(Info.f64), 0);
@@ -3433,7 +3514,19 @@ begin
     Info.f64 := e^.fileinfo
   else
     // MacOS: search manually the "data descriptor" from the binary local data
-    SearchFromDataDescriptor;
+    if SearchFromDataDescriptor then
+      e := @Entry[Index] // SearchFromDataDescriptor may have changed e
+    else
+      exit;
+  // validate the metadata sizes against the actual file layout
+  if (fCentralDirectoryOffset < 0) or
+     (Info.localsize < SizeOf(TLocalFileHeader)) or
+     (Info.f64.zfullSize > QWord(High(Int64))) or
+     (e^.fileinfo.offset > QWord(fCentralDirectoryOffset)) then
+    exit;
+  remaining := QWord(fCentralDirectoryOffset) - e^.fileinfo.offset;
+  if QWord(Info.localsize) <= remaining then
+    result := Info.f64.zzipSize <= remaining - QWord(Info.localsize);
 end;
 
 function TZipRead.CryptPrepare(e: PZipReadEntry; const info: TFileInfoFull;
@@ -3447,27 +3540,50 @@ begin
   if e^.aes <> nil then
   begin
     method := e^.aes^.method;
-    strength := e^.aes^.strength;
+    if e^.aes^.version = 3 then
+      strength := 4 // TZipCryptGcm internal discriminator
+    else
+      strength := e^.aes^.strength;
   end;
   if not (method in [Z_STORED, Z_DEFLATED]) then
     ESynZip.RaiseUtf8('%.UnZip: Unsupported method % for % %',
       [self, method, e^.zipName, fFileName]);
-  if (info.f32.flags and FLAG_ENCRYPTED = 0) and
-     (e^.aes = nil) then
-    exit;
-  if fPassword = '' then
-    ESynZip.RaiseUtf8('%.UnZip: % is encrypted: missing Password',
-      [self, e^.zipName]);
-  result := GetCrypt(strength);
-  if info.f64.zzipSize < result.HeaderLen + result.TrailerLen then
-    ESynZip.RaiseUtf8('%.UnZip: truncated %', [self, e^.zipName]);
+  if (info.f32.flags and FLAG_ENCRYPTED <> 0) or
+     (e^.aes <> nil) then
+  begin
+    if fPassword = '' then
+      ESynZip.RaiseUtf8('%.UnZip: % is encrypted: missing Password',
+        [self, e^.zipName]);
+    result := GetCrypt(strength);
+    if strength = 4 then
+      result.AesIterations := cardinal(e^.aes^.iterations) * 10000;
+    if info.f64.zzipSize < result.HeaderLen + result.TrailerLen then
+      ESynZip.RaiseUtf8('%.UnZip: truncated %', [self, e^.zipName]);
+  end;
+  if method = Z_STORED then
+    if result = nil then
+    begin
+      if info.f64.zzipSize <> info.f64.zfullSize then
+        ESynZip.RaiseUtf8('%.UnZip: invalid stored size for %',
+          [self, e^.zipName]);
+    end
+    else if info.f64.zzipSize - result.HeaderLen - result.TrailerLen <>
+            info.f64.zfullSize then
+      ESynZip.RaiseUtf8('%.UnZip: invalid stored size for %',
+        [self, e^.zipName]);
 end;
 
 procedure TZipRead.CryptHeader(c: TZipCrypt; e: PZipReadEntry;
-  const info: TFileInfoFull; head: PByteArray);
+  const info: TFileInfoFull; head: PByteArray; Reset: boolean);
 begin
-  if not c.DecryptInit(fPassword, info.f32, head) then
-    ESynZip.RaiseUtf8('%.UnZip: invalid Password for %', [self, e^.zipName]);
+  if Reset then
+  begin
+    if c.DecryptReset(fPassword, info.f32, head) then
+      exit;
+  end
+  else if c.DecryptInit(fPassword, info.f32, head) then
+    exit;
+  ESynZip.RaiseUtf8('%.UnZip: invalid Password for %', [self, e^.zipName]);
 end;
 
 function TZipRead.CryptLoad(c: TZipCrypt; e: PZipReadEntry;
@@ -3502,11 +3618,10 @@ var
   remaining: Int64;
   n: PtrInt;
 begin
-  result := false;
   // only called for file-backed entries, after CryptPrepare
-  if info.f64.zzipSize > High(Int64) then
-    ESynZip.RaiseUtf8('%.UnZip: entry too large for %',
-      [self, e^.zipName]);
+  if info.f64.zzipSize >= High(Int64) then
+    ESynZip.RaiseUtf8('%.UnZip: entry too large (%) for %',
+      [self, KBNoSpace(info.f64.zzipSize), e^.zipName]);
   local.LoadAndDataSeek(fSource, e^.fileinfo.offset + fSourceOffset);
   fSource.ReadBuffer(head, c.HeaderLen);
   CryptHeader(c, e, info, @head);
@@ -3530,24 +3645,30 @@ function TZipRead.UnZip(aIndex: integer; aMaxSize: Int64): RawByteString;
 var
   e: PZipReadEntry;
   len, ziplen: PtrUInt;
-  method: integer;
+  method: integer; // not PtrInt
   data: PAnsiChar;
   tmp: RawByteString;
-  info: TFileInfoFull;
   c: TZipCrypt;
+  info: TFileInfoFull;
 begin
   FastAssignNew(result{%H-});
   if not RetrieveFileInfo(aIndex, info) or
-     (info.f64.zfullSize = 0) or
      ((aMaxSize > 0) and
       ((info.f64.zzipSize > aMaxSize) or
        (info.f64.zfullSize > aMaxSize))) then
     exit;
   e := @Entry[aIndex];
   c := CryptPrepare(e, info, method);
-  // call libdeflate_crc32 / libdeflate_deflate_decompress if available
-  FastSetString(RawUtf8(result), info.f64.zfullSize); // assume CP_UTF8 for FPC
   len := info.f64.zfullsize;
+  if len = 0 then
+  begin
+    if c <> nil then // even void files should be authenticated
+      if CryptLoad(c, e, info, tmp) = nil then
+        ESynZip.RaiseUtf8('%.UnZip(%): authentication failure from %',
+          [self, e^.zipName, fFileName]);
+    exit;
+  end;
+  FastSetString(RawUtf8(result), len); // assume CP_UTF8 for FPC
   ziplen := info.f64.zzipSize;
   if c <> nil then
   begin
@@ -3574,6 +3695,7 @@ begin
     fSource.ReadBuffer(data^, ziplen);
   end;
   if method = Z_DEFLATED then
+    // call libdeflate_crc32 / libdeflate_deflate_decompress if available
     len := UnCompressMem(data, pointer(result), ziplen, len)
   else if data <> pointer(result) then
   begin
@@ -3589,18 +3711,18 @@ begin
 end;
 
 function TZipRead.UnZipStream(aIndex: integer; const aInfo: TFileInfoFull;
-  aDest: TStream): boolean;
+  aDest: TStream; AuthenticateFirst: boolean): boolean;
 var
   e: PZipReadEntry;
   crc: cardinal;
+  method: integer; // not PtrInt
   data: pointer;
   deflate: TSynZipDecompressor;
   tmp, plain: RawByteString;
   tmplen, len, ziplen, written: Int64;
   read: PtrInt;
-  method: integer;
-  local: TLocalFileHeader;
   c: TZipCrypt;
+  local: TLocalFileHeader;
   buf: TTemp64; // encryption header or trailer
 begin
   result := false;
@@ -3612,6 +3734,7 @@ begin
   len := aInfo.f64.zfullsize;
   if len = 0 then
   begin
+    // a void file should be properly authenticated
     if c = nil then
       result := true
     else if e^.local <> nil then
@@ -3620,8 +3743,9 @@ begin
       result := CryptAuthenticate(c, e, aInfo);
     exit;
   end;
-  // verify file-backed AES before exposing plaintext
-  if c <> nil then
+  // Required for caller-owned streams, whose writes cannot be rolled back
+  if AuthenticateFirst and 
+     (c <> nil) then
     if (e^.local = nil) and (c.TrailerLen <> 0) then
       if not CryptAuthenticate(c, e, aInfo) then
         exit;
@@ -3636,12 +3760,15 @@ begin
     begin
       // data will be decrypted in-place after each read
       fSource.ReadBuffer(buf, c.HeaderLen);
-      CryptHeader(c, e, aInfo, @buf);
+      CryptHeader(c, e, aInfo, @buf,
+        {Reset=}AuthenticateFirst and (c.TrailerLen <> 0));
     end;
     {$ifdef LIBDEFLATESTATIC}
     // up to 64MB/128MB will call libdeflate using a temporary memory buffer
     if (method = Z_DEFLATED) and
-       (len < LIBDEFLATE_MAXSIZE) then
+       (len < LIBDEFLATE_MAXSIZE) and
+       (ziplen <= len + (1 shl 20)) and
+       (ziplen <= High(PtrInt) - len) then
     begin
       pointer(tmp) := FastNewString(ziplen + len); // alloc zip+unziped
       if not StreamReadAll(fSource, pointer(tmp), ziplen) then
@@ -3660,7 +3787,8 @@ begin
     begin
       deflate := nil;
       if method = Z_DEFLATED then
-        deflate := TSynZipDecompressor.Create(aDest, szcfRaw);
+        deflate := TSynZipDecompressor.Create(aDest, szcfRaw,
+          {maxsize=}aInfo.f64.zfullSize);
       try
         len := ziplen;
         tmpLen := 1 shl 20; // use a 1MB temporary buffer
@@ -3691,6 +3819,8 @@ begin
             begin
               deflate.Flush; // needed for accurate CRC final value
               crc := deflate.CRC;
+              if deflate.SizeOut <> aInfo.f64.zfullSize then
+                exit; // AES HMAC authenticates compressed ciphertext
             end;
             written := deflate.SizeOut - written;
           end;
@@ -3742,7 +3872,8 @@ begin
         else
         // big files will use the slower but unlimited zlib streaming abilities
         {$endif LIBDEFLATESTATIC}
-        if UnCompressStream(data, ziplen, aDest, @crc) <> len then
+        if UnCompressStream(data, ziplen, aDest, @crc, {zlib=}false,
+             {tempbuf=}0, {maxsize=}aInfo.f64.zfullSize) <> len then
           exit;
     end;
   end;
@@ -3766,7 +3897,7 @@ function TZipRead.UnZip(aIndex: integer; const DestDir: TFileName;
   DestDirIsFileName: boolean): boolean;
 var
   FS: TStream;
-  LocalZipName, LocalPath, Dest: TFileName;
+  LocalZipName, LocalPath, Dest, Partial: TFileName;
   info: TFileInfoFull;
 begin
   result := false;
@@ -3799,13 +3930,29 @@ begin
     result := EnsureDirectoryExistsNoExpand(Dest) <> ''
   else
   begin
-    FS := TFileStreamEx.Create(Dest, fmCreate);
+    // write only to a temporary file until full authentication succeeds
+    Partial := Dest + '.partial';
+    if FileExists(Partial, {FollowLink=}false) or
+       DirectoryExists(Partial, {FollowLink=}false) then
+      exit; // never overwrite another (possibly concurrent) partial file
+    FS := TFileStreamEx.Create(Partial, fmCreate);
     try
-      result := UnZipStream(aIndex, info, FS); // use libdeflate if possible
+      try
+        result := UnZipStream(aIndex, info, FS,
+          {AuthenticateFirst=}false); // only one pass over ciphertext
+      finally
+        FS.Free; // close before rename, notably on Windows
+      end;
+      if result then
+      begin
+        if FileExists(Dest) then
+          result := DeleteFile(Dest);
+        if result then
+          result := RenameFile(Partial, Dest);
+      end;
     finally
-      FS.Free;
       if not result then
-        DeleteFile(Dest); // remove incomplete/invalid files
+        DeleteFile(Partial); // invalid tag / bad CRC / exception
     end;
   end;
   if result then
@@ -3825,12 +3972,15 @@ function TZipRead.TestAll: boolean;
 var
   i: integer;
   fake: TStream;
+  info: TFileInfoFull;
 begin
   result := false;
   fake := TFakeWriterStream.Create;
   try
     for i := 0 to Count - 1 do
-      if not UnZip(i, fake) then
+      // checking ending authentication tag is enough - avoid extra read pass
+      if not RetrieveFileInfo(i, info) or
+         not UnZipStream(i, info, fake, {AuthenticateFirst=}false) then
         exit;
   finally
     fake.Free;
@@ -4174,16 +4324,24 @@ end;
 const
   HTTP_LEVEL = Z_BEST_SPEED; // 1 is enough and way faster
 
-function CompressGZip(var Data: RawByteString; Compress: boolean): RawUtf8;
+function CompressGZip(var Data: RawByteString; Compress: boolean; MaxSize: PtrUInt): RawUtf8;
+var
+  r: TGZRead;
 begin
   if Compress then
     Data := GZWrite(pointer(Data), length(Data), HTTP_LEVEL)
+  else if r.Init(pointer(Data), length(Data)) then
+    if (MaxSize = 0) or
+       (r.uncomplen32 <= MaxSize) then
+      Data := r.ToMem(EZLib) // may use libdeflate
+    else
+      raise ESizeOverflow.Create('CompressGZip')
   else
-    Data := GZRead(pointer(Data), length(Data));
+    raise EZLib.Create('CompressGZip: wrong format');
   result := 'gzip';
 end;
 
-procedure CompressRaw(var Data: RawByteString; Compress, ZLib: boolean);
+procedure CompressRaw(var Data: RawByteString; Compress, ZLib: boolean; MaxSize: PtrUInt);
 var
   src: RawByteString;
   max, L: integer;
@@ -4193,26 +4351,26 @@ begin
   if Compress then
   begin
     max := zlibCompressMax(L);
-    L := CompressMem(pointer(src),
-      FastNewRawByteString(Data, max), L, max, HTTP_LEVEL, ZLib);
+    L := CompressMem(pointer(src), FastNewRawByteString(Data, max),
+           L, max, HTTP_LEVEL, ZLib);
     if L <= 0 then
-      Data := ''
+      FastAssignNew(Data)
     else
       FakeLength(Data, L);
   end
   else
-    Data := UnCompressZipString(pointer(src), L, nil, ZLib, 0);
+    Data := UnCompressZipString(pointer(src), L, nil, ZLib, {tempsize=}0, MaxSize);
 end;
 
-function CompressDeflate(var Data: RawByteString; Compress: boolean): RawUtf8;
+function CompressDeflate(var Data: RawByteString; Compress: boolean; MaxSize: PtrUInt): RawUtf8;
 begin
-  CompressRaw(Data, Compress, {zlib=}false);
+  CompressRaw(Data, Compress, {zlib=}false, MaxSize);
   result := 'deflate';
 end;
 
-function CompressZLib(var Data: RawByteString; Compress: boolean): RawUtf8;
+function CompressZLib(var Data: RawByteString; Compress: boolean; MaxSize: PtrUInt): RawUtf8;
 begin
-  CompressRaw(Data, Compress, {zlib=}true);
+  CompressRaw(Data, Compress, {zlib=}true, MaxSize);
   result := 'zlib';
 end;
 

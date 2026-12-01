@@ -223,7 +223,7 @@ type
   end;
 
 const
-  // Flags used in "hints" argument to getaddrinfo().
+  // Flags used in "hints" argument to getaddrinfo()
   AI_PASSIVE     = $1;  // Socket address will be used in bind() call
   AI_CANONNAME   = $2;  // Return canonical name in first ai_canonname
   AI_NUMERICHOST = $4;  // Nodename must be a numeric address AnsiString
@@ -683,8 +683,8 @@ begin
   else
   begin
     len := mormot.net.sock.send(TSocket(@self), Buf, len, MSG_NOSIGNAL);
-    // man send: Upon success, send() returns the number of bytes sent.
-    // Otherwise, -1 is returned and errno set to indicate the error.
+    // man send: Upon success, send() returns the number of bytes sent
+    // - otherwise, -1 is returned and errno set to indicate the error
     if len < 0 then
       result := NetLastError(NO_ERROR, rawError)
     else
@@ -702,9 +702,9 @@ begin
     len := mormot.net.sock.recv(TSocket(@self), Buf, len, 0);
     // man recv: Upon successful completion, recv() shall return the length of
     // the message in bytes. If no messages are available to be received and the
-    // peer has performed an orderly shutdown, recv() shall return 0.
-    // Otherwise, -1 shall be returned and errno set to indicate the error,
-    // which may be nrRetry if no data is available.
+    // peer has performed an orderly shutdown, recv() shall return 0
+    // - otherwise, -1 shall be returned and errno set to indicate the error,
+    // which may be nrRetry if no data is available
     if len <= 0 then
       if len = 0 then
         result := nrClosed
@@ -1392,6 +1392,7 @@ begin
   if (self = nil) or
      (socket = nil) or
      (byte(events) = 0) or
+     fTerminated or
      (fCount = fMaxSockets) or
      PtrUIntScanExists(pointer(fTagSocket), fCount, PtrUInt(socket)) then
     exit;
@@ -1442,6 +1443,7 @@ begin
   result := false; // error
   results.Count := 0;
   if (self = nil) or
+     fTerminated or
      (fCount = 0) then
     exit;
   n := fRead.fd_count; // fill local rd before select()
@@ -1586,7 +1588,11 @@ type
     over: array[wieRecv .. wieConnect] of TOverlappedEvent;
     tag: TPollSocketTag;
     socket: TSocket;
+    owner: TWinIocp; // owns fOne, including events forwarded to another IOCP
+    pending: integer; // active I/O, posting calls and dispatched callbacks
     recvclosing: boolean;
+    retired: boolean; // Unsubscribe() accepted; don't dispatch new callbacks
+    closed: boolean;  // closesocket() already done in Unsubscribe()
   end;
 
 
@@ -1638,6 +1644,35 @@ end;
 
 { TWinIocp }
 
+// discard an IOCP completion without invoking the application callback
+// - used when GetNext() races Terminate
+// - for Enqueue(), ov is directly the subscription. For Winsock completions,
+// ov points to an embedded TOverlapped, as decoded in GetNext()
+function IocpFinishDiscarded(ov, completionkey: pointer): boolean;
+var
+  one: PIocpSubscription;
+  event: TWinIocpEvent;
+begin
+  result := false;
+  if (ov = nil) or
+     (completionkey = nil) then
+    exit; // timeout or Terminate() notification: no owned reference
+  one := ov;
+  if (PtrUInt(completionkey) - 1) > PtrUInt(high(TWinIocpEvent)) then
+  begin
+    inc(POverlapped(one));
+    event := wieRecv;
+    PByte(@event)^ := PByte(one)^;
+    if event > wieConnect then
+      exit; // corrupt overlapped structure: never release an unknown slot
+    dec(PByte(one), PtrUInt(@PIocpSubscription(nil)^.over[event].event));
+    if pointer(one^.head.sequence) <> completionkey then
+      exit; // stale completion: do not release a recycled slot
+  end;
+  one^.owner.FinishNext(pointer(one)); // may be forwarded to another IOCP
+  result := true;
+end;
+
 constructor TWinIocp.Create(processing: integer; options: TWinIocpOptions);
 begin
   if processing = 0 then
@@ -1672,7 +1707,7 @@ var
   sub: PIocpSubscription;
 begin
   if Assigned(fOnLog) then
-    fOnLog(sllDebug, 'Destroy count=%', [fOne.Count], self);
+    fOnLog(sllDebug, 'Destroy count=% posted=%', [fOne.Count, fPosted], self);
   // notify the queue we are about to close
   if not fTerminated then
     Terminate;
@@ -1725,7 +1760,8 @@ begin
           fOnLog(sllWarning, 'Destroy: % sock=% unexpected recv=% %', [txt,
             pointer(sub^.socket), tmplen, WinErrorShort(err)], self);
       end;
-      if wioUnsubscribeShutdownSocket in fOptions then
+      if (wioUnsubscribeShutdownSocket in fOptions) and
+         not sub^.closed then
       begin
         res := TNetSocket(sub^.socket).Close;
         if Assigned(fOnLog) and
@@ -1763,6 +1799,7 @@ begin
   if setsockopt(TSocket(socket), SOL_SOCKET, SO_LINGER, @lg, SizeOf(lg)) <> NO_ERROR then
     raise EWinIocp.Create('TWinIocp.Subscribe: SO_LINGER reset failed');
   o := fOne.New; // returned o^ is filled with zeros
+  o^.owner := self; // Enqueue() can forward between different IOCP queues
   o^.tag := tag;
   o^.socket := TSocket(socket);
   for e := low(o^.over) to high(o^.over) do
@@ -1784,8 +1821,7 @@ const
   ACCEPTEX_SIZE = SOCKADDR_SIZE + 16;
 
 function TWinIocp.PrepareNext(const ctxt: ShortString; one: PWinIocpSubscription;
-  event: TWinIocpEvent; buf: pointer; buflen: integer;
-  netsock: TNetSocket): boolean;
+  event: TWinIocpEvent; buf: pointer; buflen: integer; netsock: TNetSocket): boolean;
 var
   bytes, flags, err: cardinal;
   o: PIocpSubscription absolute one;
@@ -1809,101 +1845,127 @@ begin
      (one = nil) or
      fTerminated then
     exit;
-  if event > high(o^.over) then
-    raise EWinIocp.CreateFmt('TWinIocp.PrepareNext: unexpected %s on %x',
-      [IOCP_EVENT[event], integer(o^.socket)]); // fatal logic error
-  oe := @o^.over[event]; // each event has its own TOverlappedEvent buffer
-  if (wioLockEvent in fOptions) and
-     not oe^.prepared.TryLock then
-    raise EWinIocp.CreateFmt('TWinIocp.PrepareNext: concurrent %s on %x',
-      [IOCP_EVENT[event], integer(o^.socket)]);
-  err := NO_ERROR;
-  fatal := nil;
-  bytes := 0;
-  flags := 0;
-  if buflen <= 0 then
-  begin
-    buf := nil; // ensure consistent TWsaBuf
-    buflen := 0;
-  end;
-  oe^.buf.pBuffer := buf;
-  oe^.buf.cLength := buflen;
-  case event of
-    wieRecv:
-      // from mormot.net.async: overlapped read with buflen=0 to avoid WSAENOBUFS
-      // and work with regular sockets recv() calls like TPollSocketAbstract
-      DoCheck(WSARecv(o^.socket, oe^.buf, 1, bytes, flags, @oe^.overlapped) = NO_ERROR);
-    wieSend:
-      // from mormot.net.async: overlapped write with buf/buflen = connection.fWr
-      // to avoid GetNext returning with no delay (and save a syscall)
-      DoCheck(WSASend(o^.socket, oe^.buf, 1, bytes, 0, @oe^.overlapped) = NO_ERROR);
-    wieAccept:
-      // overlapped AcceptEx() to be followed by GetNextAcceptAndPrepare()
-      // from mormot.net.async: not used, unless IOCP_ACCEPTEX is defined
-      if Assigned(acceptex) and
-         Assigned(getacceptexsockaddrs) then
-        if (fAcceptSocket = nil) and
-           fAcceptExUsed.TryLock then // a single AcceptEx() at a time
-        begin
-          if fAcceptExBuf = nil then
-            SetLength(fAcceptExBuf, ACCEPTEX_SIZE * 2);
-          if netsock = nil then
-            netsock := TNetSocket(socket(AF_INET, SOCK_STREAM, IPPROTO_IP));
-          fAcceptSocket := netsock;
-          DoCheck(acceptex(o^.Socket, TSocket(netsock), pointer(fAcceptExBuf),
-            0, ACCEPTEX_SIZE, ACCEPTEX_SIZE, bytes, @oe^.overlapped));
-          if not result then
-            AcceptSocketCloseAndUnlock; // release AcceptEx() lock on failure
-        end
-        else
-          fatal := 'concurrent wieAccept'
-      else
-         fatal := 'no acceptex() API';
-    wieConnect:
-      // overlapped ConnextEx()
-      // from mormot.net.async: used by THttpAsyncClientConnections.StartRequest
-      if Assigned(connectex) then
-        if Assigned(buf) and
-           (PNetAddr(buf)^.Size = buflen) then
-          if Assigned(netsock) then
-            // connectex() requires an explicit bind (implicit in plain connect)
-            DoCheck((bind(TSocket(netsock), PSockAddr(buf), buflen) = NO_ERROR) and
-                     connectex(TSocket(netsock), PSockAddr(buf), buflen,
-                       nil, 0, bytes, @oe^.overlapped))
-          else
-            fatal := 'no supplied netsock'
-        else
-          fatal := 'no supplied netaddr/buf'
-      else
-         fatal := 'no connectex() API';
-    else
-       fatal := 'unexpected event';
+  LockedInc32(@o^.pending); // keep the slot alive through the posting call
+  try
+    if o^.retired and
+       (ctxt <> 'unsub') then
+      exit; // prevent a new user I/O from being posted after Unsubscribe()
+    if event > high(o^.over) then
+      raise EWinIocp.CreateFmt('TWinIocp.PrepareNext: unexpected %s on %x',
+        [IOCP_EVENT[event], integer(o^.socket)]); // fatal logic error
+    oe := @o^.over[event]; // each event has its own TOverlappedEvent buffer
+    if (wioLockEvent in fOptions) and
+       not oe^.prepared.TryLock then
+      raise EWinIocp.CreateFmt('TWinIocp.PrepareNext: concurrent %s on %x',
+        [IOCP_EVENT[event], integer(o^.socket)]);
+    err := NO_ERROR;
+    fatal := nil;
+    bytes := 0;
+    flags := 0;
+    if buflen <= 0 then
+    begin
+      buf := nil; // ensure consistent TWsaBuf
+      buflen := 0;
     end;
-  if result then
-    LockedInc32(@fPosted)
-  else if wioLockEvent in fOptions then // release lock on failure
-    oe^.prepared.UnLock;
-  if fatal <> nil then // logic error: need to fix the code -> raise EWinIocp
-    raise EWinIocp.CreateFmt('TWinIocp.PrepareNext(%s) %s: %s on %x',
-      [IOCP_EVENT[event], ctxt, fatal, integer(o^.socket)]);
-  if Assigned(fOnLog) then
+    oe^.buf.pBuffer := buf;
+    oe^.buf.cLength := buflen;
+    LockedInc32(@o^.pending); // before the call - may complete at once
+    case event of
+      wieRecv:
+        // from mormot.net.async: overlapped read with buflen=0 to avoid WSAENOBUFS
+        // and work with regular sockets recv() calls like TPollSocketAbstract
+        DoCheck(WSARecv(o^.socket, oe^.buf, 1, bytes, flags, @oe^.overlapped) = NO_ERROR);
+      wieSend:
+        // from mormot.net.async: overlapped write with buf/buflen = connection.fWr
+        // to avoid GetNext returning with no delay (and save a syscall)
+        DoCheck(WSASend(o^.socket, oe^.buf, 1, bytes, 0, @oe^.overlapped) = NO_ERROR);
+      wieAccept:
+        // overlapped AcceptEx() to be followed by GetNextAcceptAndPrepare()
+        // from mormot.net.async: not used, unless IOCP_ACCEPTEX is defined
+        if Assigned(acceptex) and
+           Assigned(getacceptexsockaddrs) then
+          if (fAcceptSocket = nil) and
+             fAcceptExUsed.TryLock then // a single AcceptEx() at a time
+          begin
+            if fAcceptExBuf = nil then
+              SetLength(fAcceptExBuf, ACCEPTEX_SIZE * 2);
+            if netsock = nil then
+              netsock := TNetSocket(socket(AF_INET, SOCK_STREAM, IPPROTO_IP));
+            fAcceptSocket := netsock;
+            DoCheck(acceptex(o^.Socket, TSocket(netsock), pointer(fAcceptExBuf),
+              0, ACCEPTEX_SIZE, ACCEPTEX_SIZE, bytes, @oe^.overlapped));
+            if not result then
+              AcceptSocketCloseAndUnlock; // release AcceptEx() lock on failure
+          end
+          else
+            fatal := 'concurrent wieAccept'
+        else
+           fatal := 'no acceptex() API';
+      wieConnect:
+        // overlapped ConnextEx()
+        // from mormot.net.async: used by THttpAsyncClientConnections.StartRequest
+        if Assigned(connectex) then
+          if Assigned(buf) and
+             (PNetAddr(buf)^.Size = buflen) then
+            if Assigned(netsock) then
+              // connectex() requires an explicit bind (implicit in plain connect)
+              DoCheck((bind(TSocket(netsock), PSockAddr(buf), buflen) = NO_ERROR) and
+                       connectex(TSocket(netsock), PSockAddr(buf), buflen,
+                         nil, 0, bytes, @oe^.overlapped))
+            else
+              fatal := 'no supplied netsock'
+          else
+            fatal := 'no supplied netaddr/buf'
+        else
+           fatal := 'no connectex() API';
+      else
+         fatal := 'unexpected event';
+      end;
     if result then
-      fOnLog(sllTrace, 'PrepareNext(%%,%) %',
-        [IOCP_EVENT[event], pointer(o^.socket), buflen, ctxt], self)
+      LockedInc32(@fPosted)
     else
-      fOnLog(sllDebug, 'PrepareNext(%%) %: error % %', [IOCP_EVENT[event],
-        pointer(o^.socket), ctxt, err, WinErrorConstant(err)^], self);
+    begin
+      LockedDec32(@o^.pending); // no completion will come
+      if wioLockEvent in fOptions then // release lock on failure
+        oe^.prepared.UnLock;
+    end;
+    if fatal <> nil then // logic error: need to fix the code -> raise EWinIocp
+      raise EWinIocp.CreateFmt('TWinIocp.PrepareNext(%s) %s: %s on %x',
+        [IOCP_EVENT[event], ctxt, fatal, integer(o^.socket)]);
+    if Assigned(fOnLog) then
+      if result then
+        fOnLog(sllTrace, 'PrepareNext(%%,%) %',
+          [IOCP_EVENT[event], pointer(o^.socket), buflen, ctxt], self)
+      else
+        fOnLog(sllDebug, 'PrepareNext(%%) %: error % %', [IOCP_EVENT[event],
+          pointer(o^.socket), ctxt, err, WinErrorConstant(err)^], self);
+  finally
+    FinishNext(one); // posting itself may outlive a completed I/O
+  end;
 end;
 
 function TWinIocp.Enqueue(one: PWinIocpSubscription; event: TWinIocpEvent;
   bytes: cardinal): boolean;
 var
   seq: pointer;
+  o: PIocpSubscription;
+  owner: TWinIocp;
 begin
   result := false;
   if (self = nil) or
-     fTerminated then
+     fTerminated or
+     (one = nil) then
     exit;
+  o := pointer(one);
+  owner := o^.owner;
+  // an Enqueue event (possibly on another IOCP queue) owns a reference until
+  // the receiving worker invokes FinishNext(), just like a real I/O event
+  LockedInc32(@o^.pending);
+  if o^.retired then
+  begin
+    owner.FinishNext(one);
+    exit;
+  end;
   // 65535 < seq < MaxInt from PrepareNext(), seq=nil from Terminate
   seq := pointer(ord(event) + 1);
   result := IocpPostQueuedStatus(fIocp, bytes, seq, {overlap=}pointer(one));
@@ -1912,15 +1974,53 @@ begin
   if Assigned(fOnLog) then
     fOnLog(sllTrace, 'Enqueue(one=% % %)=%',
       [one, IOCP_EVENT[event], bytes, result], self);
+  if not result then
+    owner.FinishNext(one);
+end;
+
+procedure TWinIocp.FinishNext(one: PWinIocpSubscription);
+var
+  o: PIocpSubscription;
+  owner: TWinIocp;
+  res: TNetResult;
+  sll: TSynLogLevel;
+begin
+  if one = nil then
+    exit;
+  o := pointer(one);
+  owner := o^.owner;
+  if owner <> self then
+  begin
+    owner.FinishNext(one); // forwarded event: release on the original owner
+    exit;
+  end;
+  if InterlockedDecrement(o^.pending) <> 0 then
+    exit; // other I/O, posting or callback still owns the subscription
+  if not o^.retired then
+    exit; // active Subscribe() may submit future operations
+  // we are the last owner, and Unsubscribe() prevented new operations
+  if o^.recvclosing and
+     not o^.closed then
+  begin
+    res := nrOk;
+    sll := sllTrace;
+    if closesocket(o^.socket) <> NOERROR then
+    begin
+      sll := sllError;
+      res := NetLastError;
+    end;
+    if Assigned(fOnLog) then
+      fOnLog(sll, 'FinishNext unsub closesocket=%', [_NR[res]], self);
+  end;
+  fOne.Free(o);
 end;
 
 function TWinIocp.GetNext(timeoutms: cardinal;
   out event: TWinIocpEvent; out bytes: cardinal): PWinIocpSubscription;
 var
-  ov, completionkey, sock: pointer;
+  ov, completionkey, sock, seq: pointer;
   e: PtrUInt;
   sll: TSynLogLevel;
-  res: TNetResult;
   err, flags: cardinal;
   one: PIocpSubscription;
   oe: POverlappedEvent;
@@ -1941,26 +2041,40 @@ begin
       if ov <> nil then
         err := GetLastError; // decoded by WSAGetOverlappedResult() below
     LockedDec32(@fWaiting);
-    if fTerminated or
-       (ov = nil) or // no overlapped: fIocp handle is likely to be closed
-       (completionkey = nil) then // nil from Terminate
+    if (ov = nil) or // timeout or wake-up from Terminate()
+       (completionkey = nil) then
       exit;
     LockedDec32(@fPosted);
+    if fTerminated then
+    begin
+      // a real completion may win the race against Terminate(): its
+      // reference belongs to this worker and must not be lost at shutdown
+      if not IocpFinishDiscarded(ov, completionkey) and
+         Assigned(fOnLog) then
+        fOnLog(sllWarning, 'GetNext: invalid shutdown completion % %',
+          [ov, completionkey], self);
+      exit;
+    end;
     // check first if was not a direct event from Enqueue()
     e := PtrUInt(completionkey) - 1;
     if e <= PtrUInt(ord(high(event))) then
     begin
       // completionkey was pointer(ord(event) + 1) from Enqueue()
       PByte(@event)^ := e;
-      result := ov; // Enqueue() used pointer(one) as overlapped parameter
-      if not Assigned(fOnLog) then
-        exit;
-      sock := pointer(PIocpSubscription(result)^.socket);
-      if bytes = 0 then
-        fOnLog(sllTrace, 'GetNext=Enqueue %%', [IOCP_EVENT[event], sock], self)
-      else
-        fOnLog(sllTrace, 'GetNext=Enqueue %% bytes=%',
-          [IOCP_EVENT[event], sock, bytes], self);
+      one := ov; // Enqueue() owns its own reference, even across IOCP queues
+      sock := pointer(one^.socket);
+      if Assigned(fOnLog) then
+        if bytes = 0 then
+          fOnLog(sllTrace, 'GetNext=Enqueue %%', [IOCP_EVENT[event], sock], self)
+        else
+          fOnLog(sllTrace, 'GetNext=Enqueue %% bytes=%',
+            [IOCP_EVENT[event], sock, bytes], self);
+      if one^.retired then
+      begin
+        one^.owner.FinishNext(pointer(one)); // suppress stale forwarded event
+        continue;
+      end;
+      result := pointer(one); // reference now belongs to caller
       exit;
     end;
     // O(1) decode overlapped socket notification from PrepareNext()
@@ -1972,7 +2086,8 @@ begin
     dec(PByte(one), PtrUInt(@PIocpSubscription(nil)^.over[event].event));
     // now one^ points to PWinIocpSubscription/PIocpSubscription
     sock := pointer(one^.socket);
-    if pointer(one^.head.sequence) <> completionkey then
+    seq := pointer(one^.head.sequence);
+    if seq <> completionkey then
       sll := sllWarning // detect and ignore ABA race condition
     else
     begin
@@ -1994,30 +2109,17 @@ begin
         else
           sll := sllError; // this TOverlappedEvent should be locked/prepared
       end;
-      if one^.recvclosing then
+      // do not release this completion here if it will be returned to the caller
+      if one^.retired then
       begin
-        // delayed wioUnsubscribeShutdownSocket clean closing
-        // - documented pattern: shutdown(SD_SEND) + WSARecv()=0 + closesocket
-        res := nrOk;
-        if event = wieRecv then
-        begin
-          if closesocket(one^.socket) <> NOERROR then
-          begin
-            sll := sllError;
-            res := NetLastError;
-          end;
-          if not fOne.Free(one) then // eventually release this slot
-            sll := sllWarning;
-        end
-        else
-          sll := sllWarning; // continue: closesocket() on very last wieRecv
         if Assigned(fOnLog) then
-          fOnLog(sll, 'GetNext=%% unsub closesocket=%',
-            [IOCP_EVENT[event], sock, _NR[res]], self);
+          fOnLog(sllTrace, 'GetNext=%% unsub pending=%',
+            [IOCP_EVENT[event], sock, one^.pending], self);
+        one^.owner.FinishNext(pointer(one));
         continue;
       end;
       if sll = sllTrace then
-        result := pointer(one); // notify caller of a valid event
+        result := pointer(one); // transfer I/O ref to caller
     end;
     if Assigned(fOnLog) then
       if sll = sllTrace then
@@ -2028,7 +2130,10 @@ begin
             [IOCP_EVENT[event], sock, bytes], self)
       else
         fOnLog(sll, 'GetNext=%% %=%', [IOCP_EVENT[event],
-          sock, pointer(one^.head.sequence), completionkey], self);
+          sock, seq, completionkey], self);
+    if (seq = completionkey) and
+       (result = nil) then
+      one^.owner.FinishNext(pointer(one)); // discarded completion
   until result <> nil;
 end;
 
@@ -2121,31 +2226,42 @@ begin
      (o = nil) or
      not LockedExc(PPtrUInt(@one)^, 0, PtrUInt(o)) then // CAS one := nil
     exit;
-  res := nrOK;
-  if Assigned(fOnLog) then
-    fOnLog(sllTrace, 'UnSubscribe(socket=% seq=%) cnt=% %',
-      [pointer(o^.socket), pointer(o^.head.sequence), Count - 1, _NR[res]], self);
-  if wioUnsubscribeShutdownSocket in fOptions then
-  begin
-    // on Windows, ShutdownAndClose() would prematurely abort the socket
-    // because closesocket() is aborting any pending task
-    // https://lenholgate.com/blog/2008/04/socket-connection-termination.html
-    // https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-shutdown
-    // - user code may call send() directly without wieSend IOCP (e.g.
-    // mormot.net.async) so we need more than a flag
-    // - follow documented pattern: shutdown(SD_SEND) + recv()=0 + closesocket
-    shutdown(o^.socket, SHUT_WR); // = SD_SEND
-    o^.recvclosing := true; // flag for GetNext() to call closesocket()
-    if PrepareNext('unsub', pointer(o), wieRecv) then
+  // o^.pending CAS protects both shutdown and posting the last WSARecv()
+  LockedInc32(@o^.pending);
+  try
+    if wioUnsubscribeShutdownSocket in fOptions then
     begin
-      // started async WSARecv() until the function completes with success
-      result := true;
-      exit;
-    end
-    else // if failed, graceful disconnect is not possible (already closed)
-      closesocket(o^.socket);
+      // preserve graceful shutdown: FIN first, then drain pending receive I/O
+      shutdown(o^.socket, SHUT_WR); // = SD_SEND
+      o^.recvclosing := true;
+    end;
+    o^.retired := true; // no new completion may be dispatched to a caller
+    res := nrOK;
+    if Assigned(fOnLog) then
+      fOnLog(sllTrace, 'UnSubscribe(socket=% seq=%) cnt=% %',
+        [pointer(o^.socket), pointer(o^.head.sequence), Count - 1, _NR[res]], self);
+    if o^.recvclosing then
+    begin
+      try
+        if not PrepareNext('unsub', pointer(o), wieRecv) then
+        begin
+          // no graceful receive: abort and let pending completions drain
+          closesocket(o^.socket);
+          o^.closed := true;
+        end;
+      except
+        // even when PrepareNext() raises (e.g. wioLockEvent), do not leak
+        // the subscription or leave outstanding I/O waiting indefinitely
+        closesocket(o^.socket);
+        o^.closed := true;
+        raise;
+      end;
+    end;
+    result := true;
+  finally
+    // the last FinishNext() closes and recycles the slot, never earlier
+    FinishNext(pointer(o));
   end;
-  result := fOne.Free(o); // one^.sequence will avoid ABA problem in GetNext()
 end;
 
 
@@ -3167,9 +3283,9 @@ begin
         (res <> SEC_E_INCOMPLETE_MESSAGE);
   // fInputCount is intentionally NOT reset here
   CheckOK('HandshakeStep', res);
-  // On SEC_E_OK, SChannel may return SECBUFFER_EXTRA containing
-  // application records already received together with the final
-  // handshake message. Receive() must decrypt those bytes first.
+  // on SEC_E_OK, SChannel may return SECBUFFER_EXTRA containing application
+  // records already received together with the final handshake message:
+  // Receive() must decrypt those bytes first
   fCipherName := '';
   CheckOK('QueryContextAttributesW',
     QueryContextAttributesW(

@@ -451,7 +451,8 @@ type
     wEleven_64,
     wServer2019_64,
     wServer2022_64,
-    wServer2025_64);
+    wServer2025_64,
+    wServer2028_64);
 
   /// the running Operating System, encoded as a 32-bit integer
   TOperatingSystemVersion = packed record
@@ -536,7 +537,8 @@ const
     '11 64bit',             // wEleven_64
     'Server 2019 64bit',    // wServer2019_64
     'Server 2022 64bit',    // wServer2022_64
-    'Server 2025 64bit');   // wServer2025_64
+    'Server 2025 64bit',    // wServer2025_64
+    'Server 2028 64bit');   // wServer2028_64
 
   /// the recognized Windows versions which are 32-bit
   WINDOWS_32 = [
@@ -2585,6 +2587,7 @@ type
 function IsExtendedPathName(const Name: TFileName): boolean;
 
 var
+  kernelHandle, ntHandle: THandle;
   // Slim Reader/Writer (SRW) API exclusive mode - fallback to TLightLock on XP
   InitializeSRWLock,
   AcquireSRWLockExclusive,
@@ -3309,6 +3312,11 @@ function DeleteFile(const aFileName: TFileName): boolean;
 // and support FileName longer than MAX_PATH
 function RenameFile(const aOld, aNew: TFileName): boolean;
 
+/// same as DeleteFile(aNew) + RenameFile(aOld, aNew)
+// - use MoveFileExW() Windows API in an atomic way, but plain RenameFile() on
+// POSIX since libc __rename() already delete and replace any existing file
+function ReplaceFile(const aOld, aNew: TFileName): boolean;
+
 /// redefined here to avoid warning to include "Windows" in uses clause
 // and support FileName longer than MAX_PATH
 function RemoveDir(const aDirName: TFileName): boolean;
@@ -3458,7 +3466,13 @@ type
     constructor CreateRead(const aFileName: TFileName);
     /// open for writing or create a non-existing file from its name
     // - use fmCreate if aFileName does not exists, or fmOpenWrite otherwise
-    constructor CreateWrite(const aFileName: TFileName);
+    // - aShareMode is applied in both cases, and defaults to fmShareRead
+    // - the additional parameter also makes this signature distinct from
+    // CreateRead(), so that C++Builder can reach both (avoid Delphi W1029)
+    // - aShareMode is an integer, as for FileOpen/FileCreate, and not a
+    // cardinal, which would collide with Create(aFileName, Mode) instead
+    constructor CreateWrite(const aFileName: TFileName;
+      aShareMode: integer = fmShareRead);
     /// explictely close the handle if needed
     destructor Destroy; override;
     /// overriden to use our FileSeek64() function
@@ -6649,8 +6663,7 @@ type
     /// send some data to the process stdin, with the roStdinPipe option
     // - returns false on error, e.g. if the process ended
     // - on POSIX, Start() with roStdinPipe calls SigPipeIntercept, so that
-    // writing to an ended process does not raise SIGPIPE - but SigPipeIntercept
-    // does nothing yet on Delphi POSIX
+    // writing to an ended process does not raise SIGPIPE
     function Write(const data: RawByteString): boolean; overload;
     /// send some data to the process stdin, with the roStdinPipe option
     function Write(p: pointer; len: PtrInt): boolean; overload;
@@ -6940,20 +6953,20 @@ end;
 { ****************** Gather Operating System Information }
 
 const // cf https://preview.changewindows.org/platforms/pc
-  DESKTOP_INT: array[0 .. 20] of cardinal = (
+  DESKTOP_INT: array[0 .. 21] of cardinal = (
      10240,  10586,  14393,  15063,  16299,  17134,  17763,  18362,  18363,
      19041,  19042,  19043,  19044,  19045,  22000,  22621,  22631,  26100,
-     26200,  26300, 29570); // detect 27H2 Canary builds since 17/4/2026
+     26200,  26300,  28000,  29570);
   DESKTOP_TXT: array[0 .. high(DESKTOP_INT)] of TTemp4  = (
     '1507', '1511', '1607', '1703', '1709', '1803', '1809', '1903', '1909',
     '2004', '20H2', '21H1', '21H2', '22H2', '21H2', '22H2', '23H2', '24H2',
-    '25H2', '26H2', '27H2'); // stored as 32-bit cardinal = TTemp4
-  SERVER_INT: array[0 .. 11] of cardinal = (
+    '25H2', '26H2', '26H1', '27H2'); // stored as 32-bit cardinal = TTemp4
+  SERVER_INT: array[0 .. 12] of cardinal = (
     14393,  16299,  17134,  17763,  18362,  18363,  19041,  19042,  20348,
-    25398,  26100, 29651);   // detect 26H2 Canary builds since 24/8/2026
+    25398,  26100,  29651,  29706);
   SERVER_TXT: array[0 .. high(SERVER_INT), 0 .. 3] of AnsiChar = (
     '1607', '1709', '1803', '1809', '1903', '1909', '2004', '20H2', '21H2',
-    '23H2', '24H2', '26H2');
+    '23H2', '24H2', '26H2', '27H2');
 
 function FindOsBuild(c: cardinal; hi: PtrInt; b, t: PCardinalArray): cardinal;
 begin
@@ -6982,7 +6995,7 @@ begin
     wServer2016, wServer2016_64, wServer2019_64, wServer2022_64, wServer2025_64:
       txt4 := FindOsBuild(txt4, high(SERVER_INT), @SERVER_INT, @SERVER_TXT);
   else
-    exit;
+    exit; // wServer2028_64 has no confirmed feature-release designation
   end;
   if txt4 = 0 then
     exit;
@@ -8211,13 +8224,14 @@ begin // raise EOSException on invalid handle/aFileName
   CreateFromHandle(FileOpenSequentialRead(aFileName), aFileName);
 end;
 
-constructor TFileStreamEx.CreateWrite(const aFileName: TFileName);
+constructor TFileStreamEx.CreateWrite(const aFileName: TFileName;
+  aShareMode: integer);
 var
   h: THandle;
 begin
-  h := FileOpen(aFileName, fmOpenReadWrite or fmShareRead);
+  h := FileOpen(aFileName, fmOpenReadWrite or aShareMode);
   if not ValidHandle(h) then // we may need to create the file
-    h := FileCreate(aFileName, fmShareRead);
+    h := FileCreate(aFileName, aShareMode);
   CreateFromHandle(h, aFileName); // raise EOSException on invalid h
 end;
 
@@ -10518,6 +10532,8 @@ begin
   with Executable do            // retrieve Executable + Host/User info
   begin
     ProgramFileName := ExpandFileName(ParamStr(0)); // main executable from RTL
+    if ParamUtf8 = nil then // e.g. Delphi Android NativeActivity: no argv
+      SetLength(ParamUtf8, 1);
     _toutf8(ProgramFileName, ParamUtf8[0]);
     ProgramFilePath := ExtractFilePath(ProgramFileName);
     ProgramName := GetFileNameWithoutExtOrPath(ProgramFileName);

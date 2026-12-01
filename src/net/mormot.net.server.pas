@@ -376,14 +376,27 @@ type
   /// a dynamic array of TConnectionAsyncHandle identifiers
   TConnectionAsyncHandleDynArray = array of TConnectionAsyncHandle;
 
+  /// the state of a THttpServerRequest chunked response
+  // - hcrNone is a regular response, built from OutContent once Request() returned
+  // - hcrStarted means BeginChunkedResponse sent the headers: SendChunk() may be
+  // called, and the body ends when Request() returns (or at EndChunkedResponse)
+  // - hcrEnded and hcrAborted mean the body was finished, normally or not
+  THttpServerChunkedState = (
+    hcrNone,
+    hcrStarted,
+    hcrEnded,
+    hcrAborted);
+
   /// a generic input/output structure used for HTTP server requests
   // - URL/Method/InHeaders/InContent properties are input parameters
   // - OutContent/OutContentType/OutCustomHeader are output parameters
   THttpServerRequest = class(THttpServerRequestAbstract)
   protected
     fServer: THttpServerGeneric;
-    fConnectionAsyncHandle: TConnectionAsyncHandle;
+    fConnectionAsyncHandle: TConnectionAsyncHandle; // 32-bit
+    fChunkedState: THttpServerChunkedState;         // 8-bit
     fErrorMessage: string;
+    fChunkedSocket: TObject;  // THttpServerSocket set by THttpServer.Process
     fTempWriter: TJsonWriter; // reused between SetOutJson() calls
     function GetFullUrl: RawUtf8; virtual;
     procedure DoPurgeHeaders;
@@ -407,7 +420,23 @@ type
     destructor Destroy; override;
     /// prepare one reusable HTTP State Machine for sending the response
     function SetupResponse(var Context: THttpRequestContext;
-      CompressGz, MaxSizeAtOnce: integer): PRawByteStringBuffer;
+      CompressGz, MaxSizeAtOnce: integer;
+      Chunked: boolean = false): PRawByteStringBuffer;
+    /// send status and headers now, then stream a body during Request()
+    // - uses RespStatus, OutContentType and OutCustomHeaders; any OutContent
+    // is sent as the first chunk; status and headers must not change afterwards
+    // - HTTP/1.1 uses chunked encoding; HTTP/1.0 closes the connection
+    // - only THttpServer supports this feature; no automatic compression
+    // - returns false if unsupported or sending failed; fall back to a normal
+    // response only if ChunkedState = hcrNone
+    function BeginChunkedResponse: boolean; virtual;
+    /// send one piece of the response; false on failure (aborts the stream)
+    function SendChunk(Data: pointer; Len: PtrInt): boolean; virtual;
+    /// finish the response; implicitly called when Request() returns
+    // - default Aborted=true closes without sending the HTTP/1.1 terminating chunk
+    procedure EndChunkedResponse(Aborted: boolean = true); virtual;
+    /// best-effort check for client disconnection without sending data
+    function ChunkedConnected: boolean; virtual;
     /// just a wrapper around fErrorMessage := FormatString()
     procedure SetErrorMessage(const Fmt: RawUtf8; const Args: array of const);
     /// append a "Repr-Digest:" HTTP header to the request output
@@ -442,6 +471,9 @@ type
     /// optional error message which will be used by SetupResponse
     property ErrorMessage: string
       read fErrorMessage write fErrorMessage;
+    /// current streaming response state
+    property ChunkedState: THttpServerChunkedState
+      read fChunkedState;
     /// for THttpApiServer, input parameter containing the caller full URL
     property FullUrl: RawUtf8
       read GetFullUrl;
@@ -634,8 +666,10 @@ type
     // DB request) has been executed
     // - warning: this void implementation will raise an EHttpServer exception -
     // inherited classes should override it, e.g. as in THttpAsyncServer
+    // - CustomHeaders could supply some CRLF separated response headers
     procedure AsyncResponse(Connection: TConnectionAsyncHandle;
-      const Content, ContentType: RawUtf8; Status: cardinal = HTTP_SUCCESS); virtual;
+      const Content, ContentType: RawUtf8; Status: cardinal = HTTP_SUCCESS;
+      const CustomHeaders: RawUtf8 = ''); virtual;
     /// send an asynchronous (JSON by default) response to the client
     procedure AsyncResponseFmt(Connection: TConnectionAsyncHandle;
       const ContentFmt: RawUtf8; const Args: array of const;
@@ -847,6 +881,8 @@ const
     [],
     [hsrHttp10]);
 
+  LAST_CHUNK: array[0..4] of byte = (ord('0'), 13, 10, 13, 10);
+
 /// some pre-computed CryptCertOpenSsl[caaRS256].New key for Windows
 // - the associated password is 'pass'
 // - was generated via X509.ToPkcs12(p12Legacy), i.e. encoded as SHA1-3DES
@@ -933,9 +969,7 @@ type
     procedure TaskProcess(aCaller: TSynThreadPoolWorkThread); virtual;
     function TaskProcessBody(aCaller: TSynThreadPoolWorkThread;
       aHeaderResult: THttpServerSocketGetRequestResult): boolean;
-    procedure DownloadBody; {$ifdef HASINLINE} inline; {$endif}
-    procedure GetBodyInMemory;
-    procedure GetBodyStream;
+    procedure DownloadBody;
     // implement fServer.OnBodyDownload in GetRequest - false if rejected as 415
     function DoOnBodyDownload: boolean; virtual;
   public
@@ -1120,7 +1154,7 @@ type
     procedure SetRegisterCompressGzStatic(Value: boolean);
     function ComputeWwwAuthenticate(Opaque: Int64): RawUtf8;
     function ComputeRejectBody(var Body: RawByteString; Opaque: Int64;
-      Status: integer; const ExtraHeader: RawUtf8 = ''): boolean;
+      Status: integer; const ExtraHeader: RawUtf8 = ''; E: Exception = nil): boolean;
       virtual; // return true for grWwwAuthenticate - ExtraHeader needs #13#10
     function Authorization(var Http: THttpRequestContext;
       Opaque: Int64): TAuthServerResult;
@@ -2233,6 +2267,8 @@ begin
   OutContentStreamDiscard; // paranoid: SetupResponse() did hand it over
   FastAssignNew(fOutContentType);
   FastAssignNew(fOutCustomHeaders);
+  fChunkedState := hcrNone;
+  fChunkedSocket := nil;
   fAuthenticationStatus := hraNone;
   fInternalFlags := [];
   FastAssignNew(fAuthenticatedUser);
@@ -2356,7 +2392,7 @@ const
     'HTTP/1.0 ');
 
 function THttpServerRequest.SetupResponse(var Context: THttpRequestContext;
-  CompressGz, MaxSizeAtOnce: integer): PRawByteStringBuffer;
+  CompressGz, MaxSizeAtOnce: integer; Chunked: boolean): PRawByteStringBuffer;
 var
   P: PUtf8Char;
   c: PShort31;
@@ -2407,10 +2443,10 @@ begin
   // append (and sanitize CRLF) custom headers from Request() method
   P := pointer(OutCustomHeaders);
   if P <> nil then
-    Context.HeadAddCustom(P, P + PStrLen(P - _STRLEN)^);
+    Context.HeadAddCustom(P, P + PStrLen(P - _STRLEN)^, Chunked);
   P := pointer(Context.ResponseHeaders);
   if P <> nil then // e.g. 'WWW-Authenticate: #####'#13#10
-    Context.HeadAddCustom(P, P + PStrLen(P - _STRLEN)^);
+    Context.HeadAddCustom(P, P + PStrLen(P - _STRLEN)^, Chunked);
   // generic headers
   if not (hhServer in Context.HeadCustom) then
     h^.Append(fServer.fRequestHeaders); // Server: and X-Powered-By:
@@ -2424,8 +2460,123 @@ begin
   else
     Context.ContentType := fOutContentType;
   fOutContent := ''; // dec RefCnt to release body memory ASAP
-  result := Context.CompressContentAndFinalizeHead(MaxSizeAtOnce); // set State
+  result := Context.CompressContentAndFinalizeHead(MaxSizeAtOnce, Chunked); // set State
   // now TAsyncConnectionsSockets.Write(result) should be called
+end;
+
+function THttpServerRequest.BeginChunkedResponse: boolean;
+var
+  sock: THttpServerSocket;
+  output: PRawByteStringBuffer;
+  first: RawByteString;
+begin
+  result := false;
+  if (fChunkedState <> hcrNone) or
+     (fChunkedSocket = nil) or
+     (fOutContentStream <> nil) or
+     (fOutContentType = STATICFILE_CONTENT_TYPE) or
+     (fErrorMessage <> '') or
+     ((fRespStatus <> 0) and
+      ((fRespStatus < HTTP_SUCCESS) or
+       (fRespStatus > 599) or
+       (fRespStatus = HTTP_NOCONTENT) or
+       (fRespStatus = HTTP_RESETCONTENT) or
+       (fRespStatus = HTTP_PARTIALCONTENT) or
+       (fRespStatus = HTTP_NOTMODIFIED))) then
+    exit; // unsupported server or incompatible response
+  sock := THttpServerSocket(fChunkedSocket);
+  if sock.Http.CommandMethod = 'CONNECT' then
+    exit;
+  first := fOutContent;
+  fOutContent := '';
+  sock.Http.ResponseFlags := sock.Http.ResponseFlags -
+    [rfAcceptRange, rfWantRange, rfRange];
+  if fRespStatus = 0 then
+    fRespStatus := HTTP_SUCCESS;
+  fChunkedState := hcrStarted;
+  try
+    output := SetupResponse(sock.Http, {compressgz=}-1,
+      THttpServer(fServer).fServerSendBufferSize, {chunked=}true);
+    if not sock.TrySndLow(output.Buffer, output.Len) then
+    begin
+      EndChunkedResponse;
+      exit;
+    end;
+    result := true;
+    if first <> '' then
+      result := SendChunk(pointer(first), length(first));
+  except
+    EndChunkedResponse;
+    raise;
+  end;
+end;
+
+function THttpServerRequest.SendChunk(Data: pointer; Len: PtrInt): boolean;
+var
+  sock: THttpServerSocket;
+  tmp: PRawByteStringBuffer;
+  hex: TShort15;
+begin
+  result := fChunkedState = hcrStarted;
+  if not result or
+     (Len = 0) then
+    exit; // a zero-sized chunk would end the body
+  if (Data = nil) or
+     (Len < 0) or
+     (Len > MaxInt - 32) then
+  begin
+    EndChunkedResponse;
+    result := false;
+    exit;
+  end;
+  sock := THttpServerSocket(fChunkedSocket);
+  if PCardinal(sock.Http.CommandMethod)^ = HEAD_32 then
+    exit; // HEAD: only the headers
+  if not (rfHttp10 in sock.Http.ResponseFlags) then // HTTP/1.0 = till the end
+  begin
+    // "<hexsize>"#13#10"<data>"#13#10 in a single TrySndLow()
+    tmp := @sock.Http.Process;
+    tmp^.Reset;
+    hex[0] := #0;
+    AppendShortIntHex(Len, hex);
+    tmp^.AppendShort(hex);
+    tmp^.AppendCRLF;
+    tmp^.Append(Data, Len);
+    tmp^.AppendCRLF;
+    Data := tmp.Buffer;
+    Len := tmp.Len;
+  end;
+  result := sock.TrySndLow(Data, Len);
+  if not result then
+    EndChunkedResponse;
+end;
+
+procedure THttpServerRequest.EndChunkedResponse(Aborted: boolean);
+var
+  sock: THttpServerSocket;
+begin
+  if fChunkedState <> hcrStarted then
+    exit;
+  sock := THttpServerSocket(fChunkedSocket);
+  if not Aborted and
+     not (rfHttp10 in sock.Http.ResponseFlags) and
+     (PCardinal(sock.Http.CommandMethod)^ <> HEAD_32) then
+    Aborted := not sock.TrySndLow(@LAST_CHUNK, SizeOf(LAST_CHUNK));
+  if Aborted then
+    fChunkedState := hcrAborted
+  else
+    fChunkedState := hcrEnded;
+  if Aborted or (rfHttp10 in sock.Http.ResponseFlags) then
+    sock.fKeepAliveClient := false;
+end;
+
+function THttpServerRequest.ChunkedConnected: boolean;
+begin
+  result := (fChunkedState = hcrStarted) and
+            not (THttpServerSocket(fChunkedSocket).SockReceivePending(0) in
+              [cspSocketError, cspSocketClosed, cspDataAvailableOnClosedSocket]);
+  if not result then
+    EndChunkedResponse;
 end;
 
 procedure THttpServerRequest.SetErrorMessage(const Fmt: RawUtf8;
@@ -2658,7 +2809,8 @@ begin
 end;
 
 procedure THttpServerGeneric.AsyncResponse(Connection: TConnectionAsyncHandle;
-  const Content, ContentType: RawUtf8; Status: cardinal);
+  const Content, ContentType: RawUtf8; Status: cardinal;
+  const CustomHeaders: RawUtf8);
 begin
   EHttpServer.RaiseUtf8('%.AsyncResponse is not implemented: try to use ' +
     'another server class, e.g. THttpAsyncServer', [self]);
@@ -3286,6 +3438,11 @@ begin
     if fRoute <> nil then
     begin
       cod := fRoute.Process(Ctxt);
+      if Ctxt.fChunkedState <> hcrNone then
+      begin
+        result := true;
+        exit;
+      end;
       if cod <> 0 then
       begin
         if (Ctxt.OutContent = '') and
@@ -3304,6 +3461,11 @@ begin
     end;
     // fallback to Request() / OnRequest main processing callback
     cod := DoBeforeRequest(Ctxt);
+    if Ctxt.fChunkedState <> hcrNone then
+    begin
+      result := true;
+      exit;
+    end;
     if cod <> 0 then
     begin
       Ctxt.RespStatus := cod;
@@ -3314,23 +3476,27 @@ begin
     end
     else
     begin
-      Ctxt.RespStatus := Request(Ctxt); // calls OnRequest event handler
+      cod := Request(Ctxt); // calls OnRequest event handler
+      if Ctxt.fChunkedState = hcrNone then
+        Ctxt.RespStatus := cod;
       if Ctxt.InContent <> '' then
         Ctxt.InContent := ''; // release memory ASAP
       cod := DoAfterRequest(Ctxt);
-      if cod > 0 then
+      if (cod > 0) and
+         (Ctxt.fChunkedState = hcrNone) then
         Ctxt.RespStatus := cod;
     end;
     result := true; // success
   except
     on E: Exception do
-    begin
-      // intercept and return Internal Server Error 500 on any fatal exception
-      Ctxt.RespStatus := HTTP_SERVERERROR;
-      Ctxt.SetErrorMessage('%: %', [E, E.Message]);
-      IncStat(grException);
-      // will keep soClose as result to shutdown the connection
-    end;
+      begin
+        // intercept and return Internal Server Error 500 on any fatal exception
+        if Ctxt.fChunkedState = hcrNone then
+          Ctxt.RespStatus := HTTP_SERVERERROR;
+        Ctxt.SetErrorMessage('%: %', [E, E.Message]);
+        IncStat(grException);
+        // will keep soClose as result to shutdown the connection
+      end;
   end;
 end;
 
@@ -3700,16 +3866,21 @@ end;
 
 function THttpServerSocketGeneric.ComputeRejectBody(
   var Body: RawByteString; Opaque: Int64; Status: integer;
-  const ExtraHeader: RawUtf8): boolean;
+  const ExtraHeader: RawUtf8; E: Exception): boolean;
 var
   reason: PRawUtf8;
-  auth, html: RawUtf8;
+  exc, auth, html: RawUtf8;
 begin
+  if E <> nil then
+    if PClass(E)^ = ESizeOverflow then
+      status := HTTP_PAYLOADTOOLARGE
+    else
+      Make([' Internal error was an ', E, '.'], exc);
   reason := StatusCodeToText(status); // customizable method
   FormatUtf8('<!DOCTYPE html><html><head><title>%</title></head>' +
              '<body style="font-family:verdana"><h1>%</h1>' +
-             '<p>Server rejected this request as % %.</body></html>',
-    [reason^, reason^, status, reason^], html);
+             '<p>Server rejected this request as % %.%</p></body></html>',
+    [reason^, reason^, status, reason^, exc], html);
   result := (status = HTTP_UNAUTHORIZED) and
             (fAuthorize <> hraNone);
   if result then // don't close the connection but set grWwwAuthenticate
@@ -4078,6 +4249,7 @@ var
   req: THttpServerRequest;
   output: PRawByteStringBuffer;
   dest: TRawByteStringBuffer;
+  ok: boolean;
 begin
   if (ClientSock = nil) or
      (ClientSock.Http.Headers = '') or
@@ -4093,18 +4265,26 @@ begin
     LockedInc32(@fCurrentProcess);
     // compute the response
     req.Prepare(ClientSock.Http, ClientSock.fRemoteIP, fAuthorize);
-    DoRequest(req);
-    output := req.SetupResponse(
-      ClientSock.Http, fCompressGz, fServerSendBufferSize);
+    req.fChunkedSocket := ClientSock;
+    ok := DoRequest(req);
+    output := nil;
+    if req.fChunkedState = hcrNone then
+      output := req.SetupResponse(
+        ClientSock.Http, fCompressGz, fServerSendBufferSize);
     if (hsoBan40xIP in fOptions) and
        fBanned.ShouldBan(req.RespStatus, ClientSock.fRemoteIP) then
       IncStat(grBanned);
     // send back the response
     if Terminated then
+    begin
+      req.EndChunkedResponse;
       exit;
+    end;
     if hfConnectionClose in ClientSock.Http.HeaderFlags then
       ClientSock.fKeepAliveClient := false;
-    if ClientSock.TrySndLow(output.Buffer, output.Len) then // header[+body]
+    if output = nil then
+      req.EndChunkedResponse({aborted:}not ok)
+    else if ClientSock.TrySndLow(output.Buffer, output.Len) then // header[+body]
       while not Terminated do
       begin
         case ClientSock.Http.State of
@@ -4167,14 +4347,6 @@ begin
   result := (fAborted in fFlags) or // inherited GetAborted
             ((fServer <> nil) and
              fServer.Terminated);   // abort e.g. any background SockRecvLn()
-end;
-
-procedure THttpServerSocket.DownloadBody; // properly inlined
-begin
-  if Http.ContentStream = nil then
-    GetBodyInMemory // default in-memory download into Http.Content
-  else
-    GetBodyStream;  // use Http.ContentStream from OnBodyDownload event
 end;
 
 procedure THttpServerSocket.TaskProcess(aCaller: TSynThreadPoolWorkThread);
@@ -4503,10 +4675,11 @@ begin
     else
       result := grHeaderReceived;
   except
-    on EHttpSocketOverflow do
-      result := grOversizedPayload; // e.g. chunked body over ContentMaxSize
     on E: Exception do
-      result := grException;
+      if PClass(E)^ = ESizeOverflow then
+        result := grOversizedPayload
+      else
+        result := grException;
   end;
 end;
 
@@ -4549,51 +4722,33 @@ begin // called from GetRequest() to process OnBodyDownload event
   end;
 end;
 
-procedure THttpServerSocket.GetBodyInMemory;
+procedure THttpServerSocket.DownloadBody;
+var
+  err: integer;
 begin
   try
-    GetBody; // default in-memory download into Http.Content
-  except
-    on EHttpSocketOverflow do
-    begin
-      // e.g. a chunked body over ContentMaxSize: report 413 before closing,
-      // as GetBodyStream does
-      fServer.ComputeRejectBody(Http.Content, 0, HTTP_PAYLOADTOOLARGE);
-      SockSendFlush(Http.Content);
-      raise; // the caller will close the connection
-    end;
-  end;
-end;
-
-procedure THttpServerSocket.GetBodyStream;
-begin
-  // download into the stream supplied by the OnBodyDownload event
-  try
+    // retrieve the HTTP body (after uncompression if necessary)
     GetBody(Http.ContentStream);
-    // the stream (and any spool file) remains during the request processing,
-    // as InContentStream - and is released by ProcessDone afterwards
-    Http.ContentInputDone;
+    if Http.ContentStream <> nil then
+      // the stream (and any spool file) remains during the request processing,
+      // as InContentStream - and is released by ProcessDone afterwards
+      Http.ContentInputDone;
   except
-    on EHttpSocketOverflow do
+    on E: Exception do
     begin
-      // e.g. a chunked body over ContentMaxSize: report 413 before closing
-      Http.ProcessDone; // release the stream + delete any partial spool file
-      fServer.ComputeRejectBody(Http.Content, 0, HTTP_PAYLOADTOOLARGE);
+      // guess the appropriate HTTP status code to return
+      if (Http.ContentStream <> nil) and
+         E.InheritsFrom(EWriteError) then
+        // e.g. ENOSPC when spooling the body: report it before closing
+        err := HTTP_INSUFFICIENTSTORAGE
+      else
+        err := HTTP_BADREQUEST;
+      // on fatal error, release the stream + delete any partial spool file
+      Http.ProcessDone;
+      // send back some human-readbale HTML error message
+      fServer.ComputeRejectBody(Http.Content, 0, err, '', E);
       SockSendFlush(Http.Content);
       raise; // the caller will close the connection
-    end;
-    on EStreamError do
-    begin
-      // e.g. ENOSPC when spooling the body: report it before closing
-      Http.ProcessDone; // release the stream + delete any partial spool file
-      fServer.ComputeRejectBody(Http.Content, 0, HTTP_INSUFFICIENTSTORAGE);
-      SockSendFlush(Http.Content);
-      raise; // the caller will close the connection
-    end;
-    on Exception do
-    begin
-      Http.ProcessDone; // release the stream + delete any partial spool file
-      raise;
     end;
   end;
 end;
@@ -4766,6 +4921,7 @@ constructor TSynThreadPoolTHttpServer.Create(Server: THttpServer;
   NumberOfThreads: integer);
 begin
   fServer := Server;
+  fOnThreadStart := fServer.fOnThreadStart; // so that OnThreadTerminate is called
   fOnThreadTerminate := fServer.fOnThreadTerminate;
   fBigBodySize := THREADPOOL_BIGBODYSIZE;
   fMaxBodyThreadCount := THREADPOOL_MAXWORKTHREADS;

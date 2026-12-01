@@ -496,6 +496,7 @@ type
     function aad_pending: PAesBlock; inline; // = @gf_t4k[255]
     /// redirected from Encrypt() and Decrypt() in flagAVX mode
     procedure AvxProcess(BufIn, BufOut: PByte; Count: cardinal; Encrypt: boolean);
+    procedure AvxAuth(p: PByte; len: PtrInt; pending: PAesBlock; var count: TQWordRec);
     {$endif USEGCMAVX}
   public
     /// initialize the AES-GCM structure for the supplied Key
@@ -514,6 +515,9 @@ type
     // skipped by the dual pass process only, not by the single pass branches
     function Decrypt(ctp, ptp: pointer; ILen: PtrInt;
       ptag: pointer = nil; tlen: PtrInt = 0): boolean;
+    /// update the authentication data of the cipher text
+    // - same as Decrypt() without the AES-CTR phase - but also requires a Reset
+    function Auth(ctp: pointer; ILen: PtrInt): boolean;
     /// append some data to be authenticated, but not encrypted
     function Add_AAD(pAAD: pointer; aLen: PtrInt): boolean;
     /// finalize the AES-GCM encryption, returning the authentication tag
@@ -1581,7 +1585,8 @@ procedure CompressShaAesSetKey(const Key: RawByteString;
 // CompressShaAesClass variable to the expected TAes* class name
 // - will store a hash of both cyphered and clear stream: if the
 // data is corrupted during transmission, will instantly return ''
-function CompressShaAes(var Data: RawByteString; Compress: boolean): RawUtf8;
+function CompressShaAes(var Data: RawByteString; Compress: boolean;
+  MaxSize: PtrUInt = 0): RawUtf8;
 
 {$endif PUREMORMOT2}
 
@@ -2884,6 +2889,12 @@ type
     // will use A..E with TSha1, A..H with TSha256
     A, B, C, D, E, F, G, H: cardinal;
   end;
+  {$ifdef ASMAESNI}
+  TAesNiBlocks4Params = record
+    ctxt, src, dst: pointer;
+    groups: PtrUInt; // groups of four blocks, not a byte count
+  end;
+  {$endif ASMAESNI}
 
 const
   // used by SHA-256
@@ -4163,7 +4174,30 @@ end;
 
 procedure TAes.DoBlocks(pIn, pOut: PAesBlock; out oIn, oOut: PAesBLock;
   Count: integer; doEncrypt: boolean);
+{$ifdef ASMAESNI}
+var
+  p: TAesNiBlocks4Params;
+  n: integer;
+{$endif ASMAESNI}
 begin
+  {$ifdef ASMAESNI}
+  if (Count >= 4) and
+     (aesNi in Flags) then
+  begin
+    n := Count and not 3; // number of complete 4-block groups
+    p.ctxt := @self;
+    p.src := pIn;
+    p.dst := pOut;
+    p.groups := n shr 2;
+    if doEncrypt then
+      AesNiEncryptBlocks4(p)
+    else
+      AesNiDecryptBlocks4(p);
+    inc(pIn, n);
+    inc(pOut, n);
+    dec(Count, n); // 0..3 blocks left for the ordinary per-block path
+  end;
+  {$endif ASMAESNI}
   if Count > 0 then
     repeat
       DoBlock(self, pIn^, pOut^);
@@ -4805,6 +4839,41 @@ begin
   state.blen := Count;
 end;
 
+procedure TAesGcmEngine.AvxAuth(p: PByte; len: PtrInt;
+  pending: PAesBlock; var count: TQWordRec);
+var
+  used, n: PtrInt;
+begin
+  used := count.L and AES_MOD;
+  inc(count.V, len);
+
+  // Complete a pending block from the previous call.
+  if used <> 0 then
+  begin
+    n := MinPtrInt(len, SizeOf(TAesBlock) - used);
+    MoveFast(p^, pending^[used], n);
+    inc(p, n);
+    dec(len, n);
+    inc(used, n);
+    if used = SizeOf(TAesBlock) then
+      GcmAvxAuth(@gf_t4k, pending, SizeOf(TAesBlock),
+        @state.txt_ghv);
+  end;
+
+  // Authenticate complete blocks directly.
+  if len >= SizeOf(TAesBlock) then
+  begin
+    n := len and not PtrInt(AES_MOD);
+    GcmAvxAuth(@gf_t4k, p, n, @state.txt_ghv);
+    inc(p, n);
+    dec(len, n);
+  end;
+
+  // Leave an incomplete block for the next call or Final().
+  if len <> 0 then
+    MoveFast(p^, pending^, len);
+end;
+
 function HasAesGcmAvx: boolean;
 begin
   result := (cpuAESGCM in X64CpuFeatures) and
@@ -5034,49 +5103,50 @@ begin
   result := true;
 end;
 
-function TAesGcmEngine.Add_AAD(pAAD: pointer; aLen: PtrInt): boolean;
+function TAesGcmEngine.Auth(ctp: pointer; ILen: PtrInt): boolean;
 {$ifdef USEGCMAVX}
 var
-  used, n, full: PtrInt;
+  n: PtrInt;
 {$endif USEGCMAVX}
 begin
-  if aLen > 0 then
+  result := (ILen >= 0) and
+            ((ILen = 0) or (ctp <> nil)) and
+            not (flagFinalComputed in state.flags);
+  if not result or (ILen = 0) then
+    exit;
+  {$ifdef USEGCMAVX}
+  if flagAVX in state.flags then
   begin
-    result := false;
-    if (pAAD = nil) or
-       (flagFinalComputed in state.flags) or
-       (state.atx_cnt.V <> 0) then // too late: ciphertext has started
-      exit;
-    {$ifdef USEGCMAVX}
-    if flagAVX in state.flags then
+    if state.atx_cnt.V = 0 then // flush any partial AAD
     begin
-      used := state.aad_cnt.L and AES_MOD;
-      inc(state.aad_cnt.V, aLen);
-      if used <> 0 then // complete partial AAD from earlier call
-      begin
-        n := MinPtrInt(aLen, SizeOf(TAesBlock) - used);
-        MoveFast(pAAD^, aad_pending^[used], n);
-        inc(PByte(pAAD), n);
-        dec(aLen, n);
-        inc(used, n);
-        if used = SizeOf(TAesBlock) then
-          GcmAvxAuth(@gf_t4k, aad_pending, SizeOf(TAesBlock), @state.txt_ghv);
-      end;
-      if aLen >= SizeOf(TAesBlock) then // fast GHASH for complete AAD blocks
-      begin
-        full := aLen and not AES_MOD;
-        GcmAvxAuth(@gf_t4k, pAAD, full, @state.txt_ghv);
-        inc(PByte(pAAD), full);
-        dec(aLen, full);
-      end;
-      if aLen <> 0 then
-        MoveFast(pAAD^, aad_pending^[0], aLen); // keep last partial AAD block
-    end
-    else
-    {$endif USEGCMAVX}
-      internal_auth(pAAD, aLen, state.aad_ghv, state.aad_cnt);
+      n := state.aad_cnt.L and AES_MOD;
+      if n <> 0 then
+        GcmAvxAuth(@gf_t4k, aad_pending, n, @state.txt_ghv);
+    end;
+    AvxAuth(ctp, ILen, txt_pending, state.atx_cnt);
+    state.blen := state.atx_cnt.L and AES_MOD; // as used by Final()
+    exit;
   end;
+  {$endif USEGCMAVX}
+  internal_auth(ctp, ILen, state.txt_ghv, state.atx_cnt);
+end;
+
+function TAesGcmEngine.Add_AAD(pAAD: pointer; aLen: PtrInt): boolean;
+begin
   result := true;
+  if aLen <= 0 then
+    exit;
+  result := (pAAD <> nil) and
+            not (flagFinalComputed in state.flags) and
+            (state.atx_cnt.V = 0);
+  if not result then
+    exit;
+  {$ifdef USEGCMAVX}
+  if flagAVX in state.flags then
+    AvxAuth(pAAD, aLen, aad_pending, state.aad_cnt)
+  else
+  {$endif USEGCMAVX}
+    internal_auth(pAAD, aLen, state.aad_ghv, state.aad_cnt);
 end;
 
 function TAesGcmEngine.Final(out tag: TAesBlock; andDone: boolean): boolean;
@@ -7190,11 +7260,11 @@ begin
     Sha256Weak(Key, CompressShaAesKey);
 end;
 
-function CompressShaAes(var Data: RawByteString; Compress: boolean): RawUtf8;
+function CompressShaAes(var Data: RawByteString; Compress: boolean;
+  MaxSize: PtrUInt): RawUtf8;
 begin
   if (Data <> '') and
      (CompressShaAesClass <> nil) then
-  try
     with CompressShaAesClass.Create(CompressShaAesKey, 256) do
     try
       if Compress then
@@ -7205,23 +7275,11 @@ begin
       else
       begin
         Data := DecryptPkcs7(Data, {ivatbeg=}true, {raiseexc=}true);
-        if CompressSynLZ(Data, false) = '' then
-        begin
-          FastAssignNew(result);
-          exit; // invalid content
-        end;
+        CompressSynLZ(Data, false, MaxSize); // raise exception on invalid input
       end;
     finally
       Free;
     end;
-  except
-    on Exception do
-    begin
-      // e.g. ESynCrypto in DecryptPkcs7(Data)
-      FastAssignNew(result);
-      exit; // invalid content
-    end;
-  end;
   result := 'synshaaes'; // mark success
 end;
 

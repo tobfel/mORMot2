@@ -4234,6 +4234,24 @@ begin
   finally
     p.Free;
   end;
+  if IsDebuggerPresent then
+    exit; // those last tests are not debugger friendly
+  // writing to an ended process returns false, and raises no SIGPIPE
+  p := TExternalProcess.Create;
+  try
+    Check(p.Start('true', '', '', RUN_PROCESS - [roStdinNull] + [roStdinPipe]), 'epipe');
+    start := GetTickCount64 + 10000;
+    while p.Running and
+          (GetTickCount64 < start) do
+      SleepHiRes(10);
+    Check(not p.Running, 'epipe');
+    Check(not p.Write(data), 'epipe'); // bigger than any pipe buffer
+    CheckEqual(p.WaitFor(10000), 0, 'epipe');
+  finally
+    p.Free;
+  end;
+  if fOwner.MultiThread then
+    exit; // another thread is likely to open handles
   // no handle nor zombie leak
   files := OpenedHandles;
   pid := 0;
@@ -5875,7 +5893,7 @@ procedure TTestCoreBase.Integers;
     w: TBufferWriter;
     tmp, buf: TTemp16;
   begin
-    bin := HexToBin(hex);
+    bin := mormot.core.text.HexToBin(hex);
     CheckEqual(length(bin), length(hex) shr 1, 'HexToBin');
     // standard signed LEB128: compare with known encoding
     p := ToVarLeb64(expected, @tmp[0]);
@@ -5913,7 +5931,7 @@ procedure TTestCoreBase.Integers;
     r: TFastReader;
     failed: boolean;
   begin
-    bin := HexToBin(hex);
+    bin := mormot.core.text.HexToBin(hex);
     r.Init(bin);
     failed := false;
     // TSynLog.Family.ExceptionIgnoreCurrentThread := true; made by caller
@@ -7831,6 +7849,54 @@ procedure TTestCoreBase.Utf8Slow(Context: TObject);
     CheckEqual(s, exp);
   end;
 
+  procedure CheckUtf8Hex(const Hex: RawUtf8; ValidUtf8, HasZero: boolean);
+  var
+    s, s2: RawByteString;
+    expectedText, expectedBuffer: boolean;
+    a: TSynTempAdder;
+  begin
+    s := mormot.core.text.HexToBin(Hex);
+    a.Init;
+    a.AddHex(hex);
+    a.Done(s2);
+    CheckEqual(s, s2, 'a.AddHex');
+    CheckEqual(length(s), length(Hex) shr 1);
+    // Pascal and NotVoid always reject #0
+    expectedText := ValidUtf8 and not HasZero;
+    // IsValidUtf8Buffer uses AVX2 when available,
+    // which deliberately accepts #0
+    expectedBuffer := ValidUtf8 and
+      (HasValidUtf8Avx2 or not HasZero);
+    CheckUtf8(IsValidUtf8Pas(pointer(s), length(s)) = expectedText,
+      'IsValidUtf8Pas(%)', [Hex]);
+    CheckUtf8(IsValidUtf8Small(s) = expectedText,
+      'IsValidUtf8Small(%)', [Hex]);
+    CheckUtf8(IsValidUtf8NotVoid(s) = expectedText,
+      'IsValidUtf8NotVoid(%)', [Hex]);
+    CheckUtf8(IsValidUtf8NotVoid(pointer(s), length(s)) = expectedText,
+      'IsValidUtf8NotVoid(ptr,%)', [Hex]);
+    CheckUtf8(IsValidUtf8Buffer(pointer(s), length(s)) = expectedBuffer,
+      'IsValidUtf8Buffer(%)', [Hex]);
+    CheckUtf8(IsValidUtf8(s) = expectedBuffer,
+      'IsValidUtf8(%)', [Hex]);
+    // IsValidUtf8Ptr uses StrLen(), so exclude embedded #0
+    if (s <> '') and not HasZero then
+      CheckUtf8(IsValidUtf8Ptr(pointer(s)) = ValidUtf8,
+        'IsValidUtf8Ptr(%)', [Hex]);
+  end;
+
+  procedure CheckByteTruncate(const s, expected: RawUtf8; maxBytes: PtrUInt);
+  var
+    tmp: RawUtf8;
+  begin
+    CheckEqual(Utf8TruncatedLength(s, maxBytes), length(expected));
+    CheckEqual(Utf8TruncatedLength(pointer(s), length(s), maxBytes),
+      length(expected));
+    tmp := s;
+    Check(Utf8TruncateToLength(tmp, maxBytes) = (length(s) > length(expected)));
+    CheckEqual(tmp, expected);
+  end;
+
 var
   i, j, k, len, len120, lenup100, CP, L, lcid: integer;
   bak, bakj: AnsiChar;
@@ -8910,6 +8976,50 @@ begin
   Check(length(U) = 4);
   if Check(length(U) = 4) then
     Check(PCardinal(U)^ = $92b3a8f0);
+  // U = U+28CD2, which needs two UTF-16 surrogates
+  U1 := 'ab' + U + 'c';
+  Check(Utf8TruncateToUnicodeLength(U1, 4));
+  CheckEqual(U1, 'ab' + U, 'surrogates fit');
+  U1 := 'ab' + U + 'c';
+  Check(Utf8TruncateToUnicodeLength(U1, 3));
+  CheckEqual(U1, 'ab', 'no partial surrogates');
+  U1 := 'ab' + copy(U, 1, 2) + 'cd';
+  Check(Utf8TruncateToUnicodeLength(U1, 4));
+  CheckEqual(U1, 'ab', 'no partial invalid sequence');
+  U1 := U;
+  Check(Utf8TruncateToUnicodeLength(U1, 1), 'Supplementary character at the beginning');
+  CheckEqual(U1, '');
+  U1 := 'ab' + copy(U, 1, 2);
+  Check(Utf8TruncateToUnicodeLength(U1, 3), 'Incomplete sequence at end of string');
+  CheckEqual(U1, 'ab');
+  // byte truncation must preserve any complete UTF-8 codepoint (#848)
+  CheckByteTruncate('', '', 0);
+  CheckByteTruncate('', '', 1);
+  CheckByteTruncate('abc', '', 0);
+  CheckByteTruncate('abc', 'ab', 2);
+  CheckByteTruncate('abc', 'abc', 3);
+  CheckByteTruncate('abc', 'abc', 4);
+  for i := 2 to 4 do
+  begin
+    case i of
+      2:
+        U2 := HexToUtf8('c3a4');
+      3:
+        U2 := HexToUtf8('e282ac');
+      4:
+        U2 := U; // supplementary codepoint above
+    end;
+    CheckByteTruncate('a' + U2 + 'b', 'a' + U2, i + 1);
+    CheckByteTruncate('a' + U2 + U2, 'a' + U2, i + 1);
+    CheckByteTruncate('a' + U2, 'a' + U2, i + 1);
+    CheckByteTruncate('a' + U2, 'a' + U2, i + 2);
+    CheckByteTruncate(U2, '', 0);
+    for j := 1 to i - 1 do
+    begin
+      CheckByteTruncate(U2, '', j);
+      CheckByteTruncate('a' + U2 + 'b', 'a', j + 1);
+    end;
+  end;  // Validate VarString support
   SetLength(res, 10);
   PB := pointer(res);
   PB := ToVarString(U, PB);
@@ -8920,7 +9030,7 @@ begin
   PB := pointer(res);
   FromVarString(PB, U2);
   check(U2 = U);
-  U := HexTobin('2800541D251D541D2900'); // a nice Unicode mORMot glyph
+  U := mormot.core.text.HexTobin('2800541D251D541D2900'); // Unicode mORMot glyph
   {$ifdef HASCODEPAGE}
   CheckEqual(GetCodePage(U), CP_RAWBYTESTRING);
   {$endif HASCODEPAGE}
@@ -9248,6 +9358,55 @@ begin
   Check(GotoNextLine(P) = nil);
   P := 'to'#3#0'po';
   Check(GotoNextLine(P) = nil);
+  // validate UTF-8 validation
+  CheckUtf8Hex('', {ValidUtf8=}true, {HasZero=}false);
+  CheckUtf8Hex('61', true, false);
+  CheckUtf8Hex('61626364', true, false);
+  CheckUtf8Hex('C280', true, false);
+  CheckUtf8Hex('DFBF', true, false);
+  CheckUtf8Hex('E0A080', true, false);
+  CheckUtf8Hex('ED9FBF', true, false);
+  CheckUtf8Hex('EE8080', true, false);
+  CheckUtf8Hex('EFBFBF', true, false);
+  CheckUtf8Hex('F0908080', true, false);
+  CheckUtf8Hex('F48FBFBF', true, false);
+  // Truncated sequences
+  CheckUtf8Hex('C3', false, false);
+  CheckUtf8Hex('E2', false, false);
+  CheckUtf8Hex('E282', false, false);
+  CheckUtf8Hex('F0', false, false);
+  CheckUtf8Hex('F09F', false, false);
+  CheckUtf8Hex('F09F98', false, false);
+  CheckUtf8Hex('6162C3', false, false);
+  CheckUtf8Hex('616263E282', false, false);
+  CheckUtf8Hex('61626364F09F98', false, false);
+  // Invalid continuation bytes
+  CheckUtf8Hex('80', false, false);
+  CheckUtf8Hex('BF', false, false);
+  CheckUtf8Hex('C341', false, false);
+  CheckUtf8Hex('E28241', false, false);
+  CheckUtf8Hex('F09F9841', false, false);
+  // Overlong sequences
+  CheckUtf8Hex('C080', false, false);
+  CheckUtf8Hex('C180', false, false);
+  CheckUtf8Hex('E08080', false, false);
+  CheckUtf8Hex('F0808080', false, false);
+  // UTF-16 surrogates
+  CheckUtf8Hex('EDA080', false, false);
+  CheckUtf8Hex('EDBFBF', false, false);
+  // Above U+10FFFF and invalid leading bytes
+  CheckUtf8Hex('F4908080', false, false);
+  CheckUtf8Hex('F5808080', false, false);
+  CheckUtf8Hex('F8', false, false);
+  CheckUtf8Hex('FE', false, false);
+  CheckUtf8Hex('FF', false, false);
+  // #0: valid UTF-8 but forbidden in NotVoid/Pascal
+  CheckUtf8Hex('00', true, true);
+  CheckUtf8Hex('616200', true, true);
+  CheckUtf8Hex('610062', true, true);
+  // Invalid UTF-8 even though it contains #0
+  CheckUtf8Hex('C300', false, true);
+  CheckUtf8Hex('6162C300', false, true);
 end;
 
 procedure TTestCoreBase.Charsets;

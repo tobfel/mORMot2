@@ -1875,14 +1875,16 @@ SYSV aarch64:
     {$endif OSANDROID}
   {$endif ABIA32}
   {$ifdef ABIA64}
-    {$if defined(OSANDROID) or defined(IOS)}
+    {$if defined(OSANDROID) or defined(OSDARWIN)}
       // Delphi's LLVM aarch64 compiler follows AAPCS64 and passes a by-ref
       // result in the dedicated X8 register, so it does not consume X1 as FPC
       // does: the external aarch64fakestub (assembled from delphi-aarch64.s)
       // saves X8 into TFakeCallStack.Frame, and no integer register is
       // reserved for the result
       // - the very same code is used as ELF for Android and as Mach-O for iOS
-      // - macOS/Windows aarch64 would need their own object: not done yet
+      // - macOS aarch64 links the very same Mach-O code (delphi-macos-arm64.o:
+      // delphi-ios-arm64.o with LC_BUILD_VERSION retargeted to macOS 11.0)
+      // - Windows aarch64 would need its own object: not done yet
       {$define DELPHI_AARCH64_RESULT_X8}
       // iOS terminates an app which runs code it wrote itself, so the VMT
       // entry points come compiled in (aarch64fakethunks) instead of JITted
@@ -2618,6 +2620,8 @@ type
     fSourcePath: TFileNameDynArray;
     fNestedId: integer;     // for unique nested type names if no RTTI
     function CustomType(rtti: TRttiCustom): TWrapperType; virtual;
+    procedure AfterContextSet(rtti: TRttiCustom; typ: TWrapperType;
+      var context: TDocVariantData); virtual;
     function ContextFromRtti(typ: TWrapperType; rtti: TRttiCustom = nil;
       typName: RawUtf8 = ''; const parentName: RawUtf8 = ''): variant;
     function ContextNestedProperties(rtti: TRttiCustom;
@@ -4925,6 +4929,8 @@ const
       '../../res/static/delphillvm/delphi-android-arm64.o'  // ELF
     {$elseif defined(IOSSIMULATOR)}
       '../../res/static/delphillvm/delphi-iossim-arm64.o'   // Mach-O
+    {$elseif not defined(IOS)}
+      '../../res/static/delphillvm/delphi-macos-arm64.o'    // Mach-O macOS
     {$else}
       '../../res/static/delphillvm/delphi-ios-arm64.o'      // Mach-O
     {$ifend};
@@ -8254,6 +8260,11 @@ begin
   result := wUnknown;
 end;
 
+procedure TWrapperContext.AfterContextSet(rtti: TRttiCustom; typ: TWrapperType;
+  var context: TDocVariantData);
+begin // overriden methods could add fields to context
+end;
+
 function TWrapperContext.ContextNestedProperties(rtti: TRttiCustom;
   const parentName: RawUtf8): variant;
 var
@@ -8535,6 +8546,7 @@ begin
     EWrapperContext.RaiseUtf8(
       'Unexpected type % (%) for [%]', [typAsName^, ord(typ), typName]);
   end;
+  AfterContextSet(rtti, typ, _Safe(result)^);
 end;
 
 constructor TWrapperContext.CreateFromUsedInterfaces(

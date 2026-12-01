@@ -488,11 +488,11 @@ procedure AddExt(var result: TAsnObject; const oid, value: RawByteString;
 
 /// append one X.509 v3 Certificate extension CSV value per known TXExtension
 procedure AddExtCsv(var result: TAsnObject; xe: TXExtension;
-  const csv: RawUtf8; critical: boolean = false); overload;
+  const csv: RawUtf8; critical: boolean = false; checkip: boolean = false); overload;
 
 /// append one X.509 extension CSV value per raw OID
 procedure AddExtCsv(var result: TAsnObject; const oid: RawByteString;
-  csv: PUtf8Char; critical: boolean = false); overload;
+  csv: PUtf8Char; critical: boolean = false; checkip: boolean = false); overload;
 
 /// append one X.509 v3 Certificate extension array values per known TXExtension
 procedure AddExtArray(var result: TAsnObject; xe: TXExtension;
@@ -2037,19 +2037,33 @@ begin
 end;
 
 procedure AddExtCsv(var result: TAsnObject; const oid: RawByteString;
-  csv: PUtf8Char; critical: boolean);
+  csv: PUtf8Char; critical, checkip: boolean);
 var
   seq: TAsnObject;
+  one: RawUtf8;
+  ip4, ctx: cardinal;
 begin
   while csv <> nil do
-    AsnAdd(seq, TrimU(GetNextItem(csv)), ASN1_CTX2);
+  begin
+    one := TrimU(GetNextItem(csv));
+    if checkip and
+       IPToCardinalRaw(pointer(one), ip4) then
+    begin
+      // RFC 5280 #4.2.1.6: iPAddress = 4 bytes in network order for IPv4
+      FastSetString(one, @ip4, 4);
+      ctx := ASN1_CTX7; // IPAddress [7]
+    end
+    else
+      ctx := ASN1_CTX2; // dNSName [2]
+    AsnAdd(seq, one, ctx);
+  end;
   AddExt(result, oid, AsnSeq(seq), critical);
 end;
 
 procedure AddExtCsv(var result: TAsnObject; xe: TXExtension;
-  const csv: RawUtf8; critical: boolean);
+  const csv: RawUtf8; critical, checkip: boolean);
 begin
-  AddExtCsv(result, XE_OID_ASN[xe], pointer(csv), critical);
+  AddExtCsv(result, XE_OID_ASN[xe], pointer(csv), critical, checkip);
 end;
 
 procedure AddExtArray(var result: TAsnObject; xe: TXExtension;
@@ -2138,10 +2152,12 @@ begin
       AsnSeq(AsnTyped(HumanHexToBin(ext[xeAuthorityKeyIdentifier]), ASN1_CTX0)));
   // RFC 5280 #4.2.1.6
   if ext[xeSubjectAlternativeName] <> '' then
-    AddExtCsv(result, xeSubjectAlternativeName, ext[xeSubjectAlternativeName]);
+    AddExtCsv(result, xeSubjectAlternativeName, ext[xeSubjectAlternativeName],
+      {critical=}false, {checkip=}true);
   // RFC 5280 #4.2.1.7
   if ext[xeIssuerAlternativeName] <> '' then
-    AddExtCsv(result, xeIssuerAlternativeName, ext[xeIssuerAlternativeName]);
+    AddExtCsv(result, xeIssuerAlternativeName, ext[xeIssuerAlternativeName],
+      {critical=}false, {checkip=}true);
   // non-standard ext - but defined as TCryptCertFields.Comment
   if ext[xeNetscapeComment] <> '' then
     AddExt(result, xeNetscapeComment, AsnIA5(ext[xeNetscapeComment]));
@@ -3105,7 +3121,8 @@ begin
         ));
   if Extension[xceIssuerAlternativeName] <> '' then
     AddExtCsv(ext, XCE_OID_ASN[xceIssuerAlternativeName],
-      pointer(Extension[xceIssuerAlternativeName]));
+      pointer(Extension[xceIssuerAlternativeName]),
+      {critical=}false, {checkip=}true);
   if Extension[xceCrlNumber] <> '' then
     AddCrlExt(ext, xceCrlNumber,
       Asn(GetInt64(pointer(Extension[xceCrlNumber])))); // 63-bit resolution

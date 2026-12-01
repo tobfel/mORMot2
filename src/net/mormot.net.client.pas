@@ -258,7 +258,8 @@ type
     /// initialize the decoder from a full Content-Type header value
     // - raise EHttpMultiPart if aContentType has no valid boundary parameter
     constructor CreateFromContentType(aSource: TStream;
-      const aContentType: RawUtf8; aBufferSize: PtrInt = 65536);
+      const aContentType: RawUtf8; aBufferSize: PtrInt = 65536;
+      aContext: PUtf8Char = nil);
     /// finalize this decoder instance
     destructor Destroy; override;
     /// move to the next section of the multipart content
@@ -2708,13 +2709,14 @@ begin
 end;
 
 constructor THttpMultiPartDecoder.CreateFromContentType(aSource: TStream;
-  const aContentType: RawUtf8; aBufferSize: PtrInt);
+  const aContentType: RawUtf8; aBufferSize: PtrInt; aContext: PUtf8Char);
 var
   b: RawUtf8;
-begin
+begin // aContext is also used to make the constructor unique for C++ binding
   if not MultiPartFormDataBoundary(aContentType, b) then
     EHttpMultiPart.RaiseUtf8(
-      '%.CreateFromContentType: no boundary in [%]', [self, aContentType]);
+      '%.CreateFromContentType(%): no boundary in [%]',
+      [aContext, self, aContentType]);
   Create(aSource, b, aBufferSize);
 end;
 
@@ -4166,6 +4168,13 @@ procedure THttpClientSocket.RequestInternal(var ctxt: THttpClientRequest);
          [msg, fSock.Socket, FatalErrorCode, BOOL_STR[rMain in ctxt.Retry]], self);
     if Aborted then
       ctxt.Status := HTTP_CLIENTERROR
+    else if (ctxt.OutStream <> nil) and
+            (ctxt.OutStream.Position <> ctxt.OutStreamInitialPos) then
+    begin
+      // partial response already written: retry would corrupt the stream
+      Close;
+      ctxt.Status := FatalErrorCode;
+    end
     else if rMain in ctxt.Retry then
       // we should retry once -> return error only if failed twice
       ctxt.Status := FatalErrorCode

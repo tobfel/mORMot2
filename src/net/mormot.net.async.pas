@@ -306,6 +306,9 @@ type
       const caller: ShortString); // set connection:=nil and close+GC
     function RawWrite(connection: TPollAsyncConnection;
       var data: PByte; var datalen: integer): boolean;
+    function WriteCore(connection: TPollAsyncConnection;
+      data: pointer; datalen: integer; timeout: integer;
+      closeOnFailure: boolean): boolean;
     function DoAfterWrite(const caller: ShortString;
       connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
     procedure ProcessWaitingWrite; // pending soWaitWrite
@@ -489,6 +492,14 @@ type
     // - can be executed from an TAsyncConnection.OnRead method
     function Write(connection: TPollAsyncConnection;
       data: pointer; datalen: integer; timeout: integer = 5000): boolean; override;
+    /// add some data to the asynchronous output buffer of a given connection
+    // - won't close the connection on failure, unlike Write(): the caller owns
+    // closing, e.g. from the OnRead method of another connection
+    // - acquires the connection write lock, and may call AfterWrite() within
+    // this lock if all data could be sent immediately
+    // - returns true if the data was sent or queued
+    function WriteNoClose(connection: TPollAsyncConnection;
+      data: pointer; datalen: integer; timeout: integer): boolean;
   published
     /// how many connections have been handled by the poll, from the beginning
     property Total: integer
@@ -639,8 +650,8 @@ type
     fGCLast, fGCTix1, fGCTix2: integer;
     fOnIdle: array of TOnPollSocketsIdle;
     fThreadClients: record // used by TAsyncClient
-      Count, Timeout: integer;
-      Address, Port: RawUtf8;
+      Count: integer;         // how many clients should be created at startup
+      Address, Port: RawUtf8; // the remote server to connect to
     end;
     function AllThreadsStarted: boolean; virtual;
     procedure AddGC(aConnection: TPollAsyncConnection; const aContext: ShortString);
@@ -711,7 +722,7 @@ type
     // - will also thread-safely attempt to acquire one of the connection's lock
     // - returns nil if the handle was not found and acquired within WaitTimeoutMS
     function ConnectionFindAndWaitLock(Handle: TConnectionAsyncHandle;
-      LockWriter: boolean; WaitTimeoutMS: cardinal): pointer;
+      LockWriter: boolean = false; WaitTimeoutMS: cardinal = 0): pointer;
     /// low-level access to a connection instance, from its handle
     // - use efficient O(log(n)) binary search, since handles are increasing
     // - caller should have called Lock before this method is done
@@ -880,8 +891,9 @@ type
       read fMaxPending write fMaxPending;
   end;
 
-  /// implements thread-pooled high-performance TCP multiple clients
-  // - e.g. to run some load stress tests with optimized resource use
+  /// thread-pooled high-performance multiple TCP clients to a single server
+  // - e.g. to run some load stress tests with optimized resource use, or to
+  // connect to a FastCgi server on localhost (as TFastCgiAsyncConnections)
   // - will use a TAsyncConnection inherited class to maintain connection state
   // of each connected client
   TAsyncClient = class(TAsyncConnections)
@@ -889,11 +901,9 @@ type
     procedure DoExecute; override;
   public
     /// start the TCP client connections, connecting to the supplied IP server
-    constructor Create(const aServer, aPort: RawUtf8;
-      aClientsCount, aClientsTimeoutSecs: integer;
-      const OnStart, OnStop: TOnNotifyThread;
-      aConnectionClass: TAsyncConnectionClass; const ProcessName: RawUtf8;
-      aLog: TSynLogClass; aOptions: TAsyncConnectionsOptions;
+    constructor Create(const aServer, aPort: RawUtf8; aClientsCount: integer;
+      const OnStart, OnStop: TOnNotifyThread; aConnectionClass: TAsyncConnectionClass;
+      const ProcessName: RawUtf8; aLog: TSynLogClass; aOptions: TAsyncConnectionsOptions;
       aThreadPoolCount: integer = 1); reintroduce; virtual;
   published
     /// server IP address
@@ -1005,6 +1015,13 @@ type
   end;
   PHttpAsyncClientConnection = ^THttpAsyncClientConnection;
 
+  /// result of trying to append a chunk to an asynchronous HTTP response
+  THttpAsyncChunkResult = (
+    acrClosed,       // no matching open response
+    acrAccepted,     // sent or queued: caller may release its data
+    acrBackpressure, // not queued: retry later (busy or output queue full)
+    acrInvalid);     // invalid pointer or length
+
   /// handle one HTTP server connection to our non-blocking THttpAsyncServer
   THttpAsyncServerConnection = class(THttpAsyncConnection)
   protected
@@ -1033,14 +1050,15 @@ type
     // handle ifProcessing flag
     procedure OnClose; override;
     // quickly reject incorrect requests (payload/timeout/OnBeforeBody)
-    function DoReject(status: integer;
-      const ExtraHeader: RawUtf8 = ''): TPollAsyncSocketOnReadWrite;
+    function DoReject(status: integer; const ExtraHeader: RawUtf8 = '';
+      E: Exception = nil): TPollAsyncSocketOnReadWrite;
     // implement fServer.OnBodyDownload event - may reject as 415
     function DoBodyDownload: TPollAsyncSocketOnReadWrite; virtual;
     function DecodeHeaders: integer; virtual; // e.g. hfConnectionUpgrade override
     function DoHeaders: TPollAsyncSocketOnReadWrite;
     function DoRequest: TPollAsyncSocketOnReadWrite;
     function DoResponse(res: TPollAsyncSocketOnReadWrite): TPollAsyncSocketOnReadWrite;
+    function WriteChunk(Data: pointer; Len: integer): boolean;
     procedure DoAfterResponse;
   public
     /// reuse this instance for a new incoming connection
@@ -1057,13 +1075,23 @@ type
     fAsyncServer: THttpAsyncServer;
     procedure IdleEverySecond; override;
     procedure SetExecuteState(State: THttpServerExecuteState); override;
-    procedure WakeupServerMainThread;
   public
     /// run the HTTP server, listening on a supplied IP port
     constructor Create(const aPort: RawUtf8; const OnStart, OnStop: TOnNotifyThread;
       aConnectionClass: TAsyncConnectionClass; const ProcessName: RawUtf8;
       aLog: TSynLogClass; aOptions: TAsyncConnectionsOptions;
       aThreadPoolCount: integer); override;
+    /// let an outbound connection be processed by the threads of this server
+    // - aConnection is a new instance of a client class, e.g. for FastCGI
+    // - aSocket should be connected, and in non-blocking mode
+    // - aRequest is sent, then OnRead will receive the response
+    // - returns false on error: aSocket is released, and aConnection is freed
+    // or closed with its OnClose method
+    function StartClient(aConnection: TAsyncConnection; aSocket: TNetSocket;
+      aRequest: pointer; aRequestLen: PtrInt): boolean;
+    /// release the THttpAsyncServer main thread, e.g. for pending writes
+    // - as called by TAsyncConnection.OnAfterWriteSubscribe overriden methods
+    procedure WakeupServerMainThread;
   published
     /// used for hsoBan40xIP has been defined or via Banned.BlackList
     // - indicates e.g. how many accept() have been rejected from their IP
@@ -1125,6 +1153,8 @@ type
     function GetConnectionsActive: cardinal; override;
     function GetExecuteState: THttpServerExecuteState; override;
     function GetBanned: THttpAcceptBan; override;
+    function LockChunkConnection(Handle: TConnectionAsyncHandle;
+      State: THttpRequestState; out Conn: THttpAsyncServerConnection): THttpAsyncChunkResult;
     procedure AppendHttpDate(var Dest: TRawByteStringBuffer); override;
     // the main thread will Send output packets in the background
     procedure DoExecute; override;
@@ -1141,7 +1171,33 @@ type
     destructor Destroy; override;
     /// send an asynchronous response to the client, e.g. after slow DB process
     procedure AsyncResponse(Handle: TConnectionAsyncHandle;
-      const Content, ContentType: RawUtf8; Status: cardinal = HTTP_SUCCESS); override;
+      const Content, ContentType: RawUtf8; Status: cardinal = HTTP_SUCCESS;
+      const CustomHeaders: RawUtf8 = ''); override;
+    /// start a streamed response after Request() returned HTTP_ASYNCRESPONSE
+    // - call from a producer outside Request(), using the request's AsyncHandle
+    // - HTTP/1.1 uses chunked encoding; HTTP/1.0 uses connection close
+    // - the connection is always closed at the end; no automatic compression
+    // - acrBackpressure if busy or interim output is pending: retry later
+    // - acrClosed if not waiting for a response or sending failed
+    // - acrInvalid for an incompatible status, content type or CONNECT request
+    function AsyncResponseStart(Handle: TConnectionAsyncHandle;
+      Status: cardinal; const ContentType: RawUtf8;
+      const CustomHeaders: RawUtf8 = ''): THttpAsyncChunkResult;
+    /// send or queue one chunk without waiting for the client
+    // - acrBackpressure means nothing was queued: retry later with the same data
+    // - at most one frame may be pending, also safe with IOCP overlapped writes
+    // - chunks must be no larger than ASYNC_CHUNK_MAXPENDING - 16 bytes
+    // - use a single logical producer per response, or serialize its events
+    function AsyncResponseChunk(Handle: TConnectionAsyncHandle;
+      Data: pointer; Len: PtrInt): THttpAsyncChunkResult;
+    /// finish an open stream, or close immediately without the terminating chunk
+    // - acrAccepted if end/abort was accepted; acrBackpressure if busy
+    // - acrClosed if not streaming or sending failed
+    function AsyncResponseEnd(Handle: TConnectionAsyncHandle;
+      Aborted: boolean = false): THttpAsyncChunkResult;
+    /// number of bytes in the user-space output queue of an open stream
+    // - returns -1 if not streaming/closed, -2 if the connection lock is busy
+    function AsyncResponsePending(Handle: TConnectionAsyncHandle): PtrInt;
     /// access async connections to any remote HTTP server
     // - will reuse the threads pool and sockets polling of this instance
     function Clients: THttpAsyncClientConnections;
@@ -1168,6 +1224,10 @@ type
       read fAsync;
   end;
 
+
+const
+  /// maximum pending frame size of an asynchronous chunked HTTP response (bytes)
+  ASYNC_CHUNK_MAXPENDING = 256 shl 10;
 
 implementation
 
@@ -1693,6 +1753,13 @@ end;
 
 function TPollAsyncSockets.Write(connection: TPollAsyncConnection;
   data: pointer; datalen: integer; timeout: integer): boolean;
+begin
+  result := WriteCore(connection, data, datalen, timeout, {closeOnFailure=}true);
+end;
+
+function TPollAsyncSockets.WriteCore(connection: TPollAsyncConnection;
+  data: pointer; datalen: integer; timeout: integer;
+  closeOnFailure: boolean): boolean;
 var // warning: datalen parameter should be defined as integer, not PtrInt
   P: PByte;
   previous: integer;
@@ -1742,10 +1809,11 @@ begin
     end;
   finally
     //DoLog('Write: finally fProcessingWrite=%', [fProcessingWrite]);
-    if result then
+    if result or
+       not closeOnFailure then
       connection.UnLock({writer=}true)
     else
-      // sending or subscription error -> abort
+      // ordinary Write() still closes, nested HTTP response writes do not
       CloseConnection(connection, 'Write() failure');
     LockedDec32(@fProcessingWrite);
   end
@@ -1889,7 +1957,8 @@ begin
   LockedInc32(@fProcessingRead);
   try
     pse := ResToEvents(notif);
-    if pseClosed in pse then
+    if (pseClosed in pse) and
+       not (pseRead in pse) then
     begin
       // - properly triggered from EPOLLRDHUP on Linux in ET mode
       // - on Windows, select() doesn't return any "close" flag
@@ -1963,11 +2032,15 @@ begin
           if res = nrRetry then
             break; // may block, try later
           if res <> nrOk then
-          begin
-            // socket closed gracefully or unrecoverable error -> abort
-            CloseConnection(connection, _NR[res]);
-            exit;
-          end;
+            if (res = nrClosed) and
+               (added <> 0) then
+              break // first return received bytes before closing the peer
+            else
+            begin
+              // socket closed gracefully or unrecoverable error -> abort
+              CloseConnection(connection, _NR[res]);
+              exit;
+            end;
           if (recved < 1024) and
              (connection.fRd.Len = 0) then
             connection.fRd.Reserve(1024); // minimal reusable fRd.Buffer
@@ -1990,6 +2063,10 @@ begin
         end
         else
           result := false; // retry later
+        if (res = nrClosed) and
+           (connection <> nil) then
+          // the peer closed the socket once its data was processed above
+          CloseConnection(connection, _NR[res]);
         // ensure this connection will be tracked for next recv()
         if connection <> nil then // CloseConnection() set connection := nil
         begin
@@ -2044,8 +2121,9 @@ begin
   connection := TPollAsyncConnection(ResToTag(notif));
   if (self = nil) or
      fTerminated or
-     (ResToEvents(notif) <> [pseWrite]) or
-     connection.IsClosed then
+     connection.IsClosed or
+     ((ResToEvents(notif) <> [pseWrite]) and // e.g. pseError or pseClosed
+      not (ifWriteWait in connection.fInternalFlags)) then // failed connect()
     exit;
   // we are now sure that the socket is writable and safe
   //DoLog('ProcessWrite: fProcessingWrite=%', [fProcessingWrite]);
@@ -2065,7 +2143,18 @@ begin
       repeat
         buflen := connection.fWr.Len;
         if buflen = 0 then
-          exit;
+          if ifWriteWait in connection.fInternalFlags then
+          begin
+            // connect() of an outbound connection did complete: let its
+            // AfterWrite() send the request, e.g. THttpAsyncClientConnection
+            res := DoAfterWrite('ProcessWrite', connection);
+            if (res <> soContinue) or
+               (connection.fWr.Len = 0) then
+              break;
+            continue; // send what AfterWrite() did append to fWr
+          end
+          else
+            exit;
         buf := connection.fWr.Buffer;
         if sent > 0 then // e.g. after IOCP wieSend
         begin
@@ -2291,6 +2380,15 @@ begin
   result := inherited Write(connection, data, datalen, timeout);
 end;
 
+function TAsyncConnectionsSockets.WriteNoClose(connection: TPollAsyncConnection;
+  data: pointer; datalen: integer; timeout: integer): boolean;
+begin
+  if (acoVerboseLog in fOwner.Options) and
+     not (acoNoLogWrite in fOwner.Options) then
+    fOwner.fLogClass.Add.LogEscape(sllTrace, 'Write', [], data, datalen, connection);
+  result := WriteCore(connection, data, datalen, timeout, false);
+end;
+
 function TAsyncConnectionsSockets.GetTotal: integer;
 begin
   result := fOwner.fLastHandle; // handles are a plain integer sequence
@@ -2407,31 +2505,35 @@ begin
       sub := fOwner.fSockets.fIocpRecvSend.GetNext(INFINITE, e, bytes);
       if sub = nil then
         break; // Terminated
-      case e of
-        wieRecv:
-          begin
-            if sub^.Tag <> 0 then // not needed outside IOCP
-              TPollAsyncConnection(sub^.Tag).BeforeProcessRead;
-            SetRes(notif, sub^.Tag, [pseRead]);
-            fOwner.fSockets.ProcessRead(self, notif);
-          end;
-        wieSend:
-          if acoIocpWriteDirect in fOwner.fOptions then
-          begin
-            // use this thread of the poll to try to lock and send with no delay
-            SetRes(notif, sub^.Tag, [pseWrite]);
-            fOwner.fSockets.ProcessWrite(notif, bytes, {waitms=}0);
-          end
-          else
-            // writes are done in the single (and main) fOwner.Execute thread
-            // -> just relay this event to the IOCP queue handling acceptex()
-            // process, i.e. TAsyncServer.DoExecute
-            fOwner.fIocpAccept.Enqueue(sub, e, bytes);
-        wieConnect: // from THttpAsyncClientConnections.StartRequest
-          begin
-            SetRes(notif, sub^.Tag, [pseWrite]);
-            fOwner.fSockets.ProcessWrite(notif, {sent=}0, {waitms=}0);
-          end;
+      try
+        case e of
+          wieRecv:
+            begin
+              if sub^.Tag <> 0 then // not needed outside IOCP
+                TPollAsyncConnection(sub^.Tag).BeforeProcessRead;
+              SetRes(notif, sub^.Tag, [pseRead]);
+              fOwner.fSockets.ProcessRead(self, notif);
+            end;
+          wieSend:
+            if acoIocpWriteDirect in fOwner.fOptions then
+            begin
+              // use this thread of the poll to try to lock and send with no delay
+              SetRes(notif, sub^.Tag, [pseWrite]);
+              fOwner.fSockets.ProcessWrite(notif, bytes, {waitms=}0);
+            end
+            else
+              // writes are done in the single (and main) fOwner.Execute thread
+              // -> just relay this event to the IOCP queue handling acceptex()
+              // process, i.e. TAsyncServer.DoExecute
+              fOwner.fIocpAccept.Enqueue(sub, e, bytes);
+          wieConnect: // from THttpAsyncClientConnections.StartRequest
+            begin
+              SetRes(notif, sub^.Tag, [pseWrite]);
+              fOwner.fSockets.ProcessWrite(notif, {sent=}0, {waitms=}0);
+            end;
+        end;
+      finally
+        fOwner.fSockets.fIocpRecvSend.FinishNext(sub);
       end;
     end;
     {$else}
@@ -2473,6 +2575,7 @@ begin
             if Terminated then
               break;
             if (read.fPending.Count = 0) and
+               (read.SubscribeCount = 0) and
                (read.Count = 0) then
               // there is no connection any more: wait for next accept
               fEvent.WaitForEver
@@ -2656,9 +2759,11 @@ begin
   ObjArrayAdd(fGC1.Items, aConnection, fGC1.Safe, @fGC1.Count); // to 1st gen
 end;
 
-function OneGC(var gen, dst: TPollAsyncConnections; lastms, delayms: cardinal): PtrInt;
+function OneGC(var gen, dst: TPollAsyncConnections; lastms, delayms: cardinal;
+  recycled: TClass = nil; tofree: PPollAsyncConnections = nil): PtrInt;
 var
   c: PAsyncConnection;
+  p: PPollAsyncConnections;
   ms, n: cardinal;
   d: PtrInt;
 begin
@@ -2666,7 +2771,6 @@ begin
   n := gen.Count;
   if n = 0 then
     exit;
-  d := dst.Count;
   if delayms < 50 then
     delayms := 50; // bare minimum for GC#1
   c := pointer(gen.Items);
@@ -2681,10 +2785,15 @@ begin
     if lastms - ms >= delayms then
     begin
       // move to next generation list after timeout
-      if d = length(dst.Items) then
-        SetLength(dst.Items, NextGrow(d));
-      dst.Items[d] := c^;
-      inc(d);
+      p := @dst;
+      if (tofree <> nil) and
+         (PClass(c^)^ <> recycled) then
+        p := tofree; // never recycled by ConnectionCreate(): no need to keep it
+      d := p^.Count;
+      if d = length(p^.Items) then
+        SetLength(p^.Items, NextGrow(d));
+      p^.Items[d] := c^;
+      p^.Count := d + 1;
     end
     else
     begin
@@ -2695,7 +2804,6 @@ begin
     dec(n);
   until n = 0;
   gen.Count := result; // don't resize gen.Items[] to avoid realloc
-  dst.Count := d;
 end;
 
 procedure TAsyncConnections.DoGC;
@@ -2708,6 +2816,8 @@ begin
   tix1 := fLastOperationMS shr 5; // ProcessIdleTix() to call every 32 ms
   tix2 := tix1 shr 5;             // check GC#2 only every second
   lastms := fLastOperationMS;     // to force 32-bit unsigned value
+  tofree.Count := 0;
+  n2 := -1; // GC#2 not checked
   // retrieve the connection instances to be released
   if fGC2.Safe.TryLock then
   try
@@ -2717,36 +2827,41 @@ begin
         // if we reached here, both GC#1 and GC#2 have been acquired
         try
           // keep just-closed-connections in GC#1 list for 100 ms by default
-          n1 := OneGC(fGC1, fGC2, lastms, fKeepConnectionInstanceMS);
+          // - other classes (e.g. from THttpAsyncConnections.StartClient)
+          // are never recycled by ConnectionCreate(): release them now
+          n1 := OneGC(fGC1, fGC2, lastms, fKeepConnectionInstanceMS,
+            fConnectionClass, @tofree);
         finally
           fGC1.Safe.UnLock;
         end
       else
         exit; // won't block and retry if another thread is accessing GC#1
     fGCTix1 := tix1;
-    if (fGCTix2 = tix2) or
-       (fGC2.Count = 0) then
-      exit;
-    fGCTix2 := tix2;
-    // keep instances 10 seconds in GC#2 until no pending accept() needs them
-    tofree.Count := 0;
-    SetLength(tofree.Items, NextGrow(fGC2.Count shr 1));
-    n2 := OneGC(fGC2, tofree, lastms, 10000);
+    if (fGCTix2 <> tix2) and
+       (fGC2.Count <> 0) then
+    begin
+      fGCTix2 := tix2;
+      // keep instances 10 seconds in GC#2 until no pending accept() needs them
+      n2 := OneGC(fGC2, tofree, lastms, 10000);
+    end;
   finally
     fGC2.Safe.UnLock;
   end
   else
     exit; // won't block if another thread is accessing GC#2
   // notify the result of GC#1 and GC#2 collection
-  h := n1 xor (n2 shl 16); // compute the current state of both GC
-  if (h = fGCLast) and
-     (tofree.Count = 0) then
-    exit; // nothing new to report
-  fGCLast := h;
-  if Assigned(fLogClass) then
-    fLogClass.Add.Log(sllTrace, 'DoGC #1=% #2=% free=% client=%',
-      [n1, n2, tofree.Count, fSockets.Count], self);
-//writeln('DoGC n1=', n1, ' n2=',n2, ' tofree=',tofree.Count);
+  if n2 >= 0 then
+  begin
+    h := n1 xor (n2 shl 16); // compute the current state of both GC
+    if (h <> fGCLast) or
+       (tofree.Count <> 0) then
+    begin
+      fGCLast := h;
+      if Assigned(fLogClass) then
+        fLogClass.Add.Log(sllTrace, 'DoGC #1=% #2=% free=% client=%',
+          [n1, n2, tofree.Count, fSockets.Count], self);
+    end;
+  end;
   // actually release the deprecated connection instances
   if tofree.Count <> 0 then
     FreeGC(tofree);
@@ -2792,12 +2907,12 @@ begin
   if fFlag1 <> 0 then // fFlag2 used by TAsyncServer.Shutdown
     exit;             // use this counter to avoid duplicated calls
   inc(fFlag1);
+  Terminate; // mark the accept thread as terminating BEFORE waking its IOCP
   {$ifdef USE_WINIOCP}
   fIocpAccept.Terminate;  // notify the IOCP queue - no Unsubscribe(fIocpAcceptSub)
   {$endif USE_WINIOCP}
   if fSockets <> nil then
     fSockets.fTerminated := true; // shutdown ASAP
-  Terminate;
   // terminate the main clients asynchronous logic
   if fSockets <> nil then
   begin
@@ -2845,7 +2960,11 @@ begin
   if (GetCurrentThreadId <> ThreadID) and
      not Suspended then
     WaitFor;                   // eventual end of main accept/connect loop
-  {$ifndef USE_WINIOCP}
+  {$ifdef USE_WINIOCP}
+  // fIocpAccept may still contain Enqueue() events owning references into
+  // fSockets.fIocpRecvSend: drain it while their original owner is alive
+  FreeAndNil(fIocpAccept);
+  {$else}
   if fSockets <> nil then
     fSockets.ClosePendingRead; // purge fRead.fPending[]
   {$endif USE_WINIOCP}
@@ -2861,9 +2980,8 @@ destructor TAsyncConnections.Destroy;
 begin
   Shutdown;
   inherited Destroy;
-  {$ifdef USE_WINIOCP}
-  FreeAndNil(fIocpAccept);
-  {$endif USE_WINIOCP}
+  // fIocpAccept was already drained and freed during Shutdown,
+  // before the forwarded-event owner fSockets.fIocpRecvSend
   if (acoNoConnectionTrack in fOptions) or
      (fConnectionCount = 0) then
     exit;
@@ -2901,7 +3019,8 @@ begin
   if Terminated then
     exit;
   with fThreadClients do
-    res := NewTcpClientSocket(Address, Port, Timeout, client, @addr);
+    // connect to the server with no timeout specified
+    res := NewTcpClientSocket(Address, Port, {timeout=}0, client, @addr);
   if res = nrOk then
     res := client.MakeAsync;
   if res <> nrOK then
@@ -2942,7 +3061,7 @@ begin
       dec(pool^.Count);
       aConnection := TAsyncConnection(pool^.Items[pool^.Count]);
     end;
-    pool^.Safe.UnLock;
+    pool^.Safe.UnLock; // GC#2 only contains fConnectionClass - see DoGC
   end;
   if aConnection = nil then
     // need to allocate and initialize a new instance
@@ -3256,6 +3375,8 @@ begin
     end;
     // impossible to lock this connection: retry ASAP (same algo than WaitLock)
     result := nil;
+    if WaitTimeoutMS = 0 then
+      exit;
     tix := mormot.core.os.GetTickCount64;
     if endtix = 0 then
       endtix := tix + WaitTimeoutMS // never wait forever
@@ -3735,9 +3856,10 @@ begin
   if fFlag2 <> 0 then
     exit; // use this counter to avoid duplicated calls
   inc(fFlag2);
-  inherited Shutdown;
+  Terminate; // prevent rearming AcceptEx
   if fServer <> nil then
     fServer.Close; // shutdown the socket to unlock Accept() in Execute
+  inherited Shutdown; // eventually release all associated threads and sockets
 end;
 {$else}
 procedure TAsyncServer.Shutdown;
@@ -3786,9 +3908,9 @@ begin
       end;
       touchandgo.ShutdownAndClose(false);  // release the AW thread
     end;
-    fServer.Close; // shutdown the socket to unlock Accept() in Execute
+    fServer.Close;    // shutdown the socket to unlock Accept() in Execute
   end;
-  inherited Shutdown;
+  inherited Shutdown; // eventually release all associated threads and sockets
 end;
 {$endif USE_WINIOCP}
 
@@ -3915,6 +4037,7 @@ begin
       sub := fIocpAccept.GetNext(INFINITE, e, bytes);
       if sub = nil then
         break; // terminated
+      try
       res := nrFatalError;
       case e of
         wieAccept:
@@ -3923,9 +4046,16 @@ begin
             // retrieve the completed accept
             if fIocpAccept.GetNextAccept(sub, client, sin) then
               res := nrOk;
-            // always re-arm AcceptEx after consuming its completion
+            // do not re-arm if shutdown started after GetNext() returned
             if not Terminated then
             begin
+              if fIocpAccept.Terminated then
+              begin
+                if client <> nil then
+                  client.Close;
+                break; // outer finally releases sub via FinishNext()
+              end;
+              // always re-arm AcceptEx after consuming its completion
               s := nil; // allocate in PrepareNext()
               {$ifdef IOCP_ACCEPT_PREALLOCATE_SOCKETS}
               if socketsalloc <= high(sockets) then
@@ -3937,8 +4067,17 @@ begin
               try
                 if not fIocpAccept.PrepareNext(
                          'next', sub, wieAccept, nil, 0, s) then
-                  raise EWinIocp.Create(
-                    'TAsyncServer.Execute: rearming AcceptEx failed');
+                  if Terminated or
+                     fIocpAccept.Terminated then
+                  begin
+                    // a rejected re-arm during shutdown is not an I/O error
+                    if client <> nil then
+                      client.Close;
+                    break; // outer finally releases sub via FinishNext()
+                  end
+                  else
+                    raise EWinIocp.Create(
+                      'TAsyncServer.Execute: rearming AcceptEx failed');
               except
                 // cannot continue accepting: release any client socket
                 if client <> nil then
@@ -3949,8 +4088,8 @@ begin
                 raise;
               end;
             end;
-            // Prepare the accepted client only if initialization succeeded.
-            // TLS connections remain blocking until TLS setup is finished.
+            // prepare the accepted client only if initialization succeeded
+            // (TLS connections remain blocking until TLS setup is finished)
             if (res = nrOk) and
                not (acoEnableTls in fOptions) then
             begin
@@ -4013,8 +4152,9 @@ begin
           else if fSockets.fIocpRecvSend.Count > fMaxConnections then
           {$else}
           else if (fSockets.fRead.Count > fMaxConnections) or
-                  (fSockets.fRead.PendingCount > fMaxPending) then
+                  (fSockets.fRead.Pending > fMaxPending) then
              // map THttpAsyncServer.HttpQueueLength property value
+             // (compare Pending, not PendingCount which includes consumed events)
           {$endif USE_WINIOCP}
           begin
             client.ShutdownAndClose({rdwr=}false); // e.g. for load balancing
@@ -4062,6 +4202,11 @@ begin
         // here connection = TObject(notif.tag)
         // - never executed if fExecuteAcceptOnly=true (POSIX THttpAsyncServer)
         fSockets.ProcessWrite(notif, bytes);
+      {$ifdef USE_WINIOCP}
+      finally
+        fIocpAccept.FinishNext(sub);
+      end;
+      {$endif USE_WINIOCP}
     end;
   except
     on E: Exception do
@@ -4080,14 +4225,12 @@ end;
 
 { TAsyncClient }
 
-constructor TAsyncClient.Create(const aServer, aPort: RawUtf8;
-  aClientsCount, aClientsTimeoutSecs: integer;
+constructor TAsyncClient.Create(const aServer, aPort: RawUtf8; aClientsCount: integer;
   const OnStart, OnStop: TOnNotifyThread; aConnectionClass: TAsyncConnectionClass;
   const ProcessName: RawUtf8; aLog: TSynLogClass;
   aOptions: TAsyncConnectionsOptions; aThreadPoolCount: integer);
 begin
   fThreadClients.Count := aClientsCount;
-  fThreadClients.Timeout := aClientsTimeoutSecs * 1000;
   fThreadClients.Address := aServer;
   fThreadClients.Port := aPort;
   fProcessName := Join(['=W:', ProcessName]); // for DoExecute main thread
@@ -4115,14 +4258,20 @@ begin
       sub := fIocpAccept.GetNext(INFINITE, e, bytes);
       if sub = nil then
         break; // terminated
-      if e <> wieSend then
-        continue;
-      SetRes(notif, sub^.Tag, [pseWrite]);
+      try
+        if e <> wieSend then
+          continue;
+        SetRes(notif, sub^.Tag, [pseWrite]);
+        fSockets.ProcessWrite(notif, bytes);
+      finally
+        fIocpAccept.FinishNext(sub);
+      end;
       {$else}
       bytes := 0;
-      if fSockets.fWrite.GetOne(1000, 'W', notif) then
-      {$endif USE_WINIOCP}
+      if fSockets.fWrite.GetOne(1000, 'W', notif) and
+         not Terminated then
         fSockets.ProcessWrite(notif, bytes);
+      {$endif USE_WINIOCP}
     end;
     DoLog(sllInfo, 'Execute: done % C', [fProcessName], self);
   except
@@ -4292,7 +4441,14 @@ begin
             result := NotifyStateChange(hcsAfterSendHeaders);
             if (result = soContinue) and
                fOwner.fSockets.SubscribeConnection('connect', self, pseRead) then
+            begin
+              {$ifndef USE_WINIOCP}
+              // outgoing connections may subscribe while the read poll is idle
+              if fOwner.fThreadReadPoll <> nil then
+                fOwner.fThreadReadPoll.fEvent.SetEvent;
+              {$endif USE_WINIOCP}
               result := soDone; // register read + caller will unregister write
+            end;
           end;
         end;
     end;
@@ -4303,6 +4459,7 @@ begin
   fOwner.DoLog(sllWarning, 'AfterWrite=%: state=%',
     [ToText(result)^, HTTP_STATE[fHttp.State]], self);
   NotifyStateChange(hcsFailed);
+  result := soClose; // mandatory: let ProcessWrite close the connection
 end;
 
 function THttpAsyncClientConnection.NotifyStateChange(
@@ -4351,7 +4508,7 @@ var
         [aMethod, aUrl.Server, aUrl.Address, ToText(result)^], self);
     finally
       {$ifdef USE_WINIOCP}
-      // ConnectEx was prepared on the accept queue, not the recv/send queue.
+      // ConnectEx was prepared on the accept queue, not the recv/send queue
       if c.fIocpSub <> nil then
       begin
         fOwner.fIocpAccept.Unsubscribe(c.fIocpSub);
@@ -4442,8 +4599,8 @@ begin
       c.fSecureHost := aUrl.Server; // no port involved in SNI
     end;
     // start async events subscription and connection
+    include(c.fInternalFlags, ifWriteWait); // until AfterWrite is connected
     {$ifdef USE_WINIOCP}
-    include(c.fInternalFlags, ifWriteWait);
     if c.fIocpSub = nil then
       c.fIocpSub := fOwner.fIocpAccept.Subscribe(c.fSocket, tag);
     if fOwner.fIocpAccept.PrepareNext('client', c.fIocpSub, wieConnect) then
@@ -4631,18 +4788,18 @@ begin
         begin
           fOwner.DoLog(sllWarning, 'OnRead: close connection after % (before=%)',
             [HTTP_STATE[fHttp.State], HTTP_STATE[previous]], self);
-          case fHttp.State of
-            hrsErrorPayloadTooLarge:
-              begin
-                fServer.IncStat(grOversizedPayload); // e.g. over ContentMaxSize
-                DoReject(HTTP_PAYLOADTOOLARGE);
-              end;
-            hrsErrorContentStreamWrite:
-              DoReject(HTTP_INSUFFICIENTSTORAGE); // e.g. ENOSPC on spool file
+          if (rfAsynchronous in fHttp.ResponseFlags) and
+             (previous in [hrsSendChunked, hrsSendChunkedEnd, hrsResponseDone]) then
+            result := soClose // don't send another HTTP response within the stream
           else
-            DoReject(HTTP_BADREQUEST);
-          end;
-          result := soClose;
+            case fHttp.State of
+              hrsErrorPayloadTooLarge:
+                result := DoReject(HTTP_PAYLOADTOOLARGE);
+              hrsErrorContentStreamWrite: // e.g. ENOSPC on spool file
+                result := DoReject(HTTP_INSUFFICIENTSTORAGE);
+            else
+              result := DoReject(HTTP_BADREQUEST);
+            end;
         end;
       end;
       if pWrite in fPipelineState then
@@ -4675,16 +4832,14 @@ begin
       begin
         // 408 HTTP error after Server.HeaderRetrieveAbortDelay ms
         fOwner.DoLog(sllWarning, 'OnRead: Header TimeOut', [], self);
-        DoReject(HTTP_TIMEOUT);
         fServer.IncStat(grTimeout);
-        result := soClose;
+        result := DoReject(HTTP_TIMEOUT);
       end
       else if fHttp.Head.Len > fServer.HeadersMaximumSize then
       begin
         // 413 HTTP error when headers > Server.HeadersMaximumSize
         fOwner.DoLog(sllWarning, 'OnRead: Head.Len=%', [fHttp.Head.Len], self);
-        DoReject(HTTP_PAYLOADTOOLARGE);
-        result := soClose;
+        result := DoReject(HTTP_PAYLOADTOOLARGE);
       end;
     {fOwner.DoLog(sllCustom2, 'OnRead % result=%', [HTTP_STATE[fHttp.State], ord(result)], self);}
     // finalize the memory buffers
@@ -4703,14 +4858,21 @@ begin
   result := soClose; // on error, shutdown and clear the connection
   if fOwner.fSockets = nil then
     fHttp.State := hrsErrorMisuse;
-  if fHttp.State in [hrsGetBodyChunkedHexFirst .. hrsWaitAsyncProcessing] then
+  if fHttp.State in [hrsGetBodyChunkedHexFirst .. hrsSendChunkedEnd] then
   begin
-    // the request is still being received or processed, so this write can
-    // only be the end of the "100 Continue" interim response, when DoHeaders
-    // could not send it at once: nothing to release yet - the final response
-    // will trigger its own AfterWrite()
+    // interim "100 Continue", delayed response or an open chunked response
     result := soContinue;
-    exit;
+    if fHttp.State <> hrsSendChunkedEnd then
+      exit; // more data may be supplied by the producer
+    // end was requested while a frame was pending: the output is now drained
+    fHttp.State := hrsResponseDone;
+    if not (rfHttp10 in fHttp.ResponseFlags) and
+       (PCardinal(fHttp.CommandMethod)^ <> HEAD_32) then
+    begin
+      fWr.Append(@LAST_CHUNK, SizeOf(LAST_CHUNK));
+      exit; // send the terminator, then AfterWrite will finalize the response
+    end;
+    result := soClose; // HTTP/1.0 or HEAD: no terminating chunk
   end;
   // compute next step
   if fHttp.State = hrsSendBody then
@@ -4792,19 +4954,13 @@ begin
   result := HTTP_SUCCESS;
   if (fServer.MaximumAllowedContentLength > 0) and
      (fHttp.ContentLength > fServer.MaximumAllowedContentLength) then
-  begin
     // 413 HTTP error if requested payload is too big (default is 0 = no limit)
-    result := HTTP_PAYLOADTOOLARGE;
-    fServer.IncStat(grOversizedPayload);
-  end
+    result := HTTP_PAYLOADTOOLARGE
   else if (hsoRejectBotUserAgent in fServer.Options) and
           (fHttp.UserAgent <> '') and
           IsHttpUserAgentBot(fHttp.UserAgent) then
-  begin
     // implement early hsoRejectBotUserAgent detection as 418 I'm a teapot
-    result := HTTP_TEAPOT;
-    fServer.IncStat(grRejected);
-  end
+    result := HTTP_TEAPOT
   else if Assigned(fServer.OnBeforeBody) then
     // custom validation (e.g. missing/invalid URL or BearerToken)
     result := fServer.OnBeforeBody(
@@ -4813,7 +4969,7 @@ begin
 end;
 
 function THttpAsyncServerConnection.DoReject(status: integer;
-  const ExtraHeader: RawUtf8): TPollAsyncSocketOnReadWrite;
+  const ExtraHeader: RawUtf8; E: Exception): TPollAsyncSocketOnReadWrite;
 var
   len: integer; // should not be PtrInt
 begin
@@ -4826,7 +4982,7 @@ begin
   else
   begin
     if fServer.ComputeRejectBody(
-         fHttp.Content, fConnectionID, status, ExtraHeader) then
+         fHttp.Content, fConnectionID, status, ExtraHeader, E) then
       result := soContinue; // for grWwwAuthenticate
     len := length(fHttp.Content);
     Send(pointer(fHttp.Content), len); // no polling nor ProcessWrite
@@ -4934,9 +5090,9 @@ begin
       exit;
     end;
     if (len <> 0) and // OS buffer was full (paranoid): finish in ProcessWrite
-       not fServer.fAsync.fSockets.Write(self, p, len, {timeout=}1000) then
+       not fServer.fAsync.fSockets.WriteNoClose(self, p, len, {timeout=}1000) then
     begin
-      result := soClose; // the connection was already closed on write error
+      result := soClose; // let outer OnRead() close the connection
       exit;
     end;
   end;
@@ -4951,6 +5107,8 @@ begin
 end;
 
 function THttpAsyncServerConnection.DoRequest: TPollAsyncSocketOnReadWrite;
+var
+  op: PHttpServerConnectionOpaque;
 begin
   // check the status
   if nfHeadersParsed in fHttp.HeaderFlags then
@@ -4970,22 +5128,30 @@ begin
     fHttp.ContentInputDone;
   // optionaly uncompress content
   if fHttp.ContentEncoding <> nil then
-    fHttp.UncompressData;
+    try
+      fHttp.UncompressData;
+    except
+      on E: Exception do // decompression error
+      begin
+        result := DoReject(HTTP_BADREQUEST, '', E);
+        exit;
+      end;
+    end;
   // prepare the HTTP/REST process reusing the THttpServerRequest instance
   if Assigned(fServer.OnAfterResponse) then
     QueryPerformanceMicroSeconds(fAfterResponseStart);
-  result := soClose;
+  op := GetConnectionOpaque;
   if fRequest = nil then
     // created once, if not rejected by OnBeforeBody
     fRequest := fServer.fRequestClass.Create(fServer,
-      fConnectionID, fReadThread, fHandle, fRequestFlags, GetConnectionOpaque)
+      fConnectionID, fReadThread, fHandle, fRequestFlags, op)
   else
-    fRequest.Recycle(
-      fConnectionID, fReadThread, fHandle, fRequestFlags, GetConnectionOpaque);
+    fRequest.Recycle(fConnectionID, fReadThread, fHandle, fRequestFlags, op);
   include(fInternalFlags, ifProcessing);
   LockedInc32(@fServer.fCurrentProcess);
   fRequest.Prepare(fHttp, fRemoteIP, fServer.fAuthorize);
   // let the associated THttpAsyncServer execute the request
+  result := soClose;
   if fServer.DoRequest(fRequest) then
   begin
     result := soContinue;
@@ -5041,7 +5207,11 @@ begin
       fOwner.DoLog(sllWarning, 'DoRequest: pipelining with % streaming',
         [fHttp.CommandUri], self);
       if FlushPipelinedWrite = soContinue then // back to regular process
-        fServer.fAsync.fSockets.Write(self, output.Buffer, output.Len, 1000)
+      begin
+        if not fServer.fAsync.fSockets.WriteNoClose(
+            self, output.Buffer, output.Len, 1000) then
+          result := soClose;
+      end
       else
         result := soClose;
     end
@@ -5062,7 +5232,9 @@ begin
       else if sent <> 0 then // OS buffer was not big enough (paranoid)
       begin
         output.Remove(output.Len - sent);
-        fServer.fAsync.fSockets.Write(self, output.Buffer, output.Len, 1000);
+        if not fServer.fAsync.fSockets.WriteNoClose(
+            self, output.Buffer, output.Len, 1000) then
+          result := soClose;
       end
       else
         result := AfterWrite; // be ready for the next request
@@ -5070,8 +5242,32 @@ begin
     else
       // let TPollAsyncSockets.ProcessWrite/subscribe process hrsSendBody
       // in the background, then call AfterWrite once finished
-      fServer.fAsync.fSockets.Write(self, output.Buffer, output.Len, {timeout=}1000);
+      if not fServer.fAsync.fSockets.WriteNoClose(
+          self, output.Buffer, output.Len, {timeout=}1000) then
+        result := soClose;
       // see THttpServer.Process() for the blocking equivalency of this async code
+end;
+
+function THttpAsyncServerConnection.WriteChunk(Data: pointer; Len: integer): boolean;
+var
+  tmp: PRawByteStringBuffer;
+  hex: TShort15;
+begin // caller acquired the lock and checked Data, Len, HEAD and fWr.Len
+  if not (rfHttp10 in fHttp.ResponseFlags) then
+  begin
+    // same reusable buffer and framing as THttpServerRequest.SendChunk()
+    tmp := @fHttp.Process;
+    tmp^.Reserve(Len + 64);
+    hex[0] := #0;
+    AppendShortIntHex(Len, hex);
+    tmp^.AppendShort(hex);
+    tmp^.AppendCRLF;
+    tmp^.Append(Data, Len);
+    tmp^.AppendCRLF;
+    Data := tmp^.Buffer;
+    Len := tmp^.Len;
+  end;
+  result := fOwner.fSockets.WriteNoClose(self, Data, Len, 0);
 end;
 
 procedure THttpAsyncServerConnection.DoAfterResponse;
@@ -5126,6 +5322,22 @@ procedure THttpAsyncConnections.WakeupServerMainThread;
 begin // e.g. from TWebSocketAsyncConnections.NotifyOutgoing with SendDelay = 0
   if fAsyncServer <> nil then
     fAsyncServer.fExecuteEvent.SetEvent;
+end;
+
+function THttpAsyncConnections.StartClient(aConnection: TAsyncConnection;
+  aSocket: TNetSocket; aRequest: pointer; aRequestLen: PtrInt): boolean;
+begin
+  result := false;
+  if not ConnectionNew(aSocket, aConnection) then // with ConnectionAdd()
+  begin
+    aSocket.ShutdownAndClose({rdwr=}false);
+    aConnection.Free; // was not registered
+    exit;
+  end;
+  if fSockets.SubscribeConnection('client', aConnection, pseRead) then
+    result := fSockets.Write(aConnection, aRequest, aRequestLen); // closes on error
+  if not result then
+    ConnectionAbortAndNil(aConnection); // calls OnClose, unless already closed
 end;
 
 procedure THttpAsyncConnections.IdleEverySecond;
@@ -5250,13 +5462,31 @@ begin
 end;
 
 procedure THttpAsyncServer.AsyncResponse(Handle: TConnectionAsyncHandle;
-  const Content, ContentType: RawUtf8; Status: cardinal);
+  const Content, ContentType: RawUtf8; Status: cardinal;
+  const CustomHeaders: RawUtf8);
 var
   c: THttpAsyncServerConnection;
+  tix, endtix: cardinal;
 begin
   // thread-safe locate the connection using O(log(n)) Handle binary search
-  c := fAsync.ConnectionFindAndWaitLock(Handle, {LockWrite=}false, {ms=}40);
-  if c <> nil then
+  endtix := 0;
+  repeat
+    c := fAsync.ConnectionFindAndWaitLock(Handle, {LockWrite=}false, {ms=}40);
+    if c <> nil then
+      break;
+    if acoVerboseLog in fAsync.fOptions then
+      fAsync.DoLog(sllTrace, 'AsyncResponse on locked #%', [Handle], self);
+    if fAsync.ConnectionFind(Handle) = nil then
+    begin
+      fAsync.DoLog(sllWarning, 'AsyncResponse on closed #%', [Handle], self);
+      exit;
+    end;
+    tix := GetTickSec;
+    if endtix = 0 then
+      endtix := tix + 5 // never retry forever
+    else if tix > endtix then
+      EHttpAsyncConnections.RaiseUtf8('%.AsyncResponse lock timeout', [self]);
+  until false;
   // process within the read lock, since may respond before state is set
   try
     // verify expected connection state
@@ -5272,6 +5502,8 @@ begin
     c.fRequest.OutContentStreamDiscard; // delayed Content replace any OutStream
     c.fRequest.OutContent := Content;
     c.fRequest.OutContentType := ContentType;
+    if CustomHeaders <> '' then
+      c.fRequest.OutCustomHeaders := CustomHeaders;
     if c.DoResponse(soContinue) = soClose then // don't involve hfConnectionClose
     begin
       if acoVerboseLog in fAsync.fOptions then
@@ -5280,9 +5512,196 @@ begin
     end;
   finally
     c.UnLock({LockWrite=}false); // unless CloseConnection set c := nil
-  end
-  else if acoVerboseLog in fAsync.fOptions then
-    fAsync.DoLog(sllTrace, 'late AsyncResponse on closed #%', [Handle], self);
+  end;
+end;
+
+function THttpAsyncServer.LockChunkConnection(Handle: TConnectionAsyncHandle;
+  State: THttpRequestState; out Conn: THttpAsyncServerConnection): THttpAsyncChunkResult;
+begin
+  result := acrClosed;
+  Conn := nil;
+  if (fAsync = nil) or
+     fShutdownInProgress then
+    exit;
+  // same read lock as AsyncResponse(): serializes HTTP processing and writes
+  Conn := fAsync.ConnectionFindAndWaitLock(Handle);
+  if Conn = nil then
+  begin
+    if fAsync.ConnectionFind(Handle) <> nil then
+      result := acrBackpressure; // busy, not necessarily closed
+    exit;
+  end;
+  // outbound HTTP connections may also be tracked by fAsync
+  if not Conn.InheritsFrom(THttpAsyncServerConnection) or
+     Conn.IsClosed or
+     (ifSeparateWLock in Conn.fInternalFlags) or
+     (Conn.fHttp.State <> State) or
+     not (rfAsynchronous in Conn.fHttp.ResponseFlags) then
+  begin
+    Conn.UnLock(false);
+    Conn := nil;
+    exit;
+  end;
+  result := acrAccepted;
+end;
+
+function THttpAsyncServer.AsyncResponseStart(Handle: TConnectionAsyncHandle;
+  Status: cardinal; const ContentType, CustomHeaders: RawUtf8): THttpAsyncChunkResult;
+var
+  c: THttpAsyncServerConnection;
+  pc: TPollAsyncConnection absolute c;
+  output: PRawByteStringBuffer;
+begin
+  result := acrInvalid;
+  if (Status < HTTP_SUCCESS) or
+     (Status > 599) or
+     (Status = HTTP_NOCONTENT) or
+     (Status = HTTP_RESETCONTENT) or
+     (Status = HTTP_PARTIALCONTENT) or
+     (Status = HTTP_NOTMODIFIED) or
+     ((ContentType <> '') and (ContentType[1] = '!')) then
+    exit;
+  result := LockChunkConnection(Handle, hrsWaitAsyncProcessing, c);
+  if result = acrAccepted then
+  try
+    result := acrInvalid;
+    if c.fHttp.CommandMethod = 'CONNECT' then
+      exit;
+    result := acrBackpressure;
+    if c.fWr.Len <> 0 then
+      exit; // interim output may still be owned by IOCP
+    try
+      c.fRequest.RespStatus := Status;
+      c.fRequest.OutContentStreamDiscard;
+      c.fRequest.OutContent := '';
+      c.fRequest.ErrorMessage := '';
+      c.fRequest.OutContentType := ContentType;
+      if CustomHeaders <> '' then
+        c.fRequest.OutCustomHeaders := CustomHeaders;
+      c.fHttp.ResponseFlags := c.fHttp.ResponseFlags -
+        [rfAcceptRange, rfWantRange, rfRange];
+      // one stream per TCP connection: no stale producer can address a new stream
+      include(c.fHttp.HeaderFlags, hfConnectionClose);
+      c.fRd.Reset; // discard any already received pipelined input
+      output := c.fRequest.SetupResponse(c.fHttp, {compressgz=}-1,
+        fAsync.fSockets.fSendBufferSize, {chunked=}true);
+      c.fRespStatus := Status;
+      // WriteNoClose may call AfterWrite immediately: don't finalize yet
+      c.fHttp.State := hrsSendChunked;
+      result := acrAccepted;
+      if (output^.Len > ASYNC_CHUNK_MAXPENDING) or
+         not fAsync.fSockets.WriteNoClose(pc, output^.Buffer, output^.Len, 0) then
+        result := acrClosed;
+    except
+      fAsync.fSockets.CloseConnection(pc, 'AsyncResponseStart raised');
+      raise;
+    end;
+    if result = acrClosed then
+      fAsync.fSockets.CloseConnection(pc, 'AsyncResponseStart failed');
+  finally
+    c.UnLock(false); // CloseConnection may have set c := nil
+  end;
+end;
+
+function THttpAsyncServer.AsyncResponseChunk(Handle: TConnectionAsyncHandle;
+  Data: pointer; Len: PtrInt): THttpAsyncChunkResult;
+var
+  c: THttpAsyncServerConnection;
+  pc: TPollAsyncConnection absolute c;
+begin
+  result := acrInvalid;
+  if (Len < 0) or
+     (Len > ASYNC_CHUNK_MAXPENDING - 16) or
+     ((Len <> 0) and (Data = nil)) then
+    exit;
+  result := LockChunkConnection(Handle, hrsSendChunked, c);
+  if result <> acrAccepted then
+    exit;
+  try
+    if (Len = 0) or
+       (PCardinal(c.fHttp.CommandMethod)^ = HEAD_32) then
+      exit;
+    // IOCP may still own fWr.Buffer: don't append/reallocate pending output
+    if c.fWr.Len <> 0 then
+      result := acrBackpressure
+    else
+      try
+        if not c.WriteChunk(Data, Len) then
+        begin
+          result := acrClosed;
+          fAsync.fSockets.CloseConnection(pc, 'AsyncResponseChunk failed');
+        end;
+      except
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseChunk raised');
+        raise;
+      end;
+  finally
+    c.UnLock(false);
+  end;
+end;
+
+function THttpAsyncServer.AsyncResponseEnd(Handle: TConnectionAsyncHandle;
+  Aborted: boolean): THttpAsyncChunkResult;
+var
+  c: THttpAsyncServerConnection;
+  pc: TPollAsyncConnection absolute c;
+begin
+  result := LockChunkConnection(Handle, hrsSendChunked, c);
+  if result = acrAccepted then
+  try
+    try
+      if Aborted then
+      begin
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd aborted');
+        exit;
+      end;
+      if c.fWr.Len <> 0 then
+      begin
+        // AfterWrite will send the terminator once the current frame drains
+        c.fHttp.State := hrsSendChunkedEnd;
+        exit;
+      end;
+      // send the last chunk while AfterWrite still sees an open stream
+      if not (rfHttp10 in c.fHttp.ResponseFlags) and
+         (PCardinal(c.fHttp.CommandMethod)^ <> HEAD_32) then
+        if not fAsync.fSockets.WriteNoClose(c, @LAST_CHUNK, SizeOf(LAST_CHUNK), 0) then
+        begin
+          result := acrClosed;
+          fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd failed');
+          exit;
+        end;
+      c.fHttp.State := hrsResponseDone;
+      if c.fWr.Len = 0 then
+      begin
+        // direct send already drained: perform the usual completion once
+        fAsync.fSockets.DoAfterWrite('AsyncResponseEnd', c);
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd ended');
+      end; // otherwise ProcessWrite will finalize and close after draining fWr
+    except
+      if c <> nil then
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd raised');
+      raise;
+    end;
+  finally
+    c.UnLock(false);
+  end;
+end;
+
+function THttpAsyncServer.AsyncResponsePending(Handle: TConnectionAsyncHandle): PtrInt;
+var
+  c: THttpAsyncServerConnection;
+begin
+  result := -1;
+  case LockChunkConnection(Handle, hrsSendChunked, c) of
+    acrBackpressure:
+      result := -2;
+    acrAccepted:
+      try
+        result := c.fWr.Len;
+      finally
+        c.UnLock(false);
+      end;
+  end;
 end;
 
 function THttpAsyncServer.Clients: THttpAsyncClientConnections;
