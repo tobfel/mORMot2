@@ -1273,7 +1273,8 @@ procedure TTestCoreCrypto._JWT;
 
   procedure test(one: TJwtAbstract; nofree: boolean = false);
   var
-    t, sub, iss, hp: RawUtf8;
+    t, sub, iss, hp, sig: RawUtf8;
+    raw, der: RawByteString;
     jwt: TJwtContent;
     i: integer;
     exp: TUnixTime;
@@ -1325,6 +1326,17 @@ procedure TTestCoreCrypto._JWT;
     one.Verify(t, jwt);
     CheckUtf8(jwt.result = jwtValid, 'verify1=% %', [ToText(jwt.result)^, one]);
     checkEqual(jwt.reg[jrcIssuer], 'joe');
+    if (one is TJwtCrypt) and
+       not (TJwtCrypt(one).AsymAlgo in CAA_RAWSIGNATURE) then
+    begin
+      // a valid ECDSA signature in DER format is not a valid JWS signature
+      sig := copy(t, length(hp) + 2, maxInt);
+      Check(Base64UriToBin(pointer(sig), length(sig), raw));
+      der := SetSignatureSecurityRaw(TJwtCrypt(one).AsymAlgo, raw);
+      Check(der <> '');
+      one.Verify(hp + '.' + BinToBase64uri(pointer(der), length(der)), jwt);
+      Check(jwt.result = jwtInvalidSignature);
+    end;
     one.Options := one.Options - [joHeaderParse];
     one.CacheTimeoutSeconds := 60;
     checkEqual(one.CacheTimeoutSeconds, 60);
@@ -1391,6 +1403,61 @@ procedure TTestCoreCrypto._JWT;
       NotifyTestSpeed('% %', [ctx, J.Algorithm], N, 0, @tim);
     finally
       J.Free;
+    end;
+  end;
+
+  procedure TestAudienceParsing;
+  var
+    j: TJwtAbstract;
+    jwt: TJwtContent;
+
+    procedure CheckAud(const Aud: RawUtf8; Expected: TJwtResult);
+    begin
+      j.Parse(
+        BinToBase64Uri('{"alg":"HS256","typ":"JWT"}') + '.' +
+        BinToBase64Uri('{"aud":' + Aud + ',"probe":"ok"}') + '.',
+        jwt);
+      Check(jwt.result = Expected);
+      if Expected = jwtValid then
+        CheckEqual(jwt.data.U['probe'], 'ok');
+    end;
+
+  begin
+    j := TJwtHS256.Create('secret', 0, [jrcAudience], ['svc']);
+    try
+      // existing valid behavior
+      CheckAud('"svc"', jwtValid);
+      Check(jwt.audience = [0]);
+      CheckAud('["svc"]', jwtValid);
+      Check(jwt.audience = [0]);
+      CheckAud('[ "svc" ]', jwtValid);
+      // existing rejection behavior
+      CheckAud('"other"', jwtUnknownAudience);
+      CheckAud('["other"]', jwtUnknownAudience);
+      CheckAud('["svc","other"]', jwtUnknownAudience);
+      // security regression tests
+      CheckAud('"[x"', jwtUnknownAudience);
+      CheckAud('"[]"', jwtUnknownAudience);
+      CheckAud('[]', jwtUnknownAudience);
+      CheckAud('"[\"svc\"]"', jwtUnknownAudience);
+      // preserve explicit permissive behavior
+      j.Options := [joAllowUnexpectedAudience];
+      CheckAud('"other"', jwtValid);
+      Check(jwt.audience = []);
+      CheckAud('["svc","other"]', jwtValid);
+      Check(jwt.audience = [0]);
+      CheckAud('[]', jwtUnknownAudience);
+      // preserve in-place JSON restoration
+      j.Options := [joAllClaimsInData];
+      CheckAud('["svc"]', jwtValid);
+      Check(jwt.audience = [0]);
+      CheckEqual(jwt.reg[jrcAudience], '["svc"]');
+      // preserve explicit disabling of audience validation
+      j.Options := [joNoAudienceCheck];
+      CheckAud('"other"', jwtValid);
+      Check(jwt.audience = []);
+    finally
+      j.Free;
     end;
   end;
 
@@ -1539,6 +1606,7 @@ begin
         [jrcIssuer, jrcExpirationTime], [], 60), 'OpenSSL', 100);
     end;
   {$endif USE_OPENSSL}
+  TestAudienceParsing;
 end;
 
 type

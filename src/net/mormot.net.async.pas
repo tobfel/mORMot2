@@ -71,8 +71,8 @@ type
   );
 
   /// low-level flags used by the state machine about one TPollAsyncConnection
-  // - fWasActive is set by TAsyncConnections.IdleEverySecond to purge rd/wr
-  // unused buffers, to avoid calling GetTickCount64 for every activity
+  // - fWasActive is set by TryLock and consumed by IdleEverySecond to purge
+  // unused rd/wr buffers without calling GetTickCount64 for every activity
   // - fClosed is set by OnClose virtual method
   // - fFirstRead is set once TPollAsyncSockets.OnFirstRead is called
   // - fSubRead/fSubWrite flags are set when Subscribe() has been called
@@ -80,8 +80,13 @@ type
   // but does not indicate socket subscription or pending processing
   // - fReadPending states that there is a pending event for this connection
   // - fMemClean is set after TPollAsyncConnection.ReleaseMemoryOnIdle success
-  // - note: better keep it to 8 items to fit in a byte (faster access)
-  TPollAsyncConnectionFlags = set of (
+  // - fWriteWait is set before initiating an outbound non-blocking connect
+  // - fFromGC identifies a recycled instance
+  // - fInGC prevents duplicate insertion into the delayed GC queue
+  // - fSeparateWLock enables independent receive/send locking (WebSockets)
+  // - fProcessing owns one unit of the HTTP server's fCurrentProcess count
+  // - all flags share an aligned cardinal; keep the number of items <= 32
+  TPollAsyncConnectionFlag = (
     fWasActive,
     fClosed,
     fFirstRead,
@@ -91,8 +96,13 @@ type
     {$endif USE_WINIOCP}
     fRegistered,
     fReadPending,
-    fMemClean
-  );
+    fMemClean,
+    fWriteWait,
+    fFromGC,
+    fInGC,
+    fSeparateWLock,
+    fProcessing);
+  TPollAsyncConnectionFlags = set of TPollAsyncConnectionFlag;
 
   /// abstract parent to store information about one TPollAsyncSockets connection
   TPollAsyncConnection = class(TSynPersistent)
@@ -103,18 +113,16 @@ type
     /// the associated 32-bit sequence number
     // - equals 0 after TPollAsyncSockets.Stop
     fHandle: TConnectionAsyncHandle;
-    /// low-level 8-bit flags used by the state machine about this connection
-    fFlags: TPollAsyncConnectionFlags;
-    /// internal 8-bit flags e.g. for fRW[] or IOCP or AddGC()
-    fInternalFlags: set of (
-      ifWriteWait, ifFromGC, ifInGC, ifSeparateWLock, ifProcessing);
+    // all state flags as 32-bit CAS: never write directly except before publication
+    fFlags: cardinal;
+  protected
     /// the current (reusable) receiving data buffer of this connection
     fRd: TRawByteStringBuffer;
     /// the current (reusable) sending data buffer of this connection
     fWr: TRawByteStringBuffer;
     /// re-entrant TryLock/Unlock R/W thread acquisition
     // - by default, a single lock is used for all connection access, but
-    // ifSeparateWLock may be set to separate Recv() and Send()
+    // fSeparateWLock may be set to separate Recv() and Send()
     fRWSafe: array[0..1] of TMultiLightLock;
     /// low-level TLS context
     fSecure: INetTls;
@@ -127,6 +135,21 @@ type
     fIocpSub: PWinIocpSubscription; // from the main fIocpRecvSend IOCP queue
     function IocpPrepareNextWrite(queue: TWinIocp): boolean;
     {$endif USE_WINIOCP}
+    /// read one flag from the atomic state word, using CAS when necessary
+    function HasFlag(const aFlag: TPollAsyncConnectionFlag): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// fast read one flag from the atomic state word (optimistic no CAS on ARM)
+    function HasFlagFast(const aFlag: TPollAsyncConnectionFlag): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// atomically set a flag, returning whether it was already set
+    function SetFlag(aFlag: TPollAsyncConnectionFlag): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// atomically clear a flag, returning whether it was previously set
+    function ClearFlag(aFlag: TPollAsyncConnectionFlag): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// clear activity and memory-clean flags only if activity was set
+    // - both returned booleans are from the same atomic snapshot
+    function ConsumeActivity(out aMemClean: boolean): boolean;
     /// called when the instance is connected to a poll, after Create or Recycle
     // - i.e. at the end of TAsyncConnections.ConnectionNew(), when Handle is set
     // - overriding this method is cheaper than its plain Create constructor
@@ -654,7 +677,8 @@ type
       Address, Port: RawUtf8; // the remote server to connect to
     end;
     function AllThreadsStarted: boolean; virtual;
-    procedure AddGC(aConnection: TPollAsyncConnection; const aContext: ShortString);
+    procedure AddGC(aConnection: TPollAsyncConnection; const aContext: ShortString;
+      aUnregister: boolean = false);
     procedure DoGC;
     procedure FreeGC(var conn: TPollAsyncConnections);
     function ConnectionCreate(aSocket: TNetSocket; const aRemoteIp: TNetAddr;
@@ -832,6 +856,8 @@ type
     fServer: TCrtSocket; // for proper complex binding (including TLS)
     fMaxPending: integer;
     fMaxConnections: integer;
+    fTlsHandshakeCount: integer;
+    fTlsHandshakeLimit: integer;
     fAccepted: Int64;
     fExecuteState: THttpServerExecuteState;
     fExecuteAcceptOnly: boolean; // W in other thread (POSIX THttpAsyncServer)
@@ -1047,7 +1073,7 @@ type
     function AfterWrite: TPollAsyncSocketOnReadWrite; override;
     // DoRequest gathered all output in fWr buffer to be sent at once
     function FlushPipelinedWrite: TPollAsyncSocketOnReadWrite;
-    // handle ifProcessing flag
+    // handle fProcessing flag
     procedure OnClose; override;
     // quickly reject incorrect requests (payload/timeout/OnBeforeBody)
     function DoReject(status: integer; const ExtraHeader: RawUtf8 = '';
@@ -1224,6 +1250,9 @@ type
       read fAsync;
   end;
 
+  /// meta-class of THttpAsyncServer type
+  THttpAsyncServerClass = class of THttpAsyncServer;
+
 
 const
   /// maximum pending frame size of an asynchronous chunked HTTP response (bytes)
@@ -1236,6 +1265,52 @@ implementation
 
 { TPollAsyncConnection }
 
+function TPollAsyncConnection.HasFlag(const aFlag: TPollAsyncConnectionFlag): boolean;
+begin
+  {$ifndef CPUINTEL} // CAS only when HasFlagFast() is not enough
+  if aFlag in [fRegistered, fInGC, fWriteWait, fClosed
+     {$ifndef USE_WINIOCP} , fSubRead, fSubWrite {$endif USE_WINIOCP}] then
+    result := LockedHas32(fFlags, cardinal(1) shl ord(aFlag)) // need atomic CAS
+  else
+  {$endif CPUINTEL}
+    result := (fFlags and (cardinal(1) shl ord(aFlag))) <> 0; // = HasFlagFast()
+end;
+
+function TPollAsyncConnection.HasFlagFast(const aFlag: TPollAsyncConnectionFlag): boolean;
+begin
+  result := (fFlags and (cardinal(1) shl ord(aFlag))) <> 0; // relaxed access
+end;
+
+function TPollAsyncConnection.SetFlag(aFlag: TPollAsyncConnectionFlag): boolean;
+var
+  mask: cardinal;
+begin
+  mask := cardinal(1) shl ord(aFlag);
+  result := (LockedSet32(fFlags, mask, 0) and mask) <> 0;
+end;
+
+function TPollAsyncConnection.ClearFlag(aFlag: TPollAsyncConnectionFlag): boolean;
+var
+  mask: cardinal;
+begin
+  mask := cardinal(1) shl ord(aFlag);
+  result := (LockedSet32(fFlags, 0, mask) and mask) <> 0;
+end;
+
+function TPollAsyncConnection.ConsumeActivity(out aMemClean: boolean): boolean;
+const
+  ACTIVE = cardinal(1) shl ord(fWasActive);
+  CLEAN  = cardinal(1) shl ord(fMemClean);
+var
+  old: cardinal;
+begin
+  old := fFlags;
+  if old and ACTIVE <> 0 then
+    old := LockedSet32(fFlags, 0, ACTIVE or CLEAN, ACTIVE);
+  result := (old and ACTIVE) <> 0;
+  aMemClean := (old and CLEAN) <> 0;
+end;
+
 constructor TPollAsyncConnection.Create;
 begin
   EAsyncConnections.RaiseUtf8('Unexpected %.Create: use AfterCreate', [self]);
@@ -1247,7 +1322,7 @@ var
 begin
   // note: our light locks do not need any specific release
   try
-    if not (fClosed in fFlags) then
+    if not HasFlag(fClosed) then
       try
         OnClose;
       except
@@ -1325,15 +1400,16 @@ begin
   result := (self = nil) or
             (fHandle = 0) or
             (fSocket = nil) or
-            (fClosed in fFlags);
+            HasFlagFast(fClosed);
 end;
 
 function TPollAsyncConnection.TryLock(writer: boolean): boolean;
 begin
   if (fSocket <> nil) and
-     fRWSafe[ord(writer and (ifSeparateWLock in fInternalFlags))].TryLock then
+     fRWSafe[ord(writer and HasFlagFast(fSeparateWLock))].TryLock then
   begin
-    include(fFlags, fWasActive);
+    if not HasFlagFast(fWasActive) then // CAS update only if needed
+      SetFlag(fWasActive);
     result := true;
   end
   else
@@ -1343,12 +1419,12 @@ end;
 procedure TPollAsyncConnection.UnLock(writer: boolean);
 begin
   if self <> nil then
-    fRWSafe[ord(writer and (ifSeparateWLock in fInternalFlags))].UnLock;
+    fRWSafe[ord(writer and HasFlagFast(fSeparateWLock))].UnLock;
 end;
 
 procedure TPollAsyncConnection.OnClose;
 begin
-  include(fFlags, fClosed);
+  SetFlag(fClosed);
 end;
 
 function TPollAsyncConnection.ReleaseReadMemoryOnIdle: PtrInt;
@@ -1378,7 +1454,7 @@ function TPollAsyncConnection.ReleaseMemoryOnIdle: PtrInt;
     inc(result, ReleaseWriteMemoryOnIdle);
     if fSecure <> nil then
       inc(result, fSecure.ReleaseBuffers);
-    include(fFlags, fMemClean); // no need to call this method anymore
+    SetFlag(fMemClean); // no need to call this method anymore
   end;
 
 begin
@@ -1390,7 +1466,7 @@ begin
     if fRd.Len <> 0 then
       exit;
     inc(result, ReleaseReadMemoryOnIdle);
-    if ifSeparateWLock in fInternalFlags then
+    if HasFlagFast(fSeparateWLock) then
       if fRWSafe[1].TryLock then
       try
         ReleaseWriteSecure;
@@ -1482,17 +1558,16 @@ begin
   // fast O(1) flag access
   if tag = 0 then // tag = 0 at shutdown
     result := false
+  else if TPollAsyncConnection(tag).HasFlagFast(fReadPending) then
+    result := true
   else
-  begin
-    result := fReadPending in TPollAsyncConnection(tag).fFlags;
-    include(TPollAsyncConnection(tag).fFlags, fReadPending); // always set
-  end;
+    result := TPollAsyncConnection(tag).SetFlag(fReadPending); // old state
 end;
 
 procedure TPollReadSockets.SetPending(tag: TPollSocketTag);
 begin
   if tag <> 0 then // tag = 0 at shutdown
-    include(TPollAsyncConnection(tag).fFlags, fReadPending);
+    TPollAsyncConnection(tag).SetFlag(fReadPending);
 end;
 
 function TPollReadSockets.UnsetPending(tag: TPollSocketTag): boolean;
@@ -1506,7 +1581,9 @@ begin
        // (occurs if PollForPendingEvents was called in between)
        (not TPollAsyncConnection(tag).fRWSafe[0].IsLocked) then
     begin
-      exclude(TPollAsyncConnection(tag).fFlags, fReadPending);
+      if TPollAsyncConnection(tag).HasFlagFast(fReadPending) then
+        TPollAsyncConnection(tag).ClearFlag(fReadPending);
+      // AddOnePending may have queued this event without setting fReadPending
       result := true;
     end;
 end;
@@ -1615,8 +1692,8 @@ begin
       {$else}
       fDebugLog.Add.Log(sllDebug, 'Stop(%) sock=% handle=% r=%% w=%%',
         [caller, pointer(sock), connection.Handle,
-         connection.fRWSafe[0].IsLocked, _SUB[fSubRead in connection.fFlags],
-         connection.fRWSafe[1].IsLocked, _SUB[fSubWrite in connection.fFlags]], self);
+         connection.fRWSafe[0].IsLocked, _SUB[connection.HasFlagFast(fSubRead)],
+         connection.fRWSafe[1].IsLocked, _SUB[connection.HasFlagFast(fSubWrite)]], self);
       {$endif USE_WINIOCP}
     if sock <> nil then
     begin
@@ -1638,10 +1715,10 @@ begin
         // close the socket even if not subscribed (e.g. HTTP/1.0)
         sock.ShutdownAndClose({rdwr=}true, {waitms=}100); // ensure sent
       {$else}
-      if fSubWrite in connection.fFlags then
+      if connection.HasFlag(fSubWrite) then
         // write first because of fRead.UnsubscribeShouldShutdownSocket=true
         fWrite.Unsubscribe(sock, TPollSocketTag(connection));
-      if fSubRead in connection.fFlags then
+      if connection.HasFlag(fSubRead) then
         // note: fRead.UnsubscribeShouldShutdownSocket=true, so ShutdownAndClose
         // is done now on Epoll/TWinIocp, or at next PollForPendingEvents()
         fRead.Unsubscribe(sock, TPollSocketTag(connection))
@@ -1833,7 +1910,7 @@ function TPollAsyncSockets.SubscribeConnection(const caller: ShortString;
 var
   tag: TPollSocketTag absolute connection;
 begin
-  if not (fRegistered in connection.fFlags) then // not already registered
+  if not connection.HasFlag(fRegistered) then // not already registered
     RegisterConnection(connection);
   result := false;
   if not (sub in [pseRead, pseWrite]) then
@@ -1851,20 +1928,20 @@ begin
     end;
   {$else}
   if sub = pseRead then
-    if fSubRead in connection.fFlags then
+    if connection.HasFlag(fSubRead) then
       exit
     else
       result := fRead.Subscribe(connection.fSocket, [pseRead], tag)
-  else if fSubWrite in connection.fFlags then
+  else if connection.HasFlag(fSubWrite) then
       exit
     else
       result := fWrite.Subscribe(connection.fSocket, [pseWrite], tag);
   if result then
      if sub = pseRead then
-       include(connection.fFlags, fSubRead)
+       connection.SetFlag(fSubRead)
      else
      begin
-       include(connection.fFlags, fSubWrite);
+       connection.SetFlag(fSubWrite);
        connection.OnAfterWriteSubscribe; // overriden in THttpAsyncConnection
      end;
   {$endif USE_WINIOCP}
@@ -1890,7 +1967,7 @@ begin
       continue;
     c := TPollAsyncConnection(ResToTag(res));
     if (c <> nil) and
-       not (ifInGC in c.fInternalFlags) then
+       not c.HasFlag(fInGC) then
       CloseConnection(c, 'ClosePendingRead');
   end;
   fRead.fPending.Count := 0;
@@ -1912,14 +1989,14 @@ begin
       exit;
     // final acquisition of connection's read+write locks for this thread
     if (not c.WaitLock({writer=}false, 500)) or
-       ((ifSeparateWLock in c.fInternalFlags) and
+       (c.HasFlagFast(fSeparateWLock) and
         (not c.WaitLock({writer=}true, 500))) then
     begin
       c.fRWSafe[0].ForceLock; // locks should be available within 0.5 second
       c.fRWSafe[1].ForceLock;
     end;
     // call OnClose virtual method once
-    if not (fClosed in c.fFlags) then
+    if not c.HasFlag(fClosed) then
       // before slot/socket closing: needed for TWebSocketAsyncConnection
       c.OnClose; // set fClosed flag
     // set socket := nil and async unsubscribe for next PollForPendingEvents()
@@ -1983,9 +2060,9 @@ begin
       // GetOnePending may be from several threads -> ensure locked
       begin
         // implement TLS handshake at socket level before any user-level process
-        if not (fFirstRead in connection.fFlags) then
+        if (not connection.HasFlagFast(fFirstRead)) and
+           (not connection.SetFlag(fFirstRead)) then
         begin
-          include(connection.fFlags, fFirstRead);
           // calls e.g. TAsyncServer.OnFirstReadDoTls
           if not connection.OnFirstRead(self) then
           begin
@@ -2074,7 +2151,8 @@ begin
           // IOCP requires per-notification subscription
           if not fIocpRecvSend.PrepareNext('next', connection.fIocpSub, wieRecv) then
           {$else}
-          if not (fSubRead in connection.fFlags) then
+          if {$ifndef CPUINTEL} (not connection.HasFlagFast(fSubRead)) and {$endif}
+             (not connection.HasFlag(fSubRead))then
             // it is time to subscribe for any future read on this connection
             if not SubscribeConnection('read', connection, pseRead) then
           {$endif USE_WINIOCP}
@@ -2103,7 +2181,7 @@ begin
   finally
     if fTerminated and // avoid paranoid leak
        (connection <> nil) and
-       not (ifInGC in connection.fInternalFlags) then 
+       not connection.HasFlag(fInGC) then
       CloseConnection(connection, 'ProcessRead shutdown');
     LockedDec32(@fProcessingRead);
   end;
@@ -2122,8 +2200,8 @@ begin
   if (self = nil) or
      fTerminated or
      connection.IsClosed or
-     ((ResToEvents(notif) <> [pseWrite]) and // e.g. pseError or pseClosed
-      not (ifWriteWait in connection.fInternalFlags)) then // failed connect()
+     ((ResToEvents(notif) <> [pseWrite]) and   // e.g. pseError or pseClosed
+      not connection.HasFlag(fWriteWait)) then // failed connect()
     exit;
   // we are now sure that the socket is writable and safe
   //DoLog('ProcessWrite: fProcessingWrite=%', [fProcessingWrite]);
@@ -2132,7 +2210,7 @@ begin
     res := soContinue;
     {$ifdef USE_WINIOCP}
     if ((connection.fSecure = nil) or // ensure TLS won't actually block
-        (ifWriteWait in connection.fInternalFlags) or
+        connection.HasFlag(fWriteWait) or
         (neWrite in connection.Socket.WaitFor(0, [neWrite, neError]))) and
        connection.WaitLock({writer=}true, iocpwaitms) then
        // iocpwaitms allows to wait a little from the main W thread
@@ -2143,7 +2221,7 @@ begin
       repeat
         buflen := connection.fWr.Len;
         if buflen = 0 then
-          if ifWriteWait in connection.fInternalFlags then
+          if connection.HasFlagFast(fWriteWait) then
           begin
             // connect() of an outbound connection did complete: let its
             // AfterWrite() send the request, e.g. THttpAsyncClientConnection
@@ -2171,7 +2249,7 @@ begin
           begin
             {$ifndef USE_WINIOCP} // no TWinIocp.PrepareNext() call is enough
             fWrite.Unsubscribe(connection.fSocket, TPollSocketTag(connection));
-            exclude(connection.fFlags, fSubWrite);
+            connection.ClearFlag(fSubWrite);
             {$endif USE_WINIOCP}
             res := soClose;
             exit; // socket closed gracefully or unrecoverable error -> abort
@@ -2204,7 +2282,7 @@ begin
       begin
         // no further ProcessWrite unless slot.fWr contains pending data
         fWrite.Unsubscribe(connection.fSocket, TPollSocketTag(connection));
-        exclude(connection.fFlags, fSubWrite);
+        connection.ClearFlag(fSubWrite);
         if fDebugLog <> nil then
           fDebugLog.Add.Log(sllTrace, 'ProcessWrite Unsubscribe(sock=%,handle=%)=%',
            [pointer(connection.fSocket), connection.Handle], self);
@@ -2319,15 +2397,15 @@ constructor TAsyncConnection.Create(aOwner: TAsyncConnections;
 begin
   fOwner := aOwner;
   // inherited Create; use AfterCreate instead
-  fFlags := [fWasActive]; // by definition
+  fFlags := (cardinal(1) shl ord(fWasActive));
   fRemoteIP4 := aRemoteIP.IP4;
   aRemoteIP.IP(fRemoteIP, RemoteIPLocalHostAsVoidInServers);
 end;
 
 procedure TAsyncConnection.Recycle(const aRemoteIP: TNetAddr);
 begin
-  fFlags := [fWasActive];
-  fInternalFlags := [ifFromGC];
+  fFlags := (cardinal(1) shl ord(fWasActive)) or
+            (cardinal(1) shl ord(fFromGC));
   fRd.Reset;
   fWr.Reset;
   fRWSafe[0].Init;
@@ -2742,12 +2820,17 @@ end;
 
 {.$define GCVERBOSE} // help debugging
 
-procedure TAsyncConnections.AddGC(aConnection: TPollAsyncConnection; const aContext: ShortString);
+procedure TAsyncConnections.AddGC(aConnection: TPollAsyncConnection;
+  const aContext: ShortString; aUnregister: boolean);
 begin
   if (aConnection = nil) or // no Terminated check here to avoid leaks
-     (ifInGC in aConnection.fInternalFlags) then
+     aConnection.SetFlag(fInGC) then // atomic claim: queue at most once
     exit;
-  include(aConnection.fInternalFlags, ifInGC); // ensure AddGC() done once
+  // for acoNoConnectionTrack, only the GC owner releases the count
+  // and only if ConnectionNew had actually registered this instance
+  if aUnregister then
+    if aConnection.ClearFlag(fRegistered) then
+      LockedDec32(@fConnectionCount); // before publication to GC
   {$ifdef GCVERBOSE}
   if Assigned(fLogClass) then
     fLogClass.Add.Log(sllTrace, 'AddGC %', [aContext], aConnection);
@@ -3097,10 +3180,11 @@ begin
   end;
   if acoNoConnectionTrack in fOptions then
   begin
-    include(aConnection.fFlags, fRegistered); // owned by TAsyncConnections
-    LockedInc32(@fConnectionCount);
+    if not aConnection.SetFlag(fRegistered) then // owned by TAsyncConnections
+      LockedInc32(@fConnectionCount);
   end
   else if {$ifndef USE_WINIOCP} (fThreadReadPoll = nil) or {$endif}
+          (acoEnableTls in fOptions) or // ensures TLS connections are registered
           aAddAndSubscribe then
     // ProcessClientStart() won't delay SuscribeConnection + RegisterConnection
     ConnectionAdd(aConnection);
@@ -3108,7 +3192,7 @@ begin
   if acoVerboseLog in fOptions then
     DoLog(sllTrace, 'ConnectionNew % sock=% count=% gc=%',
       [aConnection, pointer(aSocket), fConnectionCount,
-       ifFromGC in aConnection.fInternalFlags], self);
+       aConnection.HasFlagFast(fFromGC)], self);
   result := true;
   // aConnection owns aSocket; caller must call Start or ConnectionAbortAndNil
 end;
@@ -3131,7 +3215,7 @@ begin
     if acoVerboseLog in fOptions then
       DoLog(sllTrace, 'ConnectionDelete % ndx=% count=% %',
         [aConnection, aIndex, n, MicroSecFrom(start)], self);
-    exclude(aConnection.fFlags, fRegistered); // only after actual registry removal
+    aConnection.ClearFlag(fRegistered); // only after actual registry removal
     AddGC(aConnection, 'LockedConnectionDelete'); // delayed released
     result := true;
   except
@@ -3144,7 +3228,8 @@ var
   c: ^TPollAsyncConnection;
   i, n: PtrInt;
 begin
-  include(conn.fFlags, fRegistered); // owned by TAsyncConnections from now on
+  if conn.SetFlag(fRegistered) then // already registered or being added
+    exit; // don't insert the same instance twice
   fConnectionLock.WriteLock;
   try
     n := fConnectionCount;
@@ -3183,7 +3268,7 @@ begin
   if (aConnection = nil) or // Terminated not here to avoid leaks
      (aConnection.Handle <= 0) then
     exit;
-  if not (fRegistered in aConnection.fFlags) then // not yet owned
+  if not aConnection.HasFlag(fRegistered) then // not yet owned
   begin
     // this connection was not part of fConnection[] list nor subscribed
     // e.g. HTTP/1.0 short request
@@ -3419,11 +3504,11 @@ begin
   c := aConnection;
   aConnection := nil;
   if (c = nil) or
-     (ifInGC in c.fInternalFlags) then
+     c.HasFlag(fInGC) then
     exit;
   if c.fSocket = aCallerSocket then
     c.fSocket := nil; // the accept caller will close its rejected socket
-  if fRegistered in c.fFlags then // owned connection
+  if c.HasFlag(fRegistered) then // owned connection
     fSockets.CloseConnection(TPollAsyncConnection(c), 'ConnectionAbortAndNil')
   else
     c.Free; // ConnectionNew never registered this instance
@@ -3432,13 +3517,7 @@ end;
 procedure TAsyncConnections.EndConnection(connection: TAsyncConnection);
 begin
   if acoNoConnectionTrack in fOptions then
-  begin
-    if ifInGC in connection.fInternalFlags then
-      exit;
-    exclude(connection.fFlags, fRegistered); // not owned any more
-    LockedDec32(@fConnectionCount);          // before publication to GC
-    AddGC(connection, 'EndConnection');      // also accepts close at shutdown
-  end
+    AddGC(connection, 'EndConnection', {aUnregister=}true) // also at shutdown
   else
     ConnectionDelete(connection);
 end;
@@ -3530,6 +3609,7 @@ var
   idles: integer;
   sec, allowed, gc: cardinal;
   c: TAsyncConnection;
+  memclean: boolean;
   start: Int64;
 begin
   if Terminated or
@@ -3561,18 +3641,15 @@ begin
     for i := 0 to fConnectionCount - 1 do
     begin
       c := fConnection[i];
-      if fWasActive in c.fFlags then
-      begin
+      if c.ConsumeActivity(memclean) then
         // update activity flags once per second on each connection
-        c.fFlags := c.fFlags - [fWasActive, fMemClean];
-        c.fLastOperation := sec;
-      end
+        c.fLastOperation := sec
       else // inactive connection
       begin
         // check if some working memory could be released
         if (gc <> 0) and
            (c.fLastOperation < gc) and
-           not (fMemClean in c.fFlags) then
+           not memclean then
           inc(gced, c.ReleaseMemoryOnIdle);
         // check if OnLastOperationIdle events should be triggerred
         if (allowed <> 0) and
@@ -3684,7 +3761,7 @@ begin
     // initial accept() will be directly redirected to atpReadPending threads
     // with no initial fRead.SubScribe() to speed up e.g. HTTP/1.0
     fSockets.fRead.AddOnePending(TPollSocketTag(Sender), [pseRead],
-      {aSearchExisting=} false{ifFromGC in Sender.fInternalFlags});
+      {aSearchExisting=} false{Sender.HasFlagFast(fFromGC)});
     ThreadPollingWakeupOne;
     result := true; // no Subscribe() -> delayed in atpReadPending if needed
   end
@@ -3821,6 +3898,14 @@ begin
   fProcessName := Join(['=AW:', ProcessName]); // for DoExecute main thread
   inherited Create(OnStart, OnStop, aConnectionClass, ProcessName, aLog,
     aOptions, aThreadPoolCount);
+  fTlsHandshakeLimit := fThreadPoolCount;
+  {$ifndef USE_WINIOCP}
+  if fThreadReadPoll <> nil then
+    dec(fTlsHandshakeLimit); // polling thread is not a processing thread
+  {$endif USE_WINIOCP}
+  fTlsHandshakeLimit := fTlsHandshakeLimit shr 1;
+  if fTlsHandshakeLimit = 0 then
+    fTlsHandshakeLimit := 1;
   // binding will be done in Execute
 end;
 
@@ -3938,27 +4023,45 @@ end;
 
 procedure TAsyncServer.OnFirstReadDoTls(Sender: TPollAsyncConnection);
 begin
-  // slow TLS processs is done from ProcessRead in a sub-thread
-  if (fServer = nil) or
-     (Sender.fSecure <> nil) then // paranoid
-    EAsyncConnections.RaiseUtf8('Unexpected %.OnFirstReadDoTls', [self]);
-  if not fServer.TLS.Enabled then  // if not already done in WaitStarted()
+  // limit the number of concurrent TLS handshakes
+  if InterlockedIncrement(fTlsHandshakeCount) > fTlsHandshakeLimit then
   begin
-    fGC1.Safe.Lock; // load certificates once from first connected thread
-    try
-      if not fServer.TLS.Enabled then
-        fServer.DoTlsAfter(cstaBind);  // validate certificates now
-    finally
-      fGC1.Safe.UnLock;
-    end;
+    InterlockedDecrement(fTlsHandshakeCount);
+    Sender.fSocket.SetLinger(-1); // don't block in close()
+    EAsyncConnections.RaiseUtf8('%.Too many TLS handshakes', [self]);
   end;
-  // TAsyncServer.Execute made Accept(async=false) if acoEnableTls was set
-  Sender.fSecure := NewNetTls;  // should work since DoTlsAfter() was fine
-  Sender.fSecure.AfterAccept(Sender.fSocket, fServer.TLS, nil, nil);
-  Sender.fSocket.MakeAsync;     // as expected by our asynchronous code
-  if acoVerboseLog in fOptions then
-    DoLog(sllTrace, 'AfterAccept % %',
-      [Sender.fSocket, Sender.fSecure.GetCipherName], Sender);
+  try
+    // slow TLS processs is done from ProcessRead in a sub-thread
+    if (fServer = nil) or
+       (Sender.fSecure <> nil) then // paranoid
+      EAsyncConnections.RaiseUtf8('Unexpected %.OnFirstReadDoTls', [self]);
+    if not fServer.TLS.Enabled then // if not already done in WaitStarted()
+    begin
+      fGC1.Safe.Lock; // load certificates once from first connected thread
+      try
+        if not fServer.TLS.Enabled then
+          fServer.DoTlsAfter(cstaBind);
+      finally
+        fGC1.Safe.UnLock;
+      end;
+    end;
+    // note: both OpenSSL and SChannel can retry on this non-blocking socket
+    Sender.fSecure := NewNetTls;
+    try
+      Sender.fSecure.AfterAccept(Sender.fSocket, fServer.TLS, nil, nil);
+    except
+      // ProcessRead will close the socket: don't attempt TLS close_notify
+      if Sender.fSecure <> nil then
+        Sender.fSecure.SocketClosed;
+      Sender.fSocket.SetLinger(-1);
+      raise;
+    end;
+    if acoVerboseLog in fOptions then
+      DoLog(sllTrace, 'AfterAccept % %',
+        [Sender.fSocket, Sender.fSecure.GetCipherName], Sender);
+  finally
+    InterlockedDecrement(fTlsHandshakeCount);
+  end;
 end;
 
 procedure TAsyncServer.SetExecuteState(State: THttpServerExecuteState);
@@ -4089,9 +4192,7 @@ begin
               end;
             end;
             // prepare the accepted client only if initialization succeeded
-            // (TLS connections remain blocking until TLS setup is finished)
-            if (res = nrOk) and
-               not (acoEnableTls in fOptions) then
+            if res = nrOk then
             begin
               res := client.MakeAsync;
               if res <> nrOk then
@@ -4119,8 +4220,8 @@ begin
       begin
         // could we Accept one or several incoming connection(s)?
         {DoLog(sllCustom1, 'Execute: before accepted=%', [fAccepted], self);}
-        res := fServer.Sock.Accept(client, sin, // = accept4() on Linux
-          {async=}not (acoEnableTls in fOptions), @err); // see OnFirstReadDoTls
+        res := fServer.Sock.Accept(client, sin, {async=}true, @err);
+        // = accept4() on Linux
       {$endif USE_WINIOCP}
         {DoLog(sllTrace, 'Execute: Accept(%)=% sock=% #% hi=%', [fServer.Port,
           _NR[res], pointer(client), fAccepted, fConnectionHigh], self);}
@@ -4148,14 +4249,16 @@ begin
             continue;
           end
           // ensure we don't have too many connections on this server instance
-          {$ifdef USE_WINIOCP}
-          else if fSockets.fIocpRecvSend.Count > fMaxConnections then
-          {$else}
-          else if (fSockets.fRead.Count > fMaxConnections) or
+          else if ((acoEnableTls in fOptions) and
+                   (fConnectionCount >= fMaxConnections)) or
+                  {$ifdef USE_WINIOCP}
+                  (fSockets.fIocpRecvSend.Count > fMaxConnections) then
+                  {$else}
+                  (fSockets.fRead.Count > fMaxConnections) or
                   (fSockets.fRead.Pending > fMaxPending) then
-             // map THttpAsyncServer.HttpQueueLength property value
-             // (compare Pending, not PendingCount which includes consumed events)
-          {$endif USE_WINIOCP}
+                  // map THttpAsyncServer.HttpQueueLength property value (compare
+                  // Pending, not PendingCount which includes consumed events)
+                  {$endif USE_WINIOCP}
           begin
             client.ShutdownAndClose({rdwr=}false); // e.g. for load balancing
             if Terminated then
@@ -4395,7 +4498,8 @@ begin
     case fHttp.State of
       hrsConnect:
         begin
-          exclude(fInternalFlags, ifWriteWait);
+          if not ClearFlag(fWriteWait) then
+            break; // duplicate/unexpected connect completion -> soClose
           // setup any TLS communication once connected (if needed)
           if Assigned(fSecure) then
             try
@@ -4599,7 +4703,7 @@ begin
       c.fSecureHost := aUrl.Server; // no port involved in SNI
     end;
     // start async events subscription and connection
-    include(c.fInternalFlags, ifWriteWait); // until AfterWrite is connected
+    c.SetFlag(fWriteWait); // until AfterWrite is connected
     {$ifdef USE_WINIOCP}
     if c.fIocpSub = nil then
       c.fIocpSub := fOwner.fIocpAccept.Subscribe(c.fSocket, tag);
@@ -4710,12 +4814,9 @@ end;
 procedure THttpAsyncServerConnection.OnClose;
 begin
   inherited OnClose; // set fClosed flag
-  if ifProcessing in fInternalFlags then
-  begin
-    exclude(fInternalFlags, ifProcessing); // if not properly done in AfterWrite
+  if ClearFlag(fProcessing) then // if not properly done in AfterWrite
     if Assigned(fServer) then
       LockedDec32(@fServer.fCurrentProcess);
-  end;
 end;
 
 procedure THttpAsyncServerConnection.BeforeProcessRead;
@@ -4902,11 +5003,8 @@ begin
     fServer.DoProgressiveRequestFree(fHttp);
   fHttp.ProcessDone;   // ContentStream.Free
   fHttp.Process.Clear; // CompressContentAndFinalizeHead may have allocated it
-  if ifProcessing in fInternalFlags then
-  begin
-    exclude(fInternalFlags, ifProcessing);
+  if ClearFlag(fProcessing) then
     LockedDec32(@fServer.fCurrentProcess);
-  end;
   if Assigned(fServer.fOnAfterResponse) then
     DoAfterResponse;
   if fHttp.State <> hrsResponseDone then
@@ -5147,8 +5245,8 @@ begin
       fConnectionID, fReadThread, fHandle, fRequestFlags, op)
   else
     fRequest.Recycle(fConnectionID, fReadThread, fHandle, fRequestFlags, op);
-  include(fInternalFlags, ifProcessing);
-  LockedInc32(@fServer.fCurrentProcess);
+  if not SetFlag(fProcessing) then // one outstanding request per connection
+    LockedInc32(@fServer.fCurrentProcess);
   fRequest.Prepare(fHttp, fRemoteIP, fServer.fAuthorize);
   // let the associated THttpAsyncServer execute the request
   result := soClose;
@@ -5534,7 +5632,7 @@ begin
   // outbound HTTP connections may also be tracked by fAsync
   if not Conn.InheritsFrom(THttpAsyncServerConnection) or
      Conn.IsClosed or
-     (ifSeparateWLock in Conn.fInternalFlags) or
+     Conn.HasFlagFast(fSeparateWLock) or
      (Conn.fHttp.State <> State) or
      not (rfAsynchronous in Conn.fHttp.ResponseFlags) then
   begin

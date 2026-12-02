@@ -969,6 +969,9 @@ type
   /// store a dynamic array of THttpProxyUrlSettings instances
   THttpProxyUrlSettingsObjArray = array of THttpProxyUrlSettings;
 
+  /// meta-class of THttpProxyUrlSettings type
+  THttpProxyUrlSettingsClass = class of THttpProxyUrlSettings;
+
   /// the available high-level options for THttpProxyServerMainSettings
   // - psoLogVerbose could be used to debug a server in production
   // - psoExcludeDateHeader won't include the default "Date: ..." HTTP header
@@ -1063,6 +1066,9 @@ type
     fMemCache: THttpProxyMem;
     fDiskCache: THttpProxyDisk;
     fUrl: THttpProxyUrlSettingsObjArray;
+    fUrlSettingsClass: THttpProxyUrlSettingsClass;
+    // return a new non-nil URL settings instance, owned once added
+    function CreateUrlSettings: THttpProxyUrlSettings; virtual;
   public
     /// initialize the default settings
     constructor Create; override;
@@ -1203,6 +1209,7 @@ type
     fServer: THttpAsyncServer;
     fGC: TObjectDynArray;
     fPartials: THttpPartials;
+    fHttpServerClass: THttpAsyncServerClass;
     fBackgroundCount: integer; // detached workers still referencing this proxy
     procedure BackgroundFinished(Sender: TObject);
     function SetupTls(var tls: TNetTlsContext): boolean; virtual;
@@ -1215,6 +1222,7 @@ type
     function OnFastCgiIndex(Ctxt: THttpServerRequest; const Uri: TUriMatchName;
       One: THttpProxyUrl; var Path: TSynTempAdder): cardinal;
     procedure OnBackgroundDeleteDeprecated(Sender: TObject);
+    procedure SetServer(var aOptions: THttpServerOptions); virtual;
   public
     /// initialize this forward proxy instance
     // - the supplied aSettings should be owned by the caller (e.g from a main
@@ -2480,6 +2488,8 @@ begin
   fDiskCache.TimeoutSec := 4 * SecsPerHour; // TTL on disk = 4 hours
   fMemCache.MaxSizeKB := 4;
   fMemCache.TimeoutSec := 15 * SecsPerMin;  // TTL in memory = 15 minutes
+  if fUrlSettingsClass = nil then
+    fUrlSettingsClass := THttpProxyUrlSettings;
 end;
 
 function THttpProxyServerSettings.AddUrl(
@@ -2495,6 +2505,11 @@ begin
       PtrArrayAdd(fUrl, result);
 end;
 
+function THttpProxyServerSettings.CreateUrlSettings: THttpProxyUrlSettings;
+begin
+  result := fUrlSettingsClass.Create;
+end;
+
 function THttpProxyServerSettings.AddFolder(const folder: TFileName;
   const uri: RawUtf8; RaiseExceptionOnNonExistingFolder: ESynExceptionClass): THttpProxyUrlSettings;
 begin
@@ -2502,7 +2517,7 @@ begin
     if not DirectoryExists(folder) then
       RaiseExceptionOnNonExistingFolder.RaiseUtf8(
         '%.AddFolder: % does not exist', [self, folder]);
-  result := THttpProxyUrlSettings.Create;
+  result := CreateUrlSettings; // virtual method
   result.Url := uri;
   if RaiseExceptionOnNonExistingFolder = nil then
     RaiseExceptionOnNonExistingFolder := EHttpProxyServer;
@@ -2516,7 +2531,7 @@ function THttpProxyServerSettings.AddProxy(
 begin
   if not IsHttp(remoteuri) then
     EHttpProxyServer.RaiseUtf8('%.AddRemote(%)', [self, remoteuri]);
-  result := THttpProxyUrlSettings.Create;
+  result := CreateUrlSettings;
   result.Url := localuri;
   result.Source := remoteuri;
   result := AddUrl(result);
@@ -2527,7 +2542,7 @@ function THttpProxyServerSettings.AddFastCgi(
 begin
   if not IdemPChar(pointer(fcgiuri), 'FCGI://') then
     EHttpProxyServer.RaiseUtf8('%.AddFastCgi(%)', [self, fcgiuri]);
-  result := THttpProxyUrlSettings.Create;
+  result := CreateUrlSettings;
   result.Url := localuri;
   result.Source := fcgiuri;
   result.Methods := [urmGet, urmHead, urmPost, urmPut, urmDelete,
@@ -2540,7 +2555,7 @@ function THttpProxyServerSettings.AddEvent(
 begin
   if not Assigned(request) then
     EHttpProxyServer.RaiseUtf8('%.AddEvent(nil)', [self]);
-  result := THttpProxyUrlSettings.Create;
+  result := CreateUrlSettings;
   result.Url := uri;
   result.OnRequest := request;
   result := AddUrl(result);
@@ -2561,7 +2576,7 @@ begin
     if SearchRecValidFile(F) then
     begin
       MakePath([settingsfolder, F.Name], fn);
-      one := THttpProxyUrlSettings.Create;
+      one := CreateUrlSettings;
       if not JsonFileToObject(fn, one, nil, JSONPARSER_TOLERANTOPTIONS) then
         one.Free
       else if AddUrl(one) <> nil then
@@ -2585,6 +2600,8 @@ begin
   end
   else
     fSettings := aSettings;
+  if fHttpServerClass = nil then
+    fHttpServerClass := THttpAsyncServer;
 end;
 
 destructor THttpProxyServer.Destroy;
@@ -2597,6 +2614,16 @@ begin
   fSettings := nil;
   ObjArrayClear(fGC);
   inherited Destroy;
+end;
+
+procedure  THttpProxyServer.SetServer(var aOptions: THttpServerOptions);
+begin
+  fServer := fHttpServerClass.Create(fSettings.Server.Port, nil, nil, '',
+    fSettings.Server.ThreadCount, 30000, aOptions, fLog);
+  if fSettings.Server.ServerName <> '' then
+    fServer.ServerName := fSettings.Server.ServerName; // override 'mORMot (OS)'
+  if fServer.Logger <> nil then
+    fServer.Logger.Settings := fSettings.Server.Log;   // override default
 end;
 
 procedure THttpProxyServer.Start(const aPrivateKeyPassword: SpiUtf8);
@@ -2635,12 +2662,7 @@ begin
      SetupTls(tls) then
     include(hso, hsoEnableTls);
   // launch the HTTP(S) server
-  fServer := THttpAsyncServer.Create(fSettings.Server.Port, nil, nil, '',
-    fSettings.Server.ThreadCount, 30000, hso, fLog);
-  if fSettings.Server.ServerName <> '' then
-    fServer.ServerName := fSettings.Server.ServerName; // override 'mORMot (OS)'
-  if fServer.Logger <> nil then
-    fServer.Logger.Settings := fSettings.Server.Log;   // override default
+  SetServer(hso); // virtual method to initialize and set fServer instance
   fav := StringFromFile(fSettings.Server.FaviconFile);
   if fav = '' then
   begin

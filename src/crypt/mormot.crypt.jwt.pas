@@ -1227,13 +1227,14 @@ begin
             if not (joNoAudienceCheck in fOptions) then
             begin
               Jwt.result := jwtUnknownAudience;
-              if info.Value^ = '[' then
+              if (info.Value^ = '[') and
+                 not info.WasString then
               begin // "aud": ["https://example.com", "https://another.com"]
                 aud.Json := info.Value + 1;
                 repeat
                   aud.GetJsonField;
                   if aud.Json = nil then
-                    break;
+                    exit; // invalid or empty audience array
                   a := -1;
                   if aud.WasString then
                     a := FindNonVoidRawUtf8(pointer(fAudience),
@@ -1854,7 +1855,8 @@ begin
   if not Assigned(fPublicKey) then
     EJwtException.RaiseUtf8('%.CheckSignature requires a public key', [self]);
   der := SetSignatureSecurityRaw(fAsymAlgo, signature);
-  if fPublicKey.Verify(fAsymAlgo, headpayload^.Text, pointer(der),
+  if (der <> '') and
+     fPublicKey.Verify(fAsymAlgo, headpayload^.Text, pointer(der),
                        headpayload^.Len, length(der)) then // = decrypt
     result := jwtValid
   else
