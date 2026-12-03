@@ -159,6 +159,7 @@ const
 // name space content node which will nest the generated XML data (e.g.
 // '<contents xmlns="http://www.w3.org/2001/XMLSchema-instance">') - the
 // corresponding ending token will be appended after (e.g. '</contents>')
+// - returns empty content on conversion failure (e.g. excessive nesting)
 // - WARNING: the JSON buffer is decoded in-place, so P^ WILL BE modified
 procedure JsonBufferToXml(P: PUtf8Char; const Header, NameSpace: RawUtf8;
   out result: RawUtf8; Options: TJsonToXmlOptions = []);
@@ -172,6 +173,7 @@ procedure JsonBufferToXml(P: PUtf8Char; const Header, NameSpace: RawUtf8;
 // e.g. '<content>'
 // - set [jxoAttribute, jxoText] options to write '@name' and '#text' fields as
 // attributes and text content, i.e. to reverse the XmlToVariant() conventions
+// - returns empty content on conversion failure (e.g. excessive nesting)
 function JsonToXml(const Json: RawUtf8; const Header: RawUtf8 = XMLUTF8_HEADER;
   const NameSpace: RawUtf8 = ''; Options: TJsonToXmlOptions = []): RawUtf8;
 
@@ -185,7 +187,7 @@ procedure AddXmlEscape(W: TTextWriter; Text: PUtf8Char);
 
 /// append a JSON value, array or document as simple XML content
 // - as called by JsonBufferToXml() and JsonToXml() wrappers
-// - this method is called recursively to handle all kind of JSON values
+// - recursive conversion is limited to 501 nested JSON containers
 // - if jxoAttribute/jxoText are set, follows the XmlToVariant() conventions:
 // a '@name' field with a scalar value is written as a XML attribute of its
 // enclosing element, and a '#text' field as the element text content - note
@@ -197,10 +199,11 @@ procedure AddXmlEscape(W: TTextWriter; Text: PUtf8Char);
 // false as soon as this level does write some content - so that a still set
 // Pending^ means that jxoSelfClosed may emit '/>' instead of '></name>'
 // - returns the end of the current JSON converted level, or nil if the
-// supplied content was not valid JSON
+// supplied content was invalid or exceeded the recursion limit; the writer
+// may already contain partial XML in this case
 function AddJsonToXml(W: TTextWriter; Json: PUtf8Char; ArrayName: PUtf8Char = nil;
   EndOfObject: PUtf8Char = nil; Options: TJsonToXmlOptions = [];
-  Pending: PBoolean = nil): PUtf8Char;
+  Pending: PBoolean = nil; Depth: integer = 0): PUtf8Char;
 
 /// unescape some XML text into a TTextWriter instance
 // - decode the five XML predefined entities and numeric character references,
@@ -1704,7 +1707,8 @@ begin
   HtmlEscapeString(text, result, fmt);
 end;
 
-procedure HtmlEscapeString(const text: string; var result: RawUtf8; fmt: TTextWriterHtmlFormat);
+procedure HtmlEscapeString(const text: string; var result: RawUtf8;
+  fmt: TTextWriterHtmlFormat);
 var
   temp: TTextWriterStackBuffer;
   W: TTextWriter;
@@ -1755,31 +1759,25 @@ function EntityToUcs4(entity: PUtf8Char; len: byte): Ucs4CodePoint;
 var
   by4: cardinal;
   ndx: PtrInt;
-label
-  ok;
 begin
+  result := 0;
   case len of
     2:
       begin
         case cardinal(PWord(entity)^) of
           ord('l') + ord('t') shl 8:
-            ndx := ord('<');
+            result := ord('<');
           ord('g') + ord('t') shl 8:
-            ndx := ord('>');
-        else
-          ndx := 0;
+            result := ord('>');
         end;
-        goto ok;
+        exit;
       end;
     3:
       by4 := PCardinal(entity)^ and $ffffff;
     4 .. 6:
       by4 := PCardinal(entity)^;
   else
-    begin
-      ndx := 0;
-      goto ok;
-    end;
+    exit;
   end;
   ndx := IntegerScanIndex(@HTML_UNESCAPE, length(HTML_UNESCAPE), by4) + 1;
   if ndx >= 35 then // adjust 'frac' as frac14', 'frac12' or 'frac34'
@@ -1794,14 +1792,14 @@ begin
         ord('3') + ord('4') shl 8:
           inc(ndx, 2);
       else
-        ndx := 0;
+        exit;
       end;
   if ndx <> 0 then
     if ndx <= high(HTML_UNESCAPED) then
       ndx := HTML_UNESCAPED[ndx] // non linear entities
      else
        inc(ndx, $00a0 - 7); // &nbsp; = U+00A0, &iexcl; = U+00A1, ...
-ok:result := ndx;
+  result := ndx;
 end;
 
 function NumCharToUcs4(entity: PUtf8Char; len: PtrUInt): Ucs4CodePoint;
@@ -1995,8 +1993,11 @@ begin
   until Text^ = #0;
 end;
 
+const
+  JSONTOXML_MAXDEPTH = 501; // as TJsonParser.Stack[0..500]
+
 function AddJsonToXml(W: TTextWriter; Json, ArrayName, EndOfObject: PUtf8Char;
-  Options: TJsonToXmlOptions; Pending: PBoolean): PUtf8Char;
+  Options: TJsonToXmlOptions; Pending: PBoolean; Depth: integer): PUtf8Char;
 var
   Name: PUtf8Char;
   n, c: cardinal;
@@ -2015,6 +2016,7 @@ begin
   result := nil;
   if Json = nil then
     exit;
+  inc(Depth); // for nested AddJsonToXml() calls
   pend := (Pending <> nil) and
           Pending^;
   Json := GotoNextNotSpace(Json);
@@ -2023,6 +2025,8 @@ begin
   case Json^ of
   '[':
     begin
+      if Depth > JSONTOXML_MAXDEPTH then
+        exit; // too many open containers (a scalar at this depth is fine)
       ClosePending;
       Json := IgnoreAndGotoNextNotSpace(Json);
       if Json^ = ']' then
@@ -2038,7 +2042,7 @@ begin
             AddXmlEscape(W, ArrayName);
           // no '>' here: the item may start with some '@name' attributes
           sub := true;
-          Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub);
+          Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub, Depth);
           if Json = nil then
             exit;
           if sub then
@@ -2058,6 +2062,8 @@ begin
     end;
   '{':
     begin
+      if Depth > JSONTOXML_MAXDEPTH then
+        exit; // too many open containers (a scalar at this depth is fine)
       Json := IgnoreAndGotoNextNotSpace(Json);
       if Json^ = '}' then
         Json := GotoNextNotSpace(Json + 1)
@@ -2078,13 +2084,17 @@ begin
               AddXmlEscape(W, Name + 1); // trim the '@' prefix
               W.AddDirect('=', '"');
               // AddXmlEscape() below escapes " as &quot; as expected
-              Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options);
+              Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, nil, Depth);
               if Json = nil then
                 exit;
               W.AddDirect('"');
             end
             else // after some content, or not a scalar: no valid attribute
+            begin
               Json := GotoNextJsonItem(Json, info.EndOfObject); // just ignore
+              if Json = nil then
+                exit;
+            end;
           end
           else if (Name^ = '#') and
                   (jxoText in Options) and
@@ -2094,7 +2104,7 @@ begin
             if Json^ in ['{', '['] then
               ClosePending; // not a scalar: no short form for this element
             sub := pend;
-            Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub);
+            Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub, Depth);
             if Json = nil then
               exit;
             if pend and
@@ -2109,7 +2119,7 @@ begin
             ClosePending;
             if Json^ = '[' then // arrays are written as list of items, without root
             begin
-              Json := AddJsonToXml(W, Json, Name, @info.EndOfObject, Options);
+              Json := AddJsonToXml(W, Json, Name, @info.EndOfObject, Options, nil, Depth);
               if Json = nil then
                 exit;
             end
@@ -2119,7 +2129,7 @@ begin
               AddXmlEscape(W, Name);
               // no '>' here: the value may start with some '@name' attributes
               sub := true;
-              Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub);
+              Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub, Depth);
               if Json = nil then
                 exit;
               if sub then
@@ -2243,7 +2253,11 @@ begin
     try
       W.AddString(Header);
       W.AddString(NameSpace);
-      AddJsonToXml(W, P, nil, nil, Options);
+      if AddJsonToXml(W, P, nil, nil, Options, nil, 0) = nil then
+      begin
+        result := ''; // don't return partially generated XML
+        exit;
+      end;
       AddXmlNameSpaceEnd(W, NameSpace);
       W.SetText(result);
     finally

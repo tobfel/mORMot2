@@ -2511,9 +2511,23 @@ var
   // - this unit will make sd.Done in its finalization section
   sd: TSystemD;
 
+/// a wrapper to the Linux getrandom() syscall
+// - returns false if the kernel is unsupported (before 3.17) or if the
+// platform is not validated yet (only Linux i386, x86_64 and aarch64 by now)
+// - used e.g. by function FillSystemRandom() if available, since it makes a
+// single syscall, and /dev/urandom may be not available from some chroot
+function LinuxGetRandom(buf: pointer; len: PtrInt): boolean;
+
+/// a wrapper to the Linux prctl(PR_SET_NAME) syscall
+// - returns false if the kernel is unsupported (before 2.6.9) or on failure
+function LinuxSetProcessName(const NewName: RawUtf8): boolean;
+
+{$endif OSLINUX}
+
+{$ifdef OSLINUXANDROID}
 /// a wrapper to the Linux eventfd() syscall
 // - returns 0 if the kernel does not support eventfd2 (before 2.6.27) or if the
-// platform is not validated yet (only Linux i386/x86_64/aarch64 by now)
+// platform is not validated yet (only FPC Linux i386/x86_64/aarch64 by now)
 // - returns a file descriptor handle on success, to be eventually closed
 function LinuxEventFD(nonblocking, semaphore: boolean): integer;
 
@@ -2530,19 +2544,7 @@ procedure LinuxEventFDWrite(fd: integer; count: QWord);
 /// wrapper to wait for a eventfd() file read
 // - return true if was notified for reading, or false on timeout
 function LinuxEventFDWait(fd: integer; ms: integer): boolean; inline;
-
-/// a wrapper to the Linux getrandom() syscall
-// - returns false if the kernel is unsupported (before 3.17) or if the
-// platform is not validated yet (only Linux i386, x86_64 and aarch64 by now)
-// - used e.g. by function FillSystemRandom() if available, since it makes a
-// single syscall, and /dev/urandom may be not available from some chroot
-function LinuxGetRandom(buf: pointer; len: PtrInt): boolean;
-
-/// a wrapper to the Linux prctl(PR_SET_NAME) syscall
-// - returns false if the kernel is unsupported (before 2.6.9) or on failure
-function LinuxSetProcessName(const NewName: RawUtf8): boolean;
-
-{$endif OSLINUX}
+{$endif OSLINUXANDROID}
 
 var
   /// allow runtime-binding of complex OS API calls
@@ -2683,6 +2685,11 @@ type
 // - on Win32, reset the FPU flags after load as required with some libraries
 // - consider inheriting TSynLibrary if you want to map a set of API functions
 function LibraryOpen(const LibraryName: TFileName): TLibHandle;
+
+/// return an application-local candidate for a shared library bare name
+// - on Android, use the native module folder, not the writable data folder
+// - if not found, also try the bare name via the system library loader
+function LibraryLocalName(const LibraryName: TFileName): TFileName;
 
 /// raw cross-platform library unloading function
 // - alternative to FreeLibrary() Windows API and FPC RTL
@@ -10013,7 +10020,7 @@ function TSynLibrary.TryLoadResolve(const aLibrary: array of TFileName;
   const Prefix: RawUtf8; ProcName: PPAnsiChar; Entry: PPointer;
   RaiseExceptionOnFailure: ExceptionClass; SilentError: PString): boolean;
 begin
-  result := TryLoadLibrary(aLibrary, RaiseExceptionOnFailure) and
+  result := TryLoadLibrary(aLibrary, RaiseExceptionOnFailure, SilentError) and
       ResolveAll(ProcName, Entry, Prefix, RaiseExceptionOnFailure, SilentError);
 end;
 
@@ -10029,6 +10036,15 @@ begin
     exit; // nothing to free
   LibraryClose(fHandle);
   fHandle := 0;
+end;
+
+function LibraryLocalName(const LibraryName: TFileName): TFileName;
+begin
+  {$ifdef OSANDROID}
+  result := ExtractFilePath(Executable.InstanceFileName) + LibraryName;
+  {$else}
+  result := Executable.ProgramFilePath + LibraryName;
+  {$endif OSANDROID}
 end;
 
 function TSynLibrary.TryLoadLibrary(const aLibrary: array of TFileName;

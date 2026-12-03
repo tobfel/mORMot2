@@ -2124,7 +2124,7 @@ begin
   // keep the wakeup fd readable after termination: all concurrent waiters
   // must be released, not just the first one (level-triggered epoll)
   fWakeFD := LinuxEventFD({nonblocking=}true, {semaphore=}false);
-  if fWakeFD <= 0 then
+  if fWakeFD <= 0 then // e.g. Delphi Android: no wrapper available
     exit; // fallback to the existing bounded epoll_wait timeout
   e.events := EPOLLIN;
   e.data.ptr := @fWakeFD; // private marker, not an application socket tag

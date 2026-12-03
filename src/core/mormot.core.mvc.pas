@@ -404,7 +404,8 @@ type
       read fContext write fContext;
     /// you can customize the cookie name
     // - default is 'mORMot', and cookie is restricted to Path=/RestRoot on
-    // TMvcApplicationRest from mormot.rest.mvc
+    // TMvcApplicationRest from mormot.rest.mvc, unless its name starts with
+    // '__Host-' (Path=/; requires Secure, e.g. rsoCookieSecure, and HTTPS)
     property CookieName: RawUtf8
       read GetCookieName write SetCookieName;
   end;
@@ -609,8 +610,7 @@ type
   // MVC routes, unless bypassAuthentication option is undefined
   // - allowJsonFormat will recognize ####/json URIs and return the Mustache
   // data context as plain JSON without any HTML rendering
-  // - defaultErrorContext will include basic {{originalErrorContext}}
-  // information - could be disabled for verbose object debugging purposes
+  // - defaultErrorContext will include basic {{originalErrorContext}} content
   TMvcPublishOption = (
     publishMvcInfo,
     publishStatic,
@@ -776,7 +776,7 @@ type
     fFactory: TInterfaceFactory;
     fFactoryEntry: pointer;
     fFactoryErrorIndex: integer;
-    fRenderOptions: set of (roDefaultErrorContext);
+    fRenderOptions: set of (roDefaultErrorContext, roDebugException);
     fSession: TMvcSessionAbstract;
     fMethodUri: TRawUtf8DynArray;
     fLogClass: TSynLogClass;
@@ -1408,7 +1408,7 @@ end;
 
 procedure TMvcSessionWithCookies.SetCookieName(const Value: RawUtf8);
 begin
-  if not PropNameValid(pointer(Value)) then
+  if not CookieNameValid(Value) then
      EMvcException.RaiseUtf8('%.SetCookieName(%): invalid name', [self, Value]);
   fContext.CookieName := Value;
 end;
@@ -1659,9 +1659,13 @@ begin
     CommandError('notfound', true, HTTP_NOTFOUND);
   except
     on E: Exception do
-      CommandError('exception',
-        ObjectToVariantDebug(E, '%.ExecuteCommand', [self]),
-        HTTP_SERVERERROR);
+    begin
+      if roDebugException in fApplication.fRenderOptions then // = rsoDebugError
+        info := ObjectToVariantDebug(E, '%.ExecuteCommand', [self]) // unsafe
+      else
+        info := _ObjFast([PClass(self)^, PClass(E)^]); // minimal but safe
+      CommandError('exception', info, HTTP_SERVERERROR);
+    end;
   end;
 end;
 
@@ -1686,12 +1690,19 @@ procedure TMvcRendererFromViews.Renders(var outContext: variant;
       // fallback to our default HTML error template, if custom one is buggy
       on E: Exception do
       begin
-        _ObjAddProps([
-          'exceptionName',    ClassNameShort(E)^,
-          'exceptionMessage', E.Message,
-          'className',        ClassNameShort(self)^], outContext);
-        fOutput.Content := TSynMustache.Parse(MUSTACHE_DEFAULTERROR).
-                           Render(outContext);
+        if roDebugException in fApplication.fRenderOptions then
+        begin
+          _ObjAddProps([
+            'exceptionName',    PClass(E)^,
+            'exceptionMessage', E.Message,
+            'className',        PClass(self)^], outContext);
+          fOutput.Content := TSynMustache.Parse(MUSTACHE_DEFAULTERROR).
+                             Render(outContext);
+        end
+        else // minimal default safe message
+          FormatUtf8('<!DOCTYPE html><html><body>' +
+            '<h1>Server Error %</h1><p>% raised</p></body></html>',
+            [status, PClass(E)^], RawUtf8(fOutput.Content));
         fOutput.Header := HTML_CONTENT_TYPE_HEADER;
       end;
     end;

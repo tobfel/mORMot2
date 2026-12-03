@@ -423,6 +423,11 @@ type
     function Available(loerr: PNetErrorInt = nil; nowait: boolean = false): boolean;
     /// call shutdown() on this socket - may be used to simulate a disconnection
     procedure RawShutdown;
+    /// shut down only the sending direction of a connected plain TCP socket
+    // - queued socket output is followed by FIN; receiving remains possible
+    // - caller should have sent any user-space pending output before this call
+    // - does not close the socket or perform any TLS close notification
+    function ShutdownSend: TNetResult;
     /// finalize a socket, calling Close after shutdown() if needed
     function ShutdownAndClose(rdwr: boolean; waitms: integer = 0): TNetResult;
     /// close the socket - consider ShutdownAndClose() for clean closing
@@ -1731,6 +1736,9 @@ type
     /// initialize this IOCP queue for a number of processing thread
     constructor Create(processing: integer = 1; options: TWinIocpOptions = []);
     /// finalize this IOCP queue
+    // - stop and join all producers/consumers first; destroy queues receiving
+    // forwarded Enqueue() events before their original subscription owner
+    // - caller must close or cancel any outstanding I/O on non-owned sockets
     destructor Destroy; override;
     /// associate this IOCP queue to a given socket
     // - no event is actually tracked, until PrepareNext() is called
@@ -1774,6 +1782,8 @@ type
     /// retrieve the new socket and remote address after a GetNext(wieAccept)
     function GetNextAccept(one: PWinIocpSubscription;
       out Socket: TNetSocket; out Remote: TNetAddr): boolean;
+    /// check a completed wieConnect and apply its Winsock connection context
+    function GetNextConnect(one: PWinIocpSubscription): boolean;
     /// shutdown this IOCP process and its queue - called e.g. by Destroy
     procedure Terminate;
     /// how many processing threads are likely to call GetNext
@@ -3945,6 +3955,14 @@ procedure TNetSocketWrap.RawShutdown;
 begin
   if @self <> nil then
     shutdown(TSocket(@self), SHUT_RDWR);
+end;
+
+function TNetSocketWrap.ShutdownSend: TNetResult;
+begin
+  if @self = nil then
+    result := nrNoSocket
+  else
+    result := NetCheck(shutdown(TSocket(@self), SHUT_WR));
 end;
 
 function TNetSocketWrap.ShutdownAndClose(rdwr: boolean; waitms: integer): TNetResult;

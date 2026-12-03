@@ -109,6 +109,8 @@ type
     // for HttpAsyncClient
     asyncstates: TOnHttpClientStates;
     asyncstatus: integer;
+    asyncfinished, asyncfailed, asyncfirstread: integer;
+    asyncbody: RawByteString;
     // for OutStream
     outdata: RawByteString;
     outkept: TRawByteStringStream; // supplied with aOwned=false
@@ -184,6 +186,11 @@ type
     procedure DoHttpChunkTrailers(Sender: TObject);
     /// validate THttpAsyncServer "Expect: 100-continue" interim response
     procedure DoHttpExpect100(Sender: TObject);
+    /// validate early WWW-Authenticate challenges on both socket servers
+    procedure DoHttpUnauthorized(Sender: TObject);
+    function DoUnauthorizedBeforeBody(var aUrl, aMethod, aInHeaders,
+      aInContentType, aRemoteIP, aBearerToken: RawUtf8; aContentLength: Int64;
+      aFlags: THttpServerRequestFlags): cardinal;
     function DoExpectRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     function DoExpectDownload(const aUrl, aMethod, aInHeaders, aInContentType,
       aRemoteIP: RawUtf8; aContentLength: Int64): TStream;
@@ -205,11 +212,17 @@ type
     /// validate that hsoHeadersUnfiltered applies to kept-alive requests
     procedure DoHttpKeepAliveOptions(Sender: TObject);
     function DoKeepAliveOptionsRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+    /// validate hsoTextError and hsoDebugError on both socket server families
+    procedure DoHttpErrors(Sender: TObject);
+    function DoHttpErrorRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     /// validate that THttpAsyncServer rejects an endless header or chunk line
     procedure DoHttpLongLine(Sender: TObject);
     /// validate that THttpAsyncServer streams a big body by ReadMaxBytes blocks
     procedure DoHttpReadMaxBytes(Sender: TObject);
+    /// verify that TCP FIN does not close the opposite direction
+    procedure DoTcpHalfClose(Sender: TObject);
     procedure DoHttpAsyncClient(Sender: TObject);
+    procedure DoHttpAsyncClientFirstRead(Sender: TPollAsyncConnection);
     function DoHttpAsyncClientOrigin(Ctxt: THttpServerRequestAbstract): cardinal;
     function DoHttpAsyncClientState(Sender: TObject; State: TOnHttpClientState;
       Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
@@ -232,6 +245,8 @@ type
     {$ifdef OSWINDOWS}
     /// validate that TWinIocp won't call closesocket() twice on Unsubscribe
     procedure DoWinIocpUnsubscribe(Sender: TObject);
+    /// verify that shutdown releases pending and forwarded IOCP completions
+    procedure DoWinIocpDrain(Sender: TObject);
     procedure WinIocpWorker(Sender: TObject);
     procedure WinIocpLog(Level: TSynLogLevel; const Format: RawUtf8;
       const Args: array of const; Instance: TObject = nil);
@@ -279,6 +294,9 @@ type
 
 implementation
 
+uses
+  mormot.core.mvc;
+
 var
   TftpConnectionStarted: integer;
   TftpConnectionDestroyed: integer;
@@ -305,9 +323,9 @@ type
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
-    function Receive(Buffer: pointer; var Length: integer): TNetResult;
+    function Receive(Buffer: pointer; var Length: integer): TNetResult; virtual;
     function ReceivePending: integer;
-    function Send(Buffer: pointer; var Length: integer): TNetResult;
+    function Send(Buffer: pointer; var Length: integer): TNetResult; virtual;
     function ReleaseBuffers: PtrInt;
     procedure SocketClosed;
   end;
@@ -674,6 +692,7 @@ begin
   Run(DoHttpBodyDownload, self, 'HttpBodyDownload', true, false);
   Run(DoHttpChunkTrailers, self, 'HttpChunkTrailers', true, false);
   Run(DoHttpExpect100, self, 'HttpExpect100', true, false);
+  Run(DoHttpUnauthorized, self, 'HttpUnauthorized', true, false);
   Run(DoHttpFileRange, self, 'HttpFileRange', true, false);
   Run(DoHttpOutStream, self, 'HttpOutStream', true, false);
   Run(DoTFTPServer, self, 'TFTPServer', true, false);
@@ -681,14 +700,17 @@ begin
   Run(DoHttpAsyncShutdown, self, 'HttpAsyncShutdown', true, false);
   Run(DoHttpAsyncResponses, self, 'HttpAsyncResponses', true, false);
   Run(DoHttpKeepAliveOptions, self, 'HttpKeepAliveOptions', true, false);
+  Run(DoHttpErrors, self, 'HttpErrors', true, false);
   Run(DoHttpLongLine, self, 'HttpLongLine', true, false);
   Run(DoHttpReadMaxBytes, self, 'HttpReadMaxBytes', true, false);
+  Run(DoHttpAsyncClient, self, 'HttpAsyncClient', true, false);
+  Run(DoTcpHalfClose, self, 'TcpHalfClose', true, false);
   {$ifdef OSPOSIX}
-  Run(DoHttpAsyncClient, self, 'HttpAsyncClient', true, false); // not on IOCP yet
   Run(DoUnixDomainSocket, self, 'UnixDomainSocket', true, false);
   Run(DoHttpAcceptPending, self, 'HttpAcceptPending', true, false);
   {$else}
   Run(DoWinIocpUnsubscribe, self, 'WinIocpUnsubscribe', true, false);
+  Run(DoWinIocpDrain, self, 'WinIocpDrain', true, false);
   {$endif OSPOSIX}
 end;
 
@@ -1280,6 +1302,7 @@ const
 var
   server: TWebSocketAsyncServerRest;
   bcast: TWebSocketBroadcastTask;
+  csp: TCrtSocketPending;
   client: TCrtSocket;
   i: PtrInt;
   endtix: cardinal;
@@ -1366,7 +1389,8 @@ begin
         inc(sent, bcast.Sent);
         // Now that all HTTP headers have been consumed, pending input really
         // is the WebSocket frame emitted by the task above.
-        if not Check(client.SockReceivePending(1000) = cspDataAvailable,
+        csp := client.SockReceivePending(1000);
+        if not Check(csp in [cspDataAvailable, cspDataAvailableOnClosedSocket],
             'broadcast received') then
           break;
         if i = 1 then
@@ -1503,6 +1527,7 @@ var
   raw: TCrtSocket;
   i, tested: integer;
   wedged: boolean;
+  csp: TCrtSocketPending;
 
   function ReadOk(const uri, expected: RawUtf8): boolean;
   var
@@ -1518,8 +1543,9 @@ var
         client.SockSend(['GET ', uri, ' HTTP/1.1'#13#10,
           'Host: 127.0.0.1'#13#10, 'Connection: close'#13#10]);
         client.SockSendFlush;
-        if not Check(client.SockReceivePending(3000) = cspDataAvailable,
-            'async response pending') then
+        csp := client.SockReceivePending(3000);
+        if not CheckUtf8(csp in [cspDataAvailable, cspDataAvailableOnClosedSocket],
+            '% async response pending=%', [uri, ToText(csp)^]) then
           exit;
         client.SockRecvLn(status);
         if not CheckUtf8(PosEx(' 200 ', status) > 0,
@@ -6045,6 +6071,8 @@ var
   met: TUriMethod;
   s: RawUtf8;
   hc: THttpCookies;
+  mvcsession: TMvcSessionSingle;
+  cookiectx: TRestUriContext;
   U: TUri;
   h, v: PUtf8Char;
   l: PtrInt;
@@ -6113,6 +6141,63 @@ var
     CheckEqual(hc.GetCookie('name 2'), 'value 2');
     CheckEqual(hc.GetCookie('name3'), 'value3');
     {$endif HASINLINE}
+  end;
+
+  procedure CheckServerCookies;
+  var
+    server: TRestServerFullMemory;
+
+    procedure CheckCookie(const Name, Value, Expected: RawUtf8;
+      Options: TRestServerOptions);
+    var
+      ctxt: TRestServerUriContext;
+      call: TRestUriParams;
+    begin
+      server.Options := Options;
+      call.Init('api', 'GET', '', '');
+      ctxt := TRestServerUriContext.Create;
+      try
+        ctxt.Prepare(server, call, mGET);
+        ctxt.OutCookie[Name] := Value;
+        CheckEqual(ctxt.OutSetCookie, Expected);
+        ctxt.OutHeadFromCookie;
+        if rsoCookieIncludeRootPath in Options then
+          CheckEqual(call.OutHead, 'Set-Cookie: ' + Expected + '; Path=/')
+        else
+          CheckEqual(call.OutHead, 'Set-Cookie: ' + Expected);
+      finally
+        ctxt.Free;
+      end;
+    end;
+
+  begin
+    server := TRestServerFullMemory.CreateWithOwnModel([], false, 'api');
+    try
+      CheckCookie('__Host-sid', 'abc',
+        '__Host-sid=abc; Path=/; HttpOnly; Secure', [rsoCookieSecure]);
+      CheckCookie('sid', 'abc',
+        '__Secure-sid=abc; Path=/api; HttpOnly; Secure', [rsoCookieSecure]);
+      CheckCookie('__Secure-sid', 'abc',
+        '__Secure-sid=abc; Path=/api; HttpOnly; Secure', [rsoCookieSecure]);
+      CheckCookie('sid', 'abc', 'sid=abc; Path=/api; HttpOnly', []);
+      CheckCookie('__Host-sid', 'abc', '__Host-sid=abc; Path=/; HttpOnly', []);
+      CheckCookie('__Host-sid', 'abc; Path=/; HttpOnly; Secure',
+        '__Host-sid=abc; Path=/; HttpOnly; Secure', [rsoCookieSecure]);
+      CheckCookie('sid', 'abc; Path=/custom', 'sid=abc; Path=/custom', []);
+      CheckCookie('__Host-sid', 'abc', '__Host-sid=abc; Path=/; Secure',
+        [rsoCookieSecure, rsoCookieHttpOnlyFlagDisable]);
+      CheckCookie('__Host-sid', COOKIE_EXPIRED,
+        '__Host-sid=' + COOKIE_EXPIRED + '; Path=/; HttpOnly; Secure',
+        [rsoCookieSecure]);
+      CheckCookie('sid', 'abc', '__Secure-sid=abc; Path=/api; HttpOnly; Secure',
+        [rsoCookieSecure, rsoCookieIncludeRootPath]);
+      CheckCookie('__Host-sid', 'abc', '__Host-sid=abc; Path=/; HttpOnly; Secure',
+        [rsoCookieSecure, rsoCookieIncludeRootPath]);
+      CheckCookie('__Host-sid', 'abc; Path=/api', '__Host-sid=abc; Path=/api; Secure',
+        [rsoCookieSecure, rsoCookieIncludeRootPath]);
+    finally
+      server.Free;
+    end;
   end;
 
 begin
@@ -6699,6 +6784,56 @@ begin
   Check(NoProxyMatch('localhost', 'example.com, localhost'));
   Check(NoProxyMatch('192.168.1.10', '192.168.1.10'));
   Check(not NoProxyMatch('192.168.1.10', '168.1.10'));
+  // validate outgoing cookie names (RFC 6265)
+  Check(CookieNameValid('mORMot'));
+  Check(CookieNameValid('my-app'));
+  Check(CookieNameValid('__Host-sid'));
+  Check(CookieNameValid('__Secure-sid'));
+  Check(CookieNameValid('!#$%&''*+-.^_`|~0123456789ABCabc'));
+  Check(not CookieNameValid(''));
+  Check(not CookieNameValid('my app'));
+  Check(not CookieNameValid('my/app'));
+  Check(not CookieNameValid('name=value'));
+  Check(not CookieNameValid('name; Secure'));
+  Check(not CookieNameValid('name'#13#10'other'));
+  Check(not CookieNameValid('name'#0'other'));
+  Check(not CookieNameValid('name'#$c3#$a9));
+  Check(not PropNameValid('my-app'));
+  mvcsession := TMvcSessionSingle.Create(nil);
+  try
+    mvcsession.CookieName := '__Host-sid';
+    CheckEqual(mvcsession.CookieName, '__Host-sid');
+    try
+      mvcsession.CookieName := 'name'#0'other';
+      Check(false, 'invalid MVC cookie name accepted');
+    except
+      on EMvcException do
+        Check(true);
+    end;
+    CheckEqual(mvcsession.CookieName, '__Host-sid');
+  finally
+    mvcsession.Free;
+  end;
+  cookiectx := TRestUriContext.Create;
+  try
+    cookiectx.OutCookie['my-app'] := 'abc';
+    CheckEqual(cookiectx.OutSetCookie, 'my-app=abc');
+    cookiectx.OutCookie['__Host-sid'] := 'abc';
+    CheckEqual(cookiectx.OutSetCookie, '__Host-sid=abc');
+    cookiectx.OutCookie['legacy/root'] := 'abc';
+    CheckEqual(cookiectx.OutSetCookie, 'legacy_root=abc');
+    try
+      cookiectx.OutCookie['name; Secure'] := 'abc';
+      Check(false, 'invalid REST cookie name accepted');
+    except
+      on ERestException do
+        Check(true);
+    end;
+    CheckEqual(cookiectx.OutSetCookie, 'legacy_root=abc');
+  finally
+    cookiectx.Free;
+  end;
+  CheckServerCookies;
   // validate THttpCookies and CookieFromHeaders()
   hc.ParseServer('');
   CheckEqual(length(hc.Cookies), 0);
@@ -7149,6 +7284,81 @@ begin
       iocp.Free;
     end;
   finally
+    srv.Free;
+  end;
+end;
+
+procedure TNetworkProtocols.DoWinIocpDrain(Sender: TObject);
+var
+  srv: TCrtSocket;
+  iocp, forwarded: TWinIocp;
+  cli, acc: TNetSocket;
+  sub: PWinIocpSubscription;
+  addr: TNetAddr;
+  ev: TWinIocpEvent;
+  bytes: cardinal;
+  deadline: Int64;
+  received: RawByteString;
+
+  function Connect: boolean;
+  begin
+    result := false;
+    if not Check(NewTcpClientSocket(cLocalHost, srv.Port, 5000, cli) = nrOk,
+        'client connect') or
+       not Check(neRead in srv.Sock.WaitFor(5000, [neRead]), 'accept ready') or
+       not Check(srv.Sock.Accept(acc, addr, {async=}false) = nrOk,
+         'accept') then
+      exit;
+    sub := iocp.Subscribe(acc, 1);
+    if not Check(sub <> nil, 'subscribe') then
+      exit;
+    acc := nil; // now owned by iocp
+    result := true;
+  end;
+
+begin
+  cli := nil;
+  acc := nil;
+  iocp := nil;
+  forwarded := nil;
+  srv := TCrtSocket.Bind('127.0.0.1:0');
+  try
+    iocp := TWinIocp.Create(1, [wioUnsubscribeShutdownSocket]);
+    forwarded := TWinIocp.Create(1);
+    if not Connect then
+      exit;
+    // as when an IOCP worker forwards wieSend to the server's writer queue
+    if not Check(forwarded.Enqueue(sub, wieSend), 'forward completion') or
+       not Check(iocp.Unsubscribe(sub), 'retire subscription') then
+      exit;
+    cli.ShutdownAndClose({rdwr=}true);
+    cli := nil;
+    deadline := GetTickCount64 + 5000;
+    while (iocp.Posted <> 0) and
+          (GetTickCount64 < deadline) do
+    begin
+      sub := iocp.GetNext(50, ev, bytes);
+      if sub <> nil then
+        iocp.FinishNext(sub);
+    end;
+    CheckEqual(iocp.Posted, 0, 'original completions drained');
+    CheckEqual(iocp.Count, 1, 'forwarded completion still owns subscription');
+    FreeAndNil(forwarded); // must release the last reference in original port
+    if not CheckEqual(iocp.Count, 0, 'forwarded completion released') then
+      exit;
+    // a real pending zero-byte receive is canceled by closing the owned
+    // socket at queue destruction, without dispatching an application callback
+    if not Connect or
+       not Check(iocp.PrepareNext('drain', sub, wieRecv), 'pending receive') then
+      exit;
+    CheckEqual(iocp.Posted, 1, 'one outstanding I/O');
+    FreeAndNil(iocp);
+    Check(cli.RecvWait(5000, received) = nrClosed, 'owned socket closed');
+  finally
+    forwarded.Free; // original owner is still alive
+    iocp.Free;
+    cli.ShutdownAndClose({rdwr=}true);
+    acc.ShutdownAndClose({rdwr=}true);
     srv.Free;
   end;
 end;
@@ -7887,8 +8097,10 @@ begin
           // the stream is in place when the 500 error response is generated
           CheckEqual(clt.Get('/raise'), HTTP_SERVERERROR, 'raise status');
           CheckNotEqual(length(clt.Content), length(outdata), 'raise no body');
-          Check(PosEx('SetOutStream regression test', clt.Content) > 0,
-            'raise message');
+          Check(PosEx('EHttpServer', clt.Content) > 0,
+            'raise class');
+          Check(PosEx('SetOutStream regression test', clt.Content) = 0,
+            'raise no message');
           WaitFreed(7, 'raise freed'); // and the stream is still released
           // a stream supplied already positioned: only the remainder is sent
           CheckEqual(clt.Get('/offset'), HTTP_SUCCESS, 'offset status');
@@ -8121,6 +8333,189 @@ begin
   end;
 end;
 
+function TNetworkProtocols.DoUnauthorizedBeforeBody(var aUrl, aMethod,
+  aInHeaders, aInContentType, aRemoteIP, aBearerToken: RawUtf8;
+  aContentLength: Int64; aFlags: THttpServerRequestFlags): cardinal;
+begin
+  result := HTTP_SUCCESS;
+  if aUrl = '/forbidden' then
+  begin
+    aBearerToken := 'WWW-Authenticate: Bearer'#13#10;
+    result := HTTP_FORBIDDEN;
+  end
+  else if aUrl = '/legacy' then
+  begin
+    // rely on the server's configured authentication
+    if not (hsrAuthorized in aFlags) then
+      result := HTTP_UNAUTHORIZED;
+  end
+  else if aUrl = '/malformed' then
+  begin
+    aBearerToken := 'WWW-Authenticate: Bearer'#13#10'X-Injected: yes'#13#10;
+    result := HTTP_UNAUTHORIZED;
+  end
+  else if (aUrl = '/auth') and
+          (aBearerToken <> 'valid') and
+          not (hsrAuthorized in aFlags) then
+  begin
+    // override the server's configured authentication challenge
+    if aBearerToken = '' then
+      aBearerToken := 'WWW-Authenticate: Bearer realm="api"'#13#10
+    else
+      aBearerToken := 'WWW-Authenticate: Bearer realm="api", ' +
+                      'error="invalid_token"'#13#10;
+    result := HTTP_UNAUTHORIZED;
+  end;
+end;
+
+procedure TNetworkProtocols.DoHttpUnauthorized(Sender: TObject);
+const
+  SERVERS: array[0..1] of THttpServerSocketGenericClass =
+    (THttpServer, THttpAsyncServer);
+  CHALLENGE = 'Bearer realm="api"';
+  INVALID = CHALLENGE + ', error="invalid_token"';
+  BASIC = 'Basic realm="builtin"';
+  GET_AUTH = 'GET /auth HTTP/1.1'#13#10'Host: localhost'#13#10;
+  GET_LEGACY = 'GET /legacy HTTP/1.1'#13#10'Host: localhost'#13#10;
+  GET_MALFORMED = 'GET /malformed HTTP/1.1'#13#10'Host: localhost'#13#10;
+  GET_FORBIDDEN = 'GET /forbidden HTTP/1.1'#13#10'Host: localhost'#13#10;
+  POST_AUTH = 'POST /auth HTTP/1.1'#13#10'Host: localhost'#13#10 +
+              'Content-Length: 16'#13#10'Expect: 100-continue'#13#10;
+  VALID_AUTH = 'Authorization: Bearer valid'#13#10#13#10;
+  INVALID_AUTH = 'Authorization: Bearer invalid'#13#10#13#10;
+  BASIC_AUTH = 'Authorization: Basic dXNlcjpwd2Q='#13#10#13#10;
+var
+  srv: THttpServerSocketGeneric;
+  raw: TCrtSocket;
+  fam: integer;
+
+  procedure Exchange(sock: TCrtSocket; const req, challenge: RawUtf8;
+    status: integer; handshake: boolean);
+  var
+    line, value: RawUtf8;
+    count, clen: integer;
+  begin
+    sock.SndLow(req);
+    sock.SockRecvLn(line);
+    CheckEqual(Utf8ToInteger(copy(line, 10, 3), 0), status, line);
+    if status <> HTTP_SUCCESS then
+      if handshake then
+        CheckEqual(copy(line, 1, 8), 'HTTP/1.1')
+      else
+        CheckEqual(copy(line, 1, 8), 'HTTP/1.0');
+    count := 0;
+    clen := -1;
+    repeat
+      sock.SockRecvLn(line);
+      if IdemPChar(pointer(line), 'WWW-AUTHENTICATE:') then
+      begin
+        inc(count);
+        value := TrimU(copy(line, 18, MaxInt));
+        if challenge = 'Digest ' then
+          CheckUtf8(IdemPChar(pointer(value), 'DIGEST '), value)
+        else
+          CheckEqual(value, challenge);
+      end
+      else if IdemPChar(pointer(line), 'CONTENT-LENGTH:') then
+        clen := Utf8ToInteger(TrimU(copy(line, 16, 20)), -1)
+      else if line <> '' then
+        Check(not IdemPChar(pointer(line), 'X-INJECTED:'));
+    until line = '';
+    CheckEqual(count, ord(challenge <> ''), req);
+    if Check(clen >= 0, 'Content-Length') and
+       (clen > 0) then
+      CheckEqual(length(sock.SockInRead(clen)), clen);
+  end;
+
+  procedure Request(const req, challenge: RawUtf8; status: integer;
+    handshake: boolean);
+  var
+    sock: TCrtSocket;
+  begin
+    sock := TCrtSocket.Open('127.0.0.1', srv.SockPort, nlTcp, 5000);
+    try
+      sock.CreateSockIn;
+      Exchange(sock, req, challenge, status, handshake);
+    finally
+      sock.Free;
+    end;
+  end;
+
+begin
+  for fam := 0 to high(SERVERS) do
+  begin
+    srv := SERVERS[fam].Create('19282', nil, nil, 'earlyauth', 2, 30000, []);
+    try
+      srv.OnBeforeBody := DoUnauthorizedBeforeBody;
+      srv.OnRequest := DoExpectRequest;
+      srv.WaitStarted(10);
+      // legacy behavior without configured authentication
+      Request(GET_LEGACY + #13#10, '', HTTP_UNAUTHORIZED, false);
+      Request(GET_LEGACY + INVALID_AUTH, '', HTTP_UNAUTHORIZED, false);
+      // never reflect an incoming token as a response header
+      Request(GET_LEGACY +
+        'Authorization: Bearer WWW-Authenticate: Bearer fake'#13#10#13#10,
+        '', HTTP_UNAUTHORIZED, false);
+      // reject malformed custom headers
+      Request(GET_MALFORMED + #13#10, '', HTTP_UNAUTHORIZED, false);
+      // custom authentication before 100 Continue or body download
+      Request(POST_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      Request(POST_AUTH + INVALID_AUTH, INVALID, HTTP_UNAUTHORIZED, true);
+      // request-local Bearer challenges
+      Request(GET_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      Request(GET_AUTH + INVALID_AUTH, INVALID, HTTP_UNAUTHORIZED, true);
+      Request(GET_AUTH + VALID_AUTH, '', HTTP_SUCCESS, false);
+      // ignore custom challenges on non-401 responses
+      Request(GET_FORBIDDEN + #13#10, '', HTTP_FORBIDDEN, false);
+      // authentication retry on an established keep-alive connection
+      raw := TCrtSocket.Open('127.0.0.1', srv.SockPort, nlTcp, 5000);
+      try
+        raw.CreateSockIn;
+        Exchange(raw, GET_AUTH + VALID_AUTH,
+          '', HTTP_SUCCESS, false);
+        Exchange(raw, GET_AUTH + INVALID_AUTH,
+          INVALID, HTTP_UNAUTHORIZED, true);
+        Exchange(raw, GET_AUTH + VALID_AUTH,
+          '', HTTP_SUCCESS, false);
+      finally
+        raw.Free;
+      end;
+      // configured Basic authentication as default
+      srv.SetAuthorizeBasic(
+        TDigestAuthServerMem.Create('builtin', daSHA3_256));
+      srv.AuthorizeServerMem.SetCredential('user', 'pwd');
+      Request(GET_LEGACY + #13#10, BASIC, HTTP_UNAUTHORIZED, true);
+      Request(GET_LEGACY + BASIC_AUTH, '', HTTP_SUCCESS, false);
+      // explicit custom challenge overrides configured Basic authentication
+      Request(GET_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      Request(POST_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      // malformed custom challenge falls back to Basic
+      Request(GET_MALFORMED + #13#10, BASIC, HTTP_UNAUTHORIZED, true);
+      Request(GET_FORBIDDEN + #13#10, '', HTTP_FORBIDDEN, false);
+      // custom challenge did not modify the global authentication
+      Request(GET_LEGACY + #13#10, BASIC, HTTP_UNAUTHORIZED, true);
+      // configured Digest authentication as default
+      srv.SetAuthorizeDigest(
+        TDigestAuthServerMem.Create('digest', daSHA256_Sess));
+      Request(GET_LEGACY + #13#10, 'Digest ', HTTP_UNAUTHORIZED, true);
+      // explicit custom challenge overrides configured Digest authentication
+      Request(GET_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      Request(POST_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      // malformed custom challenge falls back to Digest
+      Request(GET_MALFORMED + #13#10, 'Digest ', HTTP_UNAUTHORIZED, true);
+      // custom challenge did not modify the global authentication
+      Request(GET_LEGACY + #13#10, 'Digest ', HTTP_UNAUTHORIZED, true);
+      // remove configured authentication
+      srv.SetAuthorizeNone;
+      Request(GET_AUTH + #13#10, CHALLENGE, HTTP_UNAUTHORIZED, true);
+      Request(GET_LEGACY + #13#10, '', HTTP_UNAUTHORIZED, false);
+      Request(GET_MALFORMED + #13#10, '', HTTP_UNAUTHORIZED, false);
+    finally
+      srv.Free;
+    end;
+  end;
+end;
+
 function TNetworkProtocols.DoKeepAliveOptionsRequest(
   Ctxt: THttpServerRequestAbstract): cardinal;
 begin
@@ -8169,6 +8564,100 @@ begin
         end;
       finally
         clt.Free;
+      end;
+    finally
+      srv.Free;
+    end;
+  end;
+end;
+
+type
+  EHttpErrorTest = class(Exception);
+
+function CompressHttpError(var Data: RawByteString; Compress: boolean;
+  MaxSize: PtrUInt): RawUtf8;
+begin
+  result := 'test-error';
+  if not Compress then
+    raise EHttpErrorTest.Create('private <detail>');
+end;
+
+function TNetworkProtocols.DoHttpErrorRequest(
+  Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  if Ctxt.Url = '/public' then
+  begin
+    THttpServerRequest(Ctxt).ErrorMessage := 'public error';
+    result := HTTP_BADREQUEST;
+  end
+  else
+    raise EHttpErrorTest.Create('private <detail>');
+end;
+
+procedure TNetworkProtocols.DoHttpErrors(Sender: TObject);
+var
+  srv: THttpServerSocketGeneric;
+  clt: THttpClientSocket;
+  fam, opt, kind, status: integer;
+  opts: THttpServerOptions;
+begin
+  for fam := 0 to 1 do
+  begin
+    if fam = 0 then
+      srv := THttpServer.Create('8910', nil, nil, 'httperrors', 2)
+    else
+      srv := THttpAsyncServer.Create('8911', nil, nil, 'httperrors', 2);
+    try
+      srv.OnRequest := DoHttpErrorRequest;
+      srv.RegisterCompress(CompressHttpError);
+      srv.WaitStarted(10);
+      for opt := 0 to 3 do
+      begin
+        opts := [];
+        if opt and 1 <> 0 then
+          include(opts, hsoTextError);
+        if opt and 2 <> 0 then
+          include(opts, hsoDebugError);
+        srv.Options := opts;
+        for kind := 0 to 2 do
+        begin
+          clt := THttpClientSocket.Open('127.0.0.1', srv.SockPort);
+          try
+            case kind of
+              0: status := clt.Get('/exception');
+              1: status := clt.Post('/exception', 'body', TEXT_CONTENT_TYPE, 0,
+                     'Content-Encoding: test-error');
+              else
+                status := clt.Get('/public');
+            end;
+            if kind = 0 then
+              CheckEqual(status, HTTP_SERVERERROR)
+            else
+              CheckEqual(status, HTTP_BADREQUEST);
+            if hsoTextError in opts then
+              CheckEqual(clt.ContentType, TEXT_CONTENT_TYPE)
+            else
+              CheckEqual(clt.ContentType, HTML_CONTENT_TYPE);
+            if kind = 2 then
+              Check(PosEx('public error', clt.Content) > 0)
+            else
+            begin
+              Check(PosEx('EHttpErrorTest', clt.Content) > 0);
+              Check((PosEx('private', clt.Content) > 0) =
+                (hsoDebugError in opts));
+              if hsoDebugError in opts then
+                if hsoTextError in opts then
+                  Check(PosEx('<detail>', clt.Content) > 0)
+                else
+                begin
+                  Check(PosEx('&lt;detail&gt;', clt.Content) > 0);
+                  Check(PosEx('<detail>', clt.Content) = 0);
+                end;
+            end;
+          finally
+            clt.Free;
+          end;
+        end;
       end;
     finally
       srv.Free;
@@ -8266,6 +8755,87 @@ begin
   result := HTTP_SUCCESS;
 end;
 
+type
+  TAsyncClientTestConnection = class(THttpAsyncClientConnection);
+  TAsyncDialTestOwner = class(THttpAsyncConnections);
+  TAsyncDialTestSockets = class(TAsyncConnectionsSockets);
+
+  // exercise the very same dial on a non-HTTP connection
+  TAsyncDialTestConnection = class(TAsyncConnection)
+  protected
+    function AfterWrite: TPollAsyncSocketOnReadWrite; override;
+    function OnRead: TPollAsyncSocketOnReadWrite; override;
+    procedure OnAfterWriteSubscribe; override;
+  end;
+
+  // deterministic short sends and fragmented input over the real loopback socket
+  TAsyncClientTestTransport = class(TFakeNetTls)
+  protected
+    fSendStep: integer;
+  public
+    function Send(Buffer: pointer; var Length: integer): TNetResult; override;
+    function Receive(Buffer: pointer; var Length: integer): TNetResult; override;
+  end;
+
+function TAsyncDialTestConnection.AfterWrite: TPollAsyncSocketOnReadWrite;
+begin
+  if not HasFlag(fWriteWait) then
+    result := inherited AfterWrite
+  else
+  begin
+    result := soClose;
+    with TAsyncDialTestSockets(fOwner.Sockets) do
+      if FinishConnect(self) and
+         SubscribeClientRead(self) then
+        result := soDone;
+  end;
+end;
+
+function TAsyncDialTestConnection.OnRead: TPollAsyncSocketOnReadWrite;
+begin
+  result := soClose;
+  if fOwner.Sockets.WriteNoClose(self, fRd.Buffer, fRd.Len, {timeout=}0) then
+  begin
+    fRd.Reset; // echo the bytes without any HTTP state
+    result := soContinue;
+  end;
+end;
+
+procedure TAsyncDialTestConnection.OnAfterWriteSubscribe;
+begin
+  // as TFastCgiAsyncConnection on the shared HTTP pool
+  THttpAsyncConnections(fOwner).WakeupServerMainThread;
+end;
+
+function TAsyncClientTestTransport.Send(Buffer: pointer; var Length: integer): TNetResult;
+begin
+  case fSendStep of
+    0: if Length > 5 then
+         Length := 5;
+    1: begin
+         inc(fSendStep);
+         Length := 0;
+         result := nrRetry;
+         exit;
+       end;
+  end;
+  result := fSocket.Send(Buffer, Length);
+  if result = nrOk then
+    inc(fSendStep);
+end;
+
+function TAsyncClientTestTransport.Receive(Buffer: pointer; var Length: integer): TNetResult;
+begin
+  if Length > 5 then
+    Length := 5;
+  result := fSocket.Recv(Buffer, Length);
+end;
+
+procedure TNetworkProtocols.DoHttpAsyncClientFirstRead(Sender: TPollAsyncConnection);
+begin
+  LockedInc32(@asyncfirstread); // model the listener's first-read TLS hook
+end;
+
 function TNetworkProtocols.DoHttpAsyncClientOrigin(
   Ctxt: THttpServerRequestAbstract): cardinal;
 begin
@@ -8276,37 +8846,218 @@ end;
 
 function TNetworkProtocols.DoHttpAsyncClientState(Sender: TObject;
   State: TOnHttpClientState; Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
+var
+  transport: TAsyncClientTestTransport;
 begin
+  if (Sender = nil) and
+     (State = hcsBeforeSendHeaders) then
+  begin
+    transport := TAsyncClientTestTransport.Create;
+    transport.fSocket := Connection.Socket;
+    TAsyncClientTestConnection(Connection).fSecure := transport;
+  end;
   // called from the threads of the THttpAsyncServer
   safe.Lock;
   if State in [hcsFinished, hcsFailed] then
     asyncstatus := Connection.ResponseStatus;
+  if State = hcsFinished then
+  begin
+    inc(asyncfinished);
+    asyncbody := TAsyncClientTestConnection(Connection).fHttp.Content;
+  end
+  else if State = hcsFailed then
+    inc(asyncfailed);
   include(asyncstates, State); // last, since the test thread waits for it
   safe.UnLock;
-  result := soContinue;
+  if State = hcsFinished then
+    result := soClose // a successful consumer may close its connection
+  else
+    result := soContinue;
+end;
+
+procedure TNetworkProtocols.DoTcpHalfClose(Sender: TObject);
+const
+  REQUEST: RawByteString = 'request'#0#13#10'payload';
+  RESPONSE: RawByteString = 'response'#0#13#10'payload';
+var
+  listener: TCrtSocket;
+  client, peer: TNetSocket;
+  addr: TNetAddr;
+
+  function SendAndFinish(source, dest: TNetSocket;
+    const data: RawByteString): boolean;
+  var
+    received: RawByteString;
+  begin
+    result := false;
+    if not Check(source.SendAll(pointer(data), length(data)) = nrOk, 'send') or
+       not Check(source.ShutdownSend = nrOk, 'send half-close') then
+      exit;
+    SetLength(received, length(data));
+    if not Check(dest.RecvAll(5000, pointer(received), length(data)) = nrOk,
+        'data before EOF') then
+      exit;
+    CheckEqual(received, data, 'binary payload');
+    result := Check(dest.RecvWait(5000, received) = nrClosed, 'directional EOF');
+  end;
+
+begin
+  client := nil;
+  peer := nil;
+  Check(client.ShutdownSend = nrNoSocket, 'undefined socket');
+  listener := TCrtSocket.Bind('127.0.0.1:0');
+  try
+    if not Check(NewTcpClientSocket('127.0.0.1', listener.Port, 5000,
+        client) = nrOk, 'connect') or
+       not Check(neRead in listener.Sock.WaitFor(5000, [neRead]), 'accept ready') or
+       not Check(listener.Sock.Accept(peer, addr, {async=}false) = nrOk,
+         'accept') then
+      exit;
+    if not SendAndFinish(client, peer, REQUEST) then
+      exit;
+    // a request ending with FIN is not a full disconnect: the other endpoint
+    // can still send a response, which the first endpoint must receive intact
+    SendAndFinish(peer, client, RESPONSE);
+  finally
+    client.ShutdownAndClose({rdwr=}true);
+    peer.ShutdownAndClose({rdwr=}true);
+    listener.Free;
+  end;
 end;
 
 procedure TNetworkProtocols.DoHttpAsyncClient(Sender: TObject);
 var
   origin: THttpServer;
   async: THttpAsyncServer;
+  client: THttpClientSocket;
   uri: TUri;
   i: integer;
   st: TOnHttpClientStates;
 
-  procedure SetSt;
+  procedure ResetSt;
+  begin
+    safe.Lock;
+    asyncstates := [];
+    asyncstatus := 0;
+    asyncfinished := 0;
+    asyncfailed := 0;
+    asyncbody := '';
+    safe.UnLock;
+    st := [];
+  end;
+
+  function SetSt: boolean;
   var
     endtix: Int64;
   begin
+    // OnClose() runs before the connection is removed from the registry.
+    // Wait for that boundary to detect even a late duplicate notification.
     endtix := GetTickCount64 + 5000;
-    repeat
-      safe.Lock;
-      st := asyncstates;
-      safe.UnLock;
-      if [hcsFinished, hcsFailed] * st <> [] then
-        break;
+    while (async.Async.ConnectionCount <> 0) and
+          (GetTickCount64 < endtix) do
       SleepHiRes(1);
-    until GetTickCount64 > endtix;
+    result := Check(async.Async.ConnectionCount = 0, 'client closed');
+    safe.Lock;
+    st := asyncstates;
+    safe.UnLock;
+  end;
+
+  function CheckOriginClose(const Reply: RawByteString): boolean;
+  var
+    raw: TCrtSocket;
+    peer: TNetSocket;
+    addr: TNetAddr;
+    req: RawByteString;
+  begin
+    result := false;
+    ResetSt;
+    raw := TCrtSocket.Bind('127.0.0.1:0');
+    try
+      CheckUtf8(uri.From('http://127.0.0.1:' + raw.Port + '/x'), 'uri');
+      if not Check(async.Clients.StartRequest(self, uri, 'GET', '', '', nil,
+          DoHttpAsyncClientState) = nrOk, 'start raw origin') or
+         not Check(neRead in raw.Sock.WaitFor(5000, [neRead]), 'origin ready') or
+         not Check(raw.Sock.Accept(peer, addr, {async=}false) = nrOk,
+           'origin accept') then
+        exit;
+      try
+        if not Check(peer.RecvWait(5000, req) = nrOk, 'origin request') then
+          exit;
+        if Reply <> '' then
+          Check(peer.SendAll(pointer(Reply), length(Reply)) = nrOk, 'origin reply');
+      finally
+        peer.ShutdownAndClose({rdwr=}true);
+      end;
+      if not SetSt then
+        exit;
+      if Reply <> '' then
+        Check(hcsHeadersReceived in st, 'origin headers received');
+      Check(hcsFailed in st, 'origin closed before completion');
+      Check(not (hcsFinished in st), 'not completed');
+      CheckEqual(asyncfailed, 1, 'one failure');
+      CheckEqual(asyncfinished, 0, 'no success');
+      result := true;
+    finally
+      raw.Free;
+    end;
+  end;
+
+  function CheckRawDial: boolean;
+  const
+    BANNER: RawByteString = 'dial'#0#13#10'data';
+  var
+    raw: TCrtSocket;
+    c: TAsyncConnection;
+    addr: TNetAddr;
+    sock, peer: TNetSocket;
+    received: RawByteString;
+  begin
+    result := false;
+    raw := TCrtSocket.Bind('127.0.0.1:0');
+    try
+      if not Check(addr.SetFrom('127.0.0.1', raw.Port, nlTcp) = nrOk,
+          'raw address') then
+        exit;
+      c := TAsyncDialTestConnection.Create(async.Async, addr);
+      sock := nil;
+      try
+        sock := addr.NewSocket(nlTcp);
+        if not Check(sock <> nil, 'raw socket') or
+           not Check(sock.MakeAsync = nrOk, 'raw nonblocking') or
+           not Check(TAsyncDialTestOwner(async.Async).ConnectionNew(sock, c),
+             'raw register') then
+          exit;
+        sock := nil; // transferred to c
+        if not Check(TAsyncDialTestSockets(async.Async.Sockets).StartConnect(
+             c, addr) = nrOk, 'raw dial') then
+          exit;
+        c := nil; // now owned by the shared pool
+      finally
+        if c <> nil then
+          TAsyncDialTestOwner(async.Async).ConnectionAbortAndNil(c, sock);
+        sock.ShutdownAndClose({rdwr=}false);
+      end;
+      if not Check(neRead in raw.Sock.WaitFor(5000, [neRead]), 'raw ready') or
+         not Check(raw.Sock.Accept(peer, addr, {async=}false) = nrOk,
+           'raw accept') then
+        exit;
+      try
+        // origin speaks first, before any application request
+        if not Check(peer.SendAll(pointer(BANNER), length(BANNER)) = nrOk,
+             'raw send') then
+          exit;
+        SetLength(received, length(BANNER));
+        if not Check(peer.RecvAll(5000, pointer(received), length(received)) = nrOk,
+             'raw echo') then
+          exit;
+        CheckEqual(received, BANNER, 'raw binary bytes');
+      finally
+        peer.ShutdownAndClose({rdwr=}true);
+      end;
+      result := SetSt;
+    finally
+      raw.Free;
+    end;
   end;
 
 begin
@@ -8316,32 +9067,57 @@ begin
   try
     origin.OnRequest := DoHttpAsyncClientOrigin;
     origin.WaitStarted;
+    async.OnRequest := DoHttpAsyncClientOrigin;
     async.WaitStarted;
+    asyncfirstread := 0;
+    async.Async.Sockets.OnFirstRead := DoHttpAsyncClientFirstRead;
     for i := 1 to 3 do
     begin
-      st := [];
-      asyncstates := [];
-      asyncstatus := 0;
+      ResetSt;
       CheckUtf8(uri.From('http://127.0.0.1:8876/x'), 'uri');
-      Check(async.Clients.StartRequest(self, uri, 'GET', '', '', nil,
+      if i = 3 then
+        Sender := nil // force short writes and fragmented response
+      else
+        Sender := self;
+      Check(async.Clients.StartRequest(Sender, uri, 'GET', '', '', nil,
         DoHttpAsyncClientState) = nrOk, 'start');
-      SetSt;
+      if not SetSt then
+        exit;
       Check(hcsBeforeSendHeaders in st, 'request sent');
       Check(hcsHeadersReceived in st, 'headers received');
       Check(hcsFinished in st, 'finished');
       Check(not (hcsFailed in st), 'not failed');
       CheckEqual(asyncstatus, HTTP_SUCCESS, 'status');
+      CheckEqual(asyncbody, 'async client', 'response body');
+      CheckEqual(asyncfinished, 1, 'one success');
+      CheckEqual(asyncfailed, 0, 'no failure on successful close');
     end;
     // nobody listens on this port: the request should be notified as failed
-    st := [];
-    asyncstates := [];
+    ResetSt;
     CheckUtf8(uri.From('http://127.0.0.1:8875/x'), 'uri');
-    if async.Clients.StartRequest(self, uri, 'GET', '', '', nil,
-         DoHttpAsyncClientState) = nrOk then
-    begin
-      SetSt;
-      Check(hcsFailed in st, 'refused is failed');
-      Check(not (hcsFinished in st), 'refused is not finished');
+    async.Clients.StartRequest(self, uri, 'GET', '', '', nil, DoHttpAsyncClientState);
+    if not SetSt then // both synchronous and asynchronous refusal
+      exit;
+    Check(hcsFailed in st, 'refused is failed');
+    Check(not (hcsBeforeSendHeaders in st), 'refused before request headers');
+    Check(not (hcsFinished in st), 'refused is not finished');
+    CheckEqual(asyncfailed, 1, 'one refusal');
+    CheckEqual(asyncfinished, 0, 'no success');
+    if not CheckOriginClose('') then
+      exit;
+    if not CheckOriginClose('HTTP/1.1 200 OK'#13#10 +
+         'Content-Length: 12'#13#10#13#10'abc') then // truncated body
+      exit;
+    if not CheckRawDial then
+      exit;
+    CheckEqual(asyncfirstread, 0, 'outbound bypasses listener first read');
+    client := THttpClientSocket.Open('127.0.0.1', '8877');
+    try
+      CheckEqual(client.Get('/x'), HTTP_SUCCESS, 'native HTTP still works');
+      CheckEqual(client.Content, 'async client', 'native response');
+      CheckEqual(asyncfirstread, 1, 'incoming first read still called');
+    finally
+      client.Free;
     end;
   finally
     async.Free;

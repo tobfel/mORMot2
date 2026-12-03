@@ -176,18 +176,26 @@ const
     {$endif CPU32}
   {$else}
     {$ifdef OSANDROID}
-      {$define NOOPENSSL3} // unsupported yet
-      {$ifdef CPU32}
-      LIB_CRYPTO1 = 'libcrypto-android32.a';
-      LIB_SSL1    = 'libssl-android32.a';
-      _PU = '';
-      {$define OPENSSLSTATIC}
+      {$ifdef OPENSSLANDROIDSTATIC}
+        // legacy static OpenSSL 1.1 archives
+        {$define OPENSSLSTATIC}
+        {$ifdef CPU32}
+        LIB_CRYPTO1 = 'libcrypto-android32.a';
+        LIB_SSL1    = 'libssl-android32.a';
+        {$else}
+        LIB_CRYPTO1 = 'libcrypto-android64.a';
+        LIB_SSL1    = 'libssl-android64.a';
+        {$endif CPU32}
       {$else}
-      LIB_CRYPTO1 = 'libcrypto-android64.a';
-      LIB_SSL1    = 'libssl-android64.a';
+        // unversioned shared libraries packaged in the APK lib/<abi> folder
+        LIB_CRYPTO1 = 'libcrypto.so';
+        LIB_SSL1    = 'libssl.so';
+        LIB_CRYPTO3 = LIB_CRYPTO1;
+        LIB_SSL3    = LIB_SSL1;
+        LIB_CRYPTO4 = LIB_CRYPTO1;
+        LIB_SSL4    = LIB_SSL1;
+      {$endif OPENSSLANDROIDSTATIC}
       _PU = '';
-      {$define OPENSSLSTATIC}
-      {$endif CPU32}
     {$else}
       {$ifdef OSDARWIN}
         {$ifdef CPUINTEL}
@@ -554,6 +562,7 @@ const
   EVP_PKEY_CTRL_RSA_KEYGEN_BITS = EVP_PKEY_ALG_CTRL + 3;
   EVP_PKEY_CTRL_RSA_PADDING = EVP_PKEY_ALG_CTRL + 1;
   EVP_PKEY_CTRL_RSA_PSS_SALTLEN = EVP_PKEY_ALG_CTRL + 2;
+  RSA_PSS_SALTLEN_DIGEST = -1;
   EVP_PKEY_CTRL_RSA_KEYGEN_PUBEXP = EVP_PKEY_ALG_CTRL + 4;
   EVP_PKEY_CTRL_RSA_MGF1_MD = EVP_PKEY_ALG_CTRL + 5;
   EVP_PKEY_CTRL_GET_RSA_PADDING = EVP_PKEY_ALG_CTRL + 6;
@@ -564,6 +573,12 @@ const
   EVP_PKEY_CTRL_GET_RSA_OAEP_MD = EVP_PKEY_ALG_CTRL + 11;
   EVP_PKEY_CTRL_GET_RSA_OAEP_LABEL = EVP_PKEY_ALG_CTRL + 12;
   EVP_PKEY_CTRL_RSA_KEYGEN_PRIMES = EVP_PKEY_ALG_CTRL + 13;
+  EVP_PKEY_CTRL_PASS = EVP_PKEY_ALG_CTRL + 8;
+  EVP_PKEY_CTRL_SCRYPT_SALT = EVP_PKEY_ALG_CTRL + 9;
+  EVP_PKEY_CTRL_SCRYPT_N = EVP_PKEY_ALG_CTRL + 10;
+  EVP_PKEY_CTRL_SCRYPT_R = EVP_PKEY_ALG_CTRL + 11;
+  EVP_PKEY_CTRL_SCRYPT_P = EVP_PKEY_ALG_CTRL + 12;
+  EVP_PKEY_CTRL_SCRYPT_MAXMEM_BYTES = EVP_PKEY_ALG_CTRL + 13;
 
   EVP_F_EVP_PKEY_DERIVE = 153;
   EVP_F_EVP_PKEY_DERIVE_INIT = 154;
@@ -2164,7 +2179,7 @@ function SSL_CTX_use_certificate_chain_file(ctx: PSSL_CTX; _file: PUtf8Char): in
 function SSL_CTX_set_alpn_protos(ctx: PSSL_CTX;
    protos: PByte; protos_len: cardinal): integer; cdecl;
 function SSL_CTX_ctrl(ctx: PSSL_CTX; cmd: integer; larg: clong; parg: pointer): clong; cdecl;
-// op/result are cardinal for OpenSSL 1.1, but QWord since OpenSSL 3.0 :(
+// op/result are culong for OpenSSL 1.1, but QWord since OpenSSL 3.0
 function SSL_CTX_set_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
 function SSL_CTX_set_session_id_context(ctx: PSSL_CTX; sid_ctx: pointer; sid_ctx_len: cardinal): integer; cdecl;
 function SSL_CTX_clear_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
@@ -2708,6 +2723,7 @@ function BigNumFromDecimal(const Text: RawUtf8): PBIGNUM;
 function BigNumHexFromDecimal(const Text: RawUtf8): RawUtf8;
 function EVP_PKEY_CTX_set_rsa_padding(ctx: PEVP_PKEY_CTX; padding: integer): integer;
 function EVP_PKEY_CTX_set_rsa_mgf1_md(ctx: PEVP_PKEY_CTX; md: PEVP_MD): integer;
+function EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx: PEVP_PKEY_CTX; len: integer): integer;
 function EVP_PKEY_CTX_set_rsa_oaep_md(ctx: PEVP_PKEY_CTX; md: PEVP_MD): integer;
 function EVP_PKEY_assign_RSA(pkey: PEVP_PKEY; rsa: PRSA): integer;
 function EVP_PKEY_assign_EC_KEY(pkey: PEVP_PKEY; ec: PEC_KEY): integer;
@@ -2785,14 +2801,14 @@ function LoadCsr(const Der: RawByteString): PX509_REQ;
 function LoadCertificates(const Pem: RawUtf8; Max: integer = 0): PX509DynArray;
 
 /// retrieve the OS certificates store as PX509DynArray
-// - wrap LoadCertificates() over mormot.core.os.GetSystemStoreAsPem()
+// - wrap LoadCertificates() over mormot.core.os.security GetSystemStoreAsPem()
 // - an internal cache of PX509 instances is maintained
 function LoadCertificatesFromSystemStore(
   CertStores: TSystemCertificateStores = [scsCA, scsRoot];
   FlushCache: boolean = false; OnlySystemStore: boolean = false): PX509DynArray;
 
 /// retrieve all certificates of a given system store as PX509DynArray
-// - wrap LoadCertificates() over mormot.core.os.GetOneSystemStoreAsPem()
+// - wrap LoadCertificates() over mormot.core.os.security GetOneSystemStoreAsPem()
 // - an internal cache of PX509 instances is maintained
 function LoadCertificatesFromOneSystemStore(CertStore: TSystemCertificateStore;
   FlushCache: boolean = false): PX509DynArray;
@@ -2845,7 +2861,7 @@ function LoadPkcs12(const Der: RawByteString): PPKCS12;
 function ParsePkcs12(const Saved: RawByteString; const Password: SpiUtf8;
   out Cert: PX509; out PrivateKey: PEVP_PKEY; CA: PPstack_st_X509 = nil): boolean;
 
-/// low-level SCrypt hash computation as available since OpenSSL 3.x / 4.x
+/// low-level SCrypt hash computation with static OpenSSL 1.1 or OpenSSL 3.x / 4.x
 // - see http://www.tarsnap.com/scrypt.html and RFC 7914
 // - OpenSSL is slower than mormot.crypt.other.pas i386/x86_64 tuned SSE2 code:
 // $ on Win32:     RawSCrypt in 101ms, OpenSslScrypt in 157ms
@@ -2857,7 +2873,7 @@ function OpenSslSCrypt(const Password: RawUtf8; const Salt: RawByteString;
   N, R, P, DestLen: PtrUInt): RawByteString;
 
 type
-  /// a convenient PX509 array wrapper to leverage mormot.core.os.pas PEM cache
+  /// a convenient PX509 array wrapper to leverage mormot.core.os.security PEM cache
   {$ifdef USERECORDWITHMETHODS}
   TX509Cache = record
   {$else}
@@ -3011,6 +3027,44 @@ end;
 
 
 { ******************** Dynamically linked OpenSSL Library Functions }
+
+function OpenSslWinLocateEntry(const entries: TRawUtf8DynArray;
+  out majsel: integer): RawUtf8;
+var
+  p: PUtf8Char;
+  maj, min, minsel: integer;
+  i: PtrInt;
+begin // parse 'SOFTWARE\OpenSSL Corporation\OpenSSL-{maj}.{min}-OpenSSLProject'
+  result := '';
+  majsel := 0;
+  minsel := -1;
+  for i := 0 to high(entries) do
+  begin
+    p := pointer(entries[i]);
+    if not NetStartWith(p, 'OPENSSL-') then
+      continue;
+    inc(p, 8);
+    maj := GetCardinal(p);
+    if maj < majsel then
+      continue;
+    while p^ in ['0' .. '9'] do
+      inc(p);
+    if p^ <> '.' then
+      continue;
+    inc(p);
+    min := GetCardinal(p);
+    if (maj = majsel) and
+       (min < minsel) then
+      continue;
+    while p^ in ['0' .. '9'] do
+      inc(p);
+    if not NetStartWith(p, '-OPENSSLPROJECT') then
+      continue;
+    result := entries[i]; // found the highest version
+    majsel := maj;
+    minsel := min;
+  end;
+end;
 
 {$ifndef OPENSSLSTATIC}
 
@@ -3235,25 +3289,23 @@ end;
 
 type
   // OpenSSL 3.0 changed the SSL_CTX_set_options() parameter types to 64-bit
-  TSSL_CTX_set_options1 = function(ctx: PSSL_CTX; op: clong): clong; cdecl;
+  TSSL_CTX_set_options1 = function(ctx: PSSL_CTX; op: culong): culong; cdecl;
   TSSL_CTX_set_options3 = function(ctx: PSSL_CTX; op: qword): qword; cdecl;
-  TSSL_CTX_clear_options1 = function(ctx: PSSL_CTX; op: clong): clong; cdecl;
+  TSSL_CTX_clear_options1 = function(ctx: PSSL_CTX; op: culong): culong; cdecl;
   TSSL_CTX_clear_options3 = function(ctx: PSSL_CTX; op: qword): qword; cdecl;
 
 function SSL_CTX_set_options(ctx: PSSL_CTX; op: QWord): QWord;
 begin
-  // we publish a 32-bit 1.1 version anyway - enough for SSL_OP_LEGACY_SERVER_CONNECT
   if OpenSslVersion < OPENSSL3_VERNUM then
-    result := TSSL_CTX_set_options1(libssl.SSL_CTX_set_options)(ctx, op)
+    result := TSSL_CTX_set_options1(libssl.SSL_CTX_set_options)(ctx, culong(op))
   else
     result := TSSL_CTX_set_options3(libssl.SSL_CTX_set_options)(ctx, op);
 end;
 
 function SSL_CTX_clear_options(ctx: PSSL_CTX; op: QWord): QWord;
 begin
-  // we publish a 32-bit 1.1 version anyway
   if OpenSslVersion < OPENSSL3_VERNUM then
-    result := TSSL_CTX_clear_options1(libssl.SSL_CTX_clear_options)(ctx, op)
+    result := TSSL_CTX_clear_options1(libssl.SSL_CTX_clear_options)(ctx, culong(op))
   else
     result := TSSL_CTX_clear_options3(libssl.SSL_CTX_clear_options)(ctx, op);
 end;
@@ -3738,6 +3790,7 @@ type
     RSA_public_decrypt: function(flen: integer; from: PByte; _to: PByte; rsa: PRSA; padding: integer): integer; cdecl;
     RSA_private_decrypt: function(flen: integer; from: PByte; _to: PByte; rsa: PRSA; padding: integer): integer; cdecl;
     RSA_pkey_ctx_ctrl: function(ctx: PEVP_PKEY_CTX; optype: integer; cmd: integer; p1: integer; p2: pointer): integer; cdecl;
+    EVP_PKEY_CTX_set_rsa_pss_saltlen: function(ctx: PEVP_PKEY_CTX; len: integer): integer; cdecl;
     RSA_new: function: PRSA; cdecl;
     RSA_free: procedure(r: PRSA); cdecl;
     i2d_PrivateKey_bio: function(bp: PBIO; pkey: PEVP_PKEY): integer; cdecl;
@@ -3854,7 +3907,7 @@ type
   end;
 
 const
-  LIBCRYPTO_ENTRIES: array[0..358] of PAnsiChar = (
+  LIBCRYPTO_ENTRIES: array[0..359] of PAnsiChar = (
     'CRYPTO_malloc',
     'CRYPTO_set_mem_functions',
     'CRYPTO_free',
@@ -4102,6 +4155,7 @@ const
     'RSA_public_decrypt',
     'RSA_private_decrypt',
     '?RSA_pkey_ctx_ctrl',
+    '?EVP_PKEY_CTX_set_rsa_pss_saltlen', // function since OpenSSL 3.x
     'RSA_new',
     'RSA_free',
     'i2d_PrivateKey_bio',
@@ -6206,44 +6260,6 @@ begin
   result := openssl_initialized = lsAvailable;
 end;
 
-function OpenSslWinLocateEntry(const entries: TRawUtf8DynArray;
-  out majsel: integer): RawUtf8;
-var
-  p: PUtf8Char;
-  maj, min, minsel: integer;
-  i: PtrInt;
-begin // parse 'SOFTWARE\OpenSSL Corporation\OpenSSL-{maj}.{min}-OpenSSLProject'
-  result := '';
-  majsel := 0;
-  minsel := -1;
-  for i := 0 to high(entries) do
-  begin
-    p := pointer(entries[i]);
-    if not NetStartWith(p, 'OPENSSL-') then
-      continue;
-    inc(p, 8);
-    maj := GetCardinal(p);
-    if maj < majsel then
-      continue;
-    while p^ in ['0' .. '9'] do
-      inc(p);
-    if p^ <> '.' then
-      continue;
-    inc(p);
-    min := GetCardinal(p);
-    if (maj = majsel) and
-       (min < minsel) then
-      continue;
-    while p^ in ['0' .. '9'] do
-      inc(p);
-    if not NetStartWith(p, '-OPENSSLPROJECT') then
-      continue;
-    result := entries[i]; // found the highest version
-    majsel := maj;
-    minsel := min;
-  end;
-end;
-
 {$ifdef OSWINDOWS}
 {$ifdef CPU32}
 function OpenSslWinLocate: TFileName;
@@ -6310,19 +6326,19 @@ begin
       if libcryptoname = '' then
       begin
         {$ifndef NOOPENSSL1}
-        libexe1 := Executable.ProgramFilePath + LIB_CRYPTO1;
+        libexe1 := LibraryLocalName(LIB_CRYPTO1);
         if not FileExists(libexe1) then
           libexe1 := '';
         libsys1 := libenv + LIB_CRYPTO1;
         {$endif NOOPENSSL1}
         {$ifndef NOOPENSSL3}
-        libexe3 := Executable.ProgramFilePath + LIB_CRYPTO3;
+        libexe3 := LibraryLocalName(LIB_CRYPTO3);
         if not FileExists(libexe3) then
           libexe3 := '';
         libsys3 := libenv + LIB_CRYPTO3;
         {$endif NOOPENSSL3}
         {$ifndef NOOPENSSL4}
-        libexe4 := Executable.ProgramFilePath + LIB_CRYPTO4;
+        libexe4 := LibraryLocalName(LIB_CRYPTO4);
         if not FileExists(libexe4) then
           libexe4 := '';
         libsys4 := libenv + LIB_CRYPTO4;
@@ -6334,7 +6350,7 @@ begin
         libcryptoname,
         // try with the global variable
         OpenSslDefaultCrypto,
-        // try from executable folder
+        // try from application-local native library folder
         libexe4,
         libexe3,
         libexe1,
@@ -6487,15 +6503,25 @@ function SSL_CTX_set_alpn_protos(ctx: PSSL_CTX;
 function SSL_CTX_ctrl(ctx: PSSL_CTX; cmd: integer; larg: clong; parg: pointer): clong; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_ctrl';
 
-// FIXME: op is culong since OpenSSL 3.x
-function SSL_CTX_set_options(ctx: PSSL_CTX; op: cardinal): cardinal; cdecl;
+// keep the C unsigned long ABI for static OpenSSL 1.1 on all targets
+function SSL_CTX_set_options11(ctx: PSSL_CTX; op: culong): culong; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_set_options';
+
+function SSL_CTX_set_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
+begin
+  result := SSL_CTX_set_options11(ctx, culong(op));
+end;
 
 function SSL_CTX_set_session_id_context(ctx: PSSL_CTX; sid_ctx: pointer; sid_ctx_len: cardinal): integer; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_set_session_id_context';
 
-function SSL_CTX_clear_options(ctx: PSSL_CTX; op: cardinal): cardinal; cdecl;
+function SSL_CTX_clear_options11(ctx: PSSL_CTX; op: culong): culong; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_clear_options';
+
+function SSL_CTX_clear_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
+begin
+  result := SSL_CTX_clear_options11(ctx, culong(op));
+end;
 
 function SSL_CTX_callback_ctrl(p1: PSSL_CTX; p2: integer; p3: SSL_CTX_callback_ctrl_): clong; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_callback_ctrl';
@@ -6587,7 +6613,7 @@ procedure SSL_CTX_set_default_passwd_cb_userdata(ctx: PSSL_CTX; u: pointer); cde
 function SSL_CTX_use_PrivateKey_file(ctx: PSSL_CTX; _file: PUtf8Char; typ: integer): integer; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_use_PrivateKey_file';
 
-function SSL_CTX_set_cipher_list(p1: PSSL_CTX; str: PUtf8Char): integer; cdecl;
+function SSL_CTX_set_cipher_list(ctx: PSSL_CTX; str: PUtf8Char): integer; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_set_cipher_list';
 
 // only OpenSSL 1.1 is supported yet as static linking
@@ -7492,12 +7518,6 @@ function EVP_CIPHER_CTX_set_padding(c: PEVP_CIPHER_CTX; pad: integer): integer; 
 function EVP_CIPHER_CTX_iv(ctx: PEVP_CIPHER_CTX): PByte; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_CIPHER_CTX_iv';
 
-function EVP_MD_CTX_new(): PEVP_MD_CTX; cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_MD_CTX_new';
-
-procedure EVP_MD_CTX_free(ctx: PEVP_MD_CTX); cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_MD_CTX_free';
-
 function EVP_MD_CTX_md(ctx: PEVP_MD_CTX): PEVP_MD; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_MD_CTX_md';
 
@@ -7698,22 +7718,43 @@ function EVP_PKEY_CTX_ctrl(ctx: PEVP_PKEY_CTX; keytype: integer; optype: integer
   cmd: integer; p1: integer; p2: pointer): integer; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_ctrl';
 
+function ScryptCtrlUInt64(ctx: PEVP_PKEY_CTX; keytype, optype,
+  cmd: integer; value: QWord): integer;
+begin
+  result := EVP_PKEY_CTX_ctrl(ctx, keytype, optype, cmd, 0, @value);
+end;
+
 function EVP_PKEY_CTX_set1_pbe_pass(ctx: PEVP_PKEY_CTX;
-  pass: PAnsiChar; passlen: integer): integer; cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_set1_pbe_pass';
+  pass: PAnsiChar; passlen: integer): integer;
+begin
+  result := EVP_PKEY_CTX_ctrl(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_PASS, passlen, pass);
+end;
 
 function EVP_PKEY_CTX_set1_scrypt_salt(ctx: PEVP_PKEY_CTX;
-  salt: PByte; saltlen: integer): integer; cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_set1_scrypt_salt';
+  salt: PByte; saltlen: integer): integer;
+begin
+  result := EVP_PKEY_CTX_ctrl(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_SCRYPT_SALT, saltlen, salt);
+end;
 
-function EVP_PKEY_CTX_set_scrypt_N(ctx: PEVP_PKEY_CTX; n: QWord): integer; cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_set_scrypt_N';
+function EVP_PKEY_CTX_set_scrypt_N(ctx: PEVP_PKEY_CTX; n: QWord): integer;
+begin
+  result := ScryptCtrlUInt64(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_SCRYPT_N, n);
+end;
 
-function EVP_PKEY_CTX_set_scrypt_r(ctx: PEVP_PKEY_CTX; r: QWord): integer; cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_set_scrypt_r';
+function EVP_PKEY_CTX_set_scrypt_r(ctx: PEVP_PKEY_CTX; r: QWord): integer;
+begin
+  result := ScryptCtrlUInt64(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_SCRYPT_R, r);
+end;
 
-function EVP_PKEY_CTX_set_scrypt_p(ctx: PEVP_PKEY_CTX; p: QWord): integer; cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_set_scrypt_p';
+function EVP_PKEY_CTX_set_scrypt_p(ctx: PEVP_PKEY_CTX; p: QWord): integer;
+begin
+  result := ScryptCtrlUInt64(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_SCRYPT_P, p);
+end;
 
 function EVP_PKEY_CTX_new(pkey: PEVP_PKEY; e: PENGINE): PEVP_PKEY_CTX; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_new';
@@ -10293,6 +10334,7 @@ end;
 function EVP_PKEY.Sign(Algo: PEVP_MD; Msg: pointer; Len: integer): RawByteString;
 var
   ctx: PEVP_MD_CTX;
+  pctx: PEVP_PKEY_CTX;
   s: PtrUInt;
 begin
   // expects @self to be a private key
@@ -10302,7 +10344,14 @@ begin
   try
     // note: ED25519 requires single-pass EVP_DigestSign()
     s := 0;
-    if (EVP_DigestSignInit(ctx, nil, Algo, nil, @self) = OPENSSLSUCCESS) and
+    // RSA-PSS (e.g. JWA PS256/384/512) expects salt length = digest length:
+    // OpenSSL may default to the maximum length, which other implementations
+    // reject - MGF1 already defaults to the signature digest
+    pctx := nil;
+    if (EVP_DigestSignInit(ctx, @pctx, Algo, nil, @self) = OPENSSLSUCCESS) and
+       ((Algo = nil) or
+        (EVP_PKEY_id(@self) <> EVP_PKEY_RSA_PSS) or
+        (EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) = OPENSSLSUCCESS)) and
        (EVP_DigestSign(ctx, nil, s, Msg, Len) = OPENSSLSUCCESS) then
     begin
       SetLength(result, s); // here size is maximum s bytes
@@ -10982,6 +11031,17 @@ begin
     EVP_PKEY_CTRL_RSA_MGF1_MD, 0, md);
 end;
 
+function EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx: PEVP_PKEY_CTX; len: integer): integer;
+begin
+  {$ifndef OPENSSLSTATIC}
+  if Assigned(libcrypto.EVP_PKEY_CTX_set_rsa_pss_saltlen) then
+    result := libcrypto.EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx, len)
+  else
+  {$endif OPENSSLSTATIC}
+    // OpenSSL 1.1 macro - use the guarded wrapper and no version-specific mask
+    result := RSA_pkey_ctx_ctrl(ctx, -1, EVP_PKEY_CTRL_RSA_PSS_SALTLEN, len, nil);
+end;
+
 function EVP_PKEY_assign_RSA(pkey: PEVP_PKEY; rsa: PRSA): integer;
 begin
   result := EVP_PKEY_assign(pkey, EVP_PKEY_RSA, rsa);
@@ -11281,6 +11341,8 @@ function OpenSslSCrypt(const Password: RawUtf8; const Salt: RawByteString;
 var
   ctx: PEVP_PKEY_CTX;
   len: PtrUInt;
+  pwd, slt: pointer;
+  empty: byte;
 begin
   FastAssignNew(result);
   // validate parameters
@@ -11296,10 +11358,18 @@ begin
   ctx := EVP_PKEY_CTX_new_id(EVP_PKEY_SCRYPT, nil);
   if ctx <> nil then
   try
+    // OpenSSL 1.1 rejects nil data pointers even for a zero-length input.
+    empty := 0;
+    pwd := pointer(Password);
+    if pwd = nil then
+      pwd := @empty;
+    slt := pointer(Salt);
+    if slt = nil then
+      slt := @empty;
     // setup parameters
     if (EVP_PKEY_derive_init(ctx) <= 0) or
-       (EVP_PKEY_CTX_set1_pbe_pass(ctx, pointer(Password), Length(Password)) <= 0) or
-       (EVP_PKEY_CTX_set1_scrypt_salt(ctx, pointer(Salt), length(Salt)) <= 0) or
+       (EVP_PKEY_CTX_set1_pbe_pass(ctx, PAnsiChar(pwd), Length(Password)) <= 0) or
+       (EVP_PKEY_CTX_set1_scrypt_salt(ctx, PByte(slt), length(Salt)) <= 0) or
        (EVP_PKEY_CTX_set_scrypt_N(ctx, N) <= 0) or
        (EVP_PKEY_CTX_set_scrypt_r(ctx, R) <= 0) or
        (EVP_PKEY_CTX_set_scrypt_p(ctx, P) <= 0) then

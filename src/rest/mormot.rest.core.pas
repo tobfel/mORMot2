@@ -1366,6 +1366,7 @@ type
     procedure SetOutSetCookie(const aOutSetCookie: RawUtf8); virtual;
     procedure SetOutCookie(const aName, aValue: RawUtf8);
     function StatusCodeToText(Code: cardinal): PRawUtf8; virtual;
+    procedure ExceptionErrorJson(E: Exception; var Json: RawUtf8); virtual;
   public
     /// access to all input/output parameters at TRestServer.Uri() level
     // - process should better call Results() or Success() methods to set the
@@ -1539,7 +1540,7 @@ type
       Handle304NotModified: boolean = true;
       const DefaultFileName: TFileName = 'index.html';
       const Error404Redirect: RawUtf8 = '';
-      CacheControlMaxAgeSec: integer = 0); virtual; abstract;
+      CacheControlMaxAgeSec: integer = 0); virtual;
     /// use this method notify the caller that the resource URI has changed
     // - returns a HTTP_TEMPORARYREDIRECT status with the specified location,
     // or HTTP_MOVEDPERMANENTLY if PermanentChange is TRUE
@@ -4061,7 +4062,7 @@ var
   n: RawUtf8;
 begin
   n := StringReplaceChars(aName, '/', '_'); // TOrmModel.Root did allow '/'
-  if not PropNameValid(pointer(n)) then
+  if not CookieNameValid(n) then
      ERestException.RaiseUtf8('%.SetOutCookie(%): invalid name', [self, aName]);
   SetOutSetCookie(Join([n, '=', aValue]));
 end;
@@ -4232,6 +4233,14 @@ begin
   end;
 end;
 
+procedure TRestUriContext.ReturnFileFromFolder(
+  const FolderName: TFileName; Handle304NotModified: boolean;
+  const DefaultFileName: TFileName; const Error404Redirect: RawUtf8;
+  CacheControlMaxAgeSec: integer);
+begin
+  ERestException.RaiseUtf8('Unimplemented %.ReturnFileFromFolder', [self]);
+end;
+
 procedure TRestUriContext.Redirect(const NewLocation: RawUtf8;
   PermanentChange: boolean);
 begin
@@ -4308,6 +4317,11 @@ begin
   Error(msg, Status, CacheControlMaxAgeSec);
 end;
 
+procedure TRestUriContext.ExceptionErrorJson(E: Exception; var Json: RawUtf8);
+begin
+  ObjectToJson(E, Json, TEXTWRITEROPTIONS_DEBUG); // legacy verbose message
+end;
+
 procedure TRestUriContext.Error(E: Exception; const Format: RawUtf8;
   const Args: array of const; Status: integer);
 var
@@ -4318,7 +4332,7 @@ begin
     Error(msg, Status)
   else
   begin
-    exc := ObjectToJsonDebug(E);
+    ExceptionErrorJson(E, exc);
     if msg = '' then
       Error('{"%":%}', [E, exc], Status)
     else

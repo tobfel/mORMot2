@@ -3809,6 +3809,28 @@ begin
   result := GetInteger(pointer(s));
 end;
 
+{$ifdef OSANDROID}
+// the shell may ignore SIGPIPE by itself (e.g. some vendor mksh), and toybox
+// commands like cat reset it: check the "SigIgn:" mask of awk instead
+// - returns 1 if SIGPIPE is ignored, 0 if not, -1 if no valid mask was found
+function ChildIgnoresSigPipe(const status: RawUtf8): integer;
+var
+  i: PtrInt;
+  p: PUtf8Char;
+  mask: Int64;
+begin
+  result := -1;
+  i := PosEx('SigIgn:', status);
+  if i = 0 then
+    exit;
+  p := @PByteArray(status)[i + 6];
+  while p^ in [#9, ' '] do
+    inc(p);
+  if HexDisplayToInt64(PAnsiChar(p), mask) then
+    result := ord(mask and (Int64(1) shl (SIGPIPE - 1)) <> 0);
+end;
+{$endif OSANDROID}
+
 procedure TTestCoreBase.DoRunRedirect(Dummy: TObject);
 var
   r: TRunRedirectTest;
@@ -3827,12 +3849,16 @@ var
     options: TRunOptions = RUN_CMD; const env: TRunArg = '';
     const wrkdir: TFileName = '');
   begin
+    if OSVersion32.os = osAlpine then
+      NotifyProgress(['Run ', cmd]);
     start := GetTickCount64;
     output := RunRedirect(cmd, @exitcode, nil, 10000, true, env, wrkdir, options);
+    if OSVersion32.os = osAlpine then
+      NotifyProgress([exitcode]);
     CheckEqual(exitcode, expectedexitcode, cmd);
     CheckEqual(output, expected, cmd);
     // should return as soon as the child exited, not after waitfordelayms
-    CheckUtf8(GetTickCount64 - start < 5000, cmd);
+    CheckUtf8(GetTickCount64 - start < 5000, 'timeout %', [cmd]);
   end;
 
 begin
@@ -3860,7 +3886,13 @@ begin
   CheckEqual(StringToUtf8(GetCurrentDir), StringToUtf8(cwd), 'wrkdir');
   // the child should not inherit an ignored SIGPIPE, e.g. from a server
   SigPipeIntercept;
+  {$ifdef OSANDROID}
+  output := RunRedirect('awk /SigIgn/ /proc/self/status', @exitcode);
+  CheckEqual(exitcode, 0, 'sigign');
+  CheckEqual(ChildIgnoresSigPipe(output), 0, 'sigign');
+  {$else}
   Run('kill -PIPE $$; echo alive', '', -SIGPIPE);
+  {$endif OSANDROID}
   if not IsDebuggerPresent then
   begin
     {$ifdef FPC}
@@ -3914,7 +3946,10 @@ procedure TTestCoreBase.DoTExternalProcess(Sender: TObject);
 var
   p, b: TExternalProcess;
   r: TRunRedirectTest;
-  data, s, dir, tool: RawUtf8;
+  data, s, dir: RawUtf8;
+  {$ifndef OSANDROID}
+  tool: RawUtf8;
+  {$endif OSANDROID}
   cwd: TFileName;
   start: Int64;
   bg, pid, hfd: cint;
@@ -4042,6 +4077,7 @@ begin
   finally
     p.Free;
   end;
+  {$ifndef OSANDROID} // no /bin/sh, and app data files are not executable (W^X)
   // the executable is searched in the PATH of the child environment
   dir := StringToUtf8(TemporaryFileName);
   Check(CreateDir(Utf8ToString(dir)), 'dir');
@@ -4058,6 +4094,7 @@ begin
   end;
   DeleteFile(Utf8ToString(tool));
   RemoveDir(Utf8ToString(dir));
+  {$endif OSANDROID}
   // wrkdir is applied to the child process only
   cwd := GetCurrentDir;
   dir := '/';
@@ -4228,9 +4265,15 @@ begin
   SigPipeIntercept;
   p := TExternalProcess.Create;
   try
+    {$ifdef OSANDROID}
+    Check(p.Start('awk /SigIgn/ /proc/self/status'), 'sigpipe');
+    CheckEqual(p.WaitFor(10000), 0, 'sigpipe');
+    CheckEqual(ChildIgnoresSigPipe(p.ReadAvailable), 0, 'sigpipe');
+    {$else}
     Check(p.Start('kill -PIPE $$; echo alive'), 'sigpipe');
     CheckEqual(p.WaitFor(10000), -SIGPIPE, 'sigpipe');
     CheckEqual(p.ReadAvailable, '', 'sigpipe');
+    {$endif OSANDROID}
   finally
     p.Free;
   end;
@@ -5204,6 +5247,13 @@ begin
     Check(IsMatch('[a-z0-9]?[A-Z0-9]', V, true) = isword);
     Check(IsMatch('[A-Z0-9]*', V, true) = isword);
   end;
+  // SearchNoRange must retry after '*' even with ARM64 tagged pointers
+  V := 'test0' + RawUtf8(StringOfChar('0', 3)) + '.dbs';
+  Check(IsMatchs('test0*.dbs', V, false));
+  Check(IsMatchs('*.txt;test0*.dbs', V, false, ';'));
+  match.Prepare('test0*.dbs', false, true);
+  Check(match.Match(V));
+  Check(not match.Match('test0000.txt'));
 end;
 
 procedure TTestCoreBase._TExprParserMatch;
@@ -12405,6 +12455,19 @@ begin
   Check(not IsContentTypeTextU('image/X-ICO'));
 end;
 
+const
+  BADHEADER: array[0 .. 9] of RawUtf8 = (
+    '',
+    'Content-Disposition: form-data; name="a',
+    'Content-Disposition: form-data; name="a"; filename="b',
+    'Content-Disposition: file; name="a',
+    'Content-Disposition: file; name="a"; filename="b',
+    'Content-Disposition: file; filename="b',
+    'Content-Type: text/plain',
+    'Content-Transfer-Encoding: base64',
+    'Content-Disposition: form-data; name="a"',
+    'X-Unknown: value');
+
 procedure TTestCoreBase.MultiPartDecoder;
 var
   i, j, n: integer;
@@ -12568,6 +12631,14 @@ const
     'data'#13#10'--xyz'#13,                  // eof within the final crlf
     'data'#13#10'--xyz-');                   // eof within the final --
 begin
+  // issue #842: truncated headers should return false, not raise an exception
+  for i := 0 to high(BADHEADER) do
+  begin
+    mp2 := nil;
+    CheckUtf8(not MultiPartFormDataDecode('multipart/form-data; boundary=x',
+      '--x'#13#10 + BADHEADER[i], mp2), BADHEADER[i]);
+    CheckEqual(length(mp2), 0);
+  end;
   // mime multipart encoding, and round-trip with the incremental decoder
   for rfc2388 := false to true do
   begin
