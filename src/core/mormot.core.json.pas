@@ -1079,6 +1079,7 @@ function JsonReformat(const Json: RawUtf8;
   Format: TTextWriterJsonFormat = jsonHumanReadable): RawUtf8;
 
 /// read a file content, and apply JsonReformat() to normalize it
+// - returns an empty string on read or reformat failure, never partial output
 function JsonNormalizeFromFile(const FileName: TFileName;
   Format: TTextWriterJsonFormat = jsonCompact): RawUtf8;
 
@@ -3241,7 +3242,8 @@ begin
     dec(l);
     if m = pmTemplate then
     begin
-      Reformat(v); // format templates as already-evaluated blocks
+      if not Reformat(v) then // format already-evaluated template blocks
+        result := nil;        // propagate a recursive parser failure
       exit;
     end;
   end
@@ -3314,11 +3316,12 @@ dquote:   ReformatBeginValue;
           else
           begin
             Value := P; // no nested quote support
-            repeat
-              inc(P);
+            while P^ <> '''' do
+            begin
               if P^ < ' ' then
                 exit;
-            until P^ = '''';
+              inc(P);
+            end;
             ValueLen := P - Value;
             inc(P);
             if not AddUnquoted(Value, ValueLen, {ident=}false) then
@@ -3387,7 +3390,11 @@ dquote:   ReformatBeginValue;
         else if P[1] = '"' then
           P := PreprocString(P)           // $"..." substitution
         else
+        begin
           P := PreprocVar(P);             // $(ident) or $if$ $else$ $endif$
+          if P = nil then
+            exit;
+        end;
       jtNone, // handle unexpected chars - full UTF-8 range - as potential value
       jtIdentifierFirstChar: // _$a..zA..Z (exclude digits)
         begin
@@ -3402,8 +3409,10 @@ ident:    Value := P;
               inc(P);
             until (jcEndOfJsonFieldNotName in JsonSet[P^]) or // #0 , ] } { [ #10 #
                   (PCardinal(P)^ = $202f2f20); // detect ' // xx' not 'http://xx'
-          if P^ = #0 then
-             exit; // unquoted values should not appear stand-alone
+          if (P^ = #0) and
+             ((StackCount = 0) or
+              (State = stObjectName)) then
+            exit; // only a value within an object or array may end the input
           ValueLen := P - Value;
           while Value[ValueLen - 1] <= ' ' do // trim right
             dec(ValueLen);
@@ -3842,12 +3851,14 @@ end;
 procedure TGetJsonField.GetJsonField;
 var
   P, D: PUtf8Char;
-  c1, c2: PtrUInt;
+  c1, c2, c3: PtrUInt;
   c: AnsiChar;
   {$ifdef CPUX86NOTPIC}
   tab: TJsonCharSet absolute JSON_CHARS; // not enough registers
+  hex: TAnsiCharToByte absolute ConvertHexToBin;
   {$else}
   tab: PJsonCharSet;
+  hex: PAnsiCharToByte;
   {$endif CPUX86NOTPIC}
 label
   ident, ident2;
@@ -3867,6 +3878,7 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
   end;
   {$ifndef CPUX86NOTPIC}
   tab := @JSON_CHARS;
+  hex := @ConvertHexToBin;
   {$endif CPUX86NOTPIC}
   case JSON_TOKENS[P^] of
     jtFirstDigit: // '-', '0'..'9'
@@ -3899,8 +3911,10 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
         inc(P);
         Value := P; // points to the unescaped JSON string
         WasString := true;
-        while not (jcJsonStringMarker in tab[P^]) do // #0 " \
-          inc(P); // very fast parsing of most UTF-8 chars within "string"
+        if not (jcJsonStringMarker in tab[P^]) then // #0 " \
+          repeat
+            inc(P); // very fast parsing of most UTF-8 chars within "string"
+          until jcJsonStringMarker in tab[P^];
         D := P;
         if P^ <> '"' then
         repeat
@@ -3932,10 +3946,21 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
             exit; // avoid \#0 potential buffer overflow issue or control char
           // JSON_UNESCAPE_UTF16: decode '\u0123' UTF-16 into UTF-8
           // (inlined JsonUnicodeEscapeToUtf8() to optimize GetJsonField)
-          c1 := (ConvertHexToBin[P[1]] shl 12) or
-                (ConvertHexToBin[P[2]] shl 8) or
-                (ConvertHexToBin[P[3]] shl 4) or
-                 ConvertHexToBin[P[4]]; // optimistic conversion (no check)
+          c1 := hex[P[1]];
+          if c1 > 15 then
+            exit;
+          c2 := hex[P[2]];
+          if c2 > 15 then
+            exit;
+          c1 := (c1 shl 12) or (c2 shl 8);
+          c2 := hex[P[3]];
+          if c2 > 15 then
+            exit;
+          c1 := c1 or (c2 shl 4);
+          c2 := hex[P[4]];
+          if c2 > 15 then
+            exit;
+          c1 := c1 or c2;
           inc(P, 5);
           if c1 <= $7f then
             if c1 <> 0 then
@@ -3962,21 +3987,36 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
           end
           else
           begin
-            if cardinal(PWord(P)^) = JSON_UHEX then
+            if P^ = #0 then
+              exit;
+            if cardinal(PWord(P)^) = JSON_UHEX then // 2nd UTF-16 surrogate
             begin
-              c2 := (ConvertHexToBin[P[2]] shl 12) or // 2nd UTF-16 surrogate
-                    (ConvertHexToBin[P[3]] shl 8) or
-                    (ConvertHexToBin[P[4]] shl 4) or
-                     ConvertHexToBin[P[5]];
-              if c1 <= UTF16_HISURROGATE_MAX then // inlined Utf16SurrogateToUtf8()
-                c1 := ((c1 - UTF16_SURROGATE_OFFSET) shl 10) or
-                      (c2 xor UTF16_LOSURROGATE_MIN)
-              else
-                c1 := ((c2 - UTF16_SURROGATE_OFFSET) shl 10) or
-                      (c1 xor UTF16_LOSURROGATE_MIN);
-              if (c1 >= UTF16_SURROGATE_MIN) and
-                 (c1 <= UTF16_SURROGATE_MAX) then // in U+10000 to U+10FFFF range
+              c2 := hex[P[2]];
+              if c2 > 15 then
+                exit;
+              c3 := hex[P[3]];
+              if c3 > 15 then
+                exit;
+              c2 := (c2 shl 12) or (c3 shl 8);
+              c3 := hex[P[4]];
+              if c3 > 15 then
+                exit;
+              c2 := c2 or (c3 shl 4);
+              c3 := hex[P[5]];
+              if c3 > 15 then
+                exit;
+              c2 := c2 or c3;
+              if (c2 >= UTF16_HISURROGATE_MIN) and
+                 (c2 <= UTF16_LOSURROGATE_MAX) and
+                 ((c1 <= UTF16_HISURROGATE_MAX) <>
+                  (c2 <= UTF16_HISURROGATE_MAX)) then
               begin
+                if c1 <= UTF16_HISURROGATE_MAX then
+                  c1 := ((c1 - UTF16_SURROGATE_OFFSET) shl 10) or
+                        (c2 xor UTF16_LOSURROGATE_MIN)
+                else
+                  c1 := ((c2 - UTF16_SURROGATE_OFFSET) shl 10) or
+                        (c1 xor UTF16_LOSURROGATE_MIN);
                 PCardinal(D)^ := (c1 shr 18) or (((c1 shr 12) and $3f) shl 8) or
                   (((c1 shr 6) and $3f) shl 16) or ((c1 and $3f) shl 24) or UTF8_10FF;
                 inc(D, 4);
@@ -3984,8 +4024,7 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
                 continue;
               end;
             end;
-            inc(P);
-            D^ := '?'; // unexpected surrogate without its pair or invalid range
+            D^ := '?'; // unpaired surrogate: do not consume the next char
             inc(D);
           end;
         until false;
@@ -5312,8 +5351,13 @@ end;
 
 function JsonNormalizeFromFile(const FileName: TFileName;
   Format: TTextWriterJsonFormat): RawUtf8;
+var
+  json: RawUtf8;
 begin
-  JsonBufferReformat(pointer(RawUtf8FromFile(FileName)), result, Format);
+  json := RawUtf8FromFile(FileName);
+  if (StrLen(pointer(json)) <> length(json)) or
+     not JsonBufferReformat(pointer(json), result, Format) then
+    result := '';
 end;
 
 function JsonBufferReformatToFile(P: PUtf8Char; const Dest: TFileName;
@@ -7157,16 +7201,15 @@ begin
   end
   else
     start := nil;
-  result := parser.Reformat(Json);
-  if start = nil then // no manual ending } of HJson implicit object
-    exit;
-  result := result and
-            (parser.StackCount = 1);
+  result := parser.Reformat(Json) and
+            (parser.StackCount = ord(start <> nil));
   if not result then
   begin
     fHumanReadableLevel := level;
-    exit; // do not close an incomplete or already-closed implicit object
+    exit; // incomplete or already-closed document
   end;
+  if start = nil then
+    exit; // no implicit object to close
   if (jrfTrailingComma in parser.Fmt) and
      not (parser.State in [stObjectNameFirst, stValueFirst]) then
     AddDirect(',');
@@ -7913,14 +7956,13 @@ procedure TJsonParserContext.ParseEndOfObject;
 var
   P: PUtf8Char;
 begin
-  if Valid then
-  begin
-    P := Json;
-    if P^ <> #0 then
-      P := mormot.core.json.ParseEndOfObject(P, Get.EndOfObject);
-    Json := P;
-    Valid := P <> nil;
-  end;
+  if not Valid then
+    exit;
+  P := Json;
+  if P^ <> #0 then
+    P := mormot.core.json.ParseEndOfObject(P, Get.EndOfObject);
+  Json := P;
+  Valid := P <> nil;
 end;
 
 function TJsonParserContext.ParseNull: boolean;

@@ -71,17 +71,32 @@ type
   );
 
   /// low-level flags used by the state machine about one TPollAsyncConnection
-  // - fWasActive is set by TAsyncConnections.IdleEverySecond to purge rd/wr
-  // unused buffers, to avoid calling GetTickCount64 for every activity
+  // - fWasActive is set by TryLock and consumed by IdleEverySecond to purge
+  // unused rd/wr buffers without calling GetTickCount64 for every activity
   // - fClosed is set by OnClose virtual method
-  // - fFirstRead is set once TPollAsyncSockets.OnFirstRead is called
+  // - fFirstRead is set once OnFirstRead is called, or after an outbound connect
   // - fSubRead/fSubWrite flags are set when Subscribe() has been called
   // - fRegistered indicates that the connection is owned by TAsyncConnections,
   // but does not indicate socket subscription or pending processing
   // - fReadPending states that there is a pending event for this connection
   // - fMemClean is set after TPollAsyncConnection.ReleaseMemoryOnIdle success
-  // - note: better keep it to 8 items to fit in a byte (faster access)
-  TPollAsyncConnectionFlags = set of (
+  // - fWriteWait is set before initiating an outbound non-blocking connect
+  // - fFromGC identifies a recycled instance
+  // - fInGC prevents duplicate insertion into the delayed GC queue
+  // - fSeparateWLock enables independent receive/send locking (WebSockets)
+  // - fProcessing owns one unit of the HTTP server's fCurrentProcess count
+  // - fRelayUnlock route unlock through relay wake handling until recycle
+  // - fRelayWriting marks that destination fWr holds this relay slot
+  // - fRelayActive dispatches readiness to the attached paired-work owner
+  // - fHttpExchange selects HTTP-aware paired work instead of raw TCP relay
+  // - fHttpReadOnce preserves one-shot read interest after an HTTP exchange
+  // - fRelayAttached owns protocol output, independently of unlock bookkeeping
+  // - fHttpReadArmed owns one ordinary HTTP read notification after an exchange
+  // - fHttpResumeRead records consumed readiness deferred by lock contention
+  // - fHttpResumeOnUnlock and fHttpResumeQueued publish buffered input work
+  // - fRelayDial identifies the outbound relay dial connection class
+  // - all flags share an aligned cardinal; keep the number of items <= 32
+  TPollAsyncConnectionFlag = (
     fWasActive,
     fClosed,
     fFirstRead,
@@ -91,8 +106,27 @@ type
     {$endif USE_WINIOCP}
     fRegistered,
     fReadPending,
-    fMemClean
-  );
+    fMemClean,
+    fWriteWait,
+    fFromGC,
+    fInGC,
+    fSeparateWLock,
+    fProcessing,
+    fRelayUnlock,
+    fRelayWriting,
+    fRelayActive,
+    fRelayDial,
+    fHttpExchange,
+    fHttpReadOnce,
+    fHttpProbe,
+    fHttpParsing,
+    fRelayAttached,
+    fHttpReadArmed,
+    fHttpResumeRead,
+    fHttpResumeOnUnlock,
+    fHttpResumeQueued);
+  TPollAsyncConnectionFlags = set of TPollAsyncConnectionFlag;
+  PPollAsyncConnectionFlags = ^TPollAsyncConnectionFlags;
 
   /// abstract parent to store information about one TPollAsyncSockets connection
   TPollAsyncConnection = class(TSynPersistent)
@@ -103,18 +137,16 @@ type
     /// the associated 32-bit sequence number
     // - equals 0 after TPollAsyncSockets.Stop
     fHandle: TConnectionAsyncHandle;
-    /// low-level 8-bit flags used by the state machine about this connection
-    fFlags: TPollAsyncConnectionFlags;
-    /// internal 8-bit flags e.g. for fRW[] or IOCP or AddGC()
-    fInternalFlags: set of (
-      ifWriteWait, ifFromGC, ifInGC, ifSeparateWLock, ifProcessing);
+    // all state flags as 32-bit CAS: never write directly except before publication
+    fFlags: cardinal;
+  protected
     /// the current (reusable) receiving data buffer of this connection
     fRd: TRawByteStringBuffer;
     /// the current (reusable) sending data buffer of this connection
     fWr: TRawByteStringBuffer;
     /// re-entrant TryLock/Unlock R/W thread acquisition
     // - by default, a single lock is used for all connection access, but
-    // ifSeparateWLock may be set to separate Recv() and Send()
+    // fSeparateWLock may be set to separate Recv() and Send()
     fRWSafe: array[0..1] of TMultiLightLock;
     /// low-level TLS context
     fSecure: INetTls;
@@ -127,6 +159,25 @@ type
     fIocpSub: PWinIocpSubscription; // from the main fIocpRecvSend IOCP queue
     function IocpPrepareNextWrite(queue: TWinIocp): boolean;
     {$endif USE_WINIOCP}
+    /// read one flag from the atomic state word, using CAS when necessary
+    function HasFlag(const aFlag: TPollAsyncConnectionFlag): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// check if any of the supplied flags is set in one state snapshot
+    // - follows HasFlag() ordering for flags that need a CAS on ARM
+    function HasAnyFlag(const aFlags: TPollAsyncConnectionFlags): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// fast read one flag from the atomic state word (optimistic no CAS on ARM)
+    function HasFlagFast(const aFlag: TPollAsyncConnectionFlag): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// atomically set a flag, returning whether it was already set
+    function SetFlag(aFlag: TPollAsyncConnectionFlag): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// atomically clear a flag, returning whether it was previously set
+    function ClearFlag(aFlag: TPollAsyncConnectionFlag): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// clear activity and memory-clean flags only if activity was set
+    // - both returned booleans are from the same atomic snapshot
+    function ConsumeActivity(out aMemClean: boolean): boolean;
     /// called when the instance is connected to a poll, after Create or Recycle
     // - i.e. at the end of TAsyncConnections.ConnectionNew(), when Handle is set
     // - overriding this method is cheaper than its plain Create constructor
@@ -232,9 +283,11 @@ type
   // - paoWritePollOnly will delay TPollAsyncSockets.Write() sending to the
   // poll/epoll/iocp subscription pool
   // - paoWriteNoLoop will disable socket send() loop until short-write occurs
+  // - paoRelayWork enables the wake channel needed by queued relay work
   TPollAsyncSocketsOptions = set of (
     paoWritePollOnly,
-    paoWriteNoLoop
+    paoWriteNoLoop,
+    paoRelayWork
   );
 
   /// callback prototype for TPollAsyncSockets.OnStart events
@@ -300,8 +353,22 @@ type
     {$ifndef USE_WINIOCP}
     procedure ClosePendingRead;
     {$endif USE_WINIOCP}
+    // change read interest without removing the connection or its socket
+    // - relay callers serialize with Stop and consume any outstanding readiness
+    // before changing mode; IOCP grants one zero-byte receive per post:
+    // pausing means leaving the completed receive unposted
+    function SetReadInterest(const caller: ShortString;
+      connection: TPollAsyncConnection; mode: TPollSocketsSubscribeMode): boolean;
     function SubscribeConnection(const caller: ShortString;
       connection: TPollAsyncConnection; sub: TPollSocketEvent): boolean;
+    // start a non-blocking connect on a new, registered and non-blocking socket
+    // - initialize all protocol state before calling: AfterWrite may be called
+    // as soon as the connection is published to the poller
+    // - on failure, the caller should abort the connection
+    function StartConnect(connection: TPollAsyncConnection;
+      var addr: TNetAddr): TNetResult;
+    // called once from AfterWrite after StartConnect signaled completion
+    function FinishConnect(connection: TPollAsyncConnection): boolean;
     procedure CloseConnection(var connection: TPollAsyncConnection;
       const caller: ShortString); // set connection:=nil and close+GC
     function RawWrite(connection: TPollAsyncConnection;
@@ -421,6 +488,12 @@ type
 
   {$M-}
 
+{$ifndef CPUINTEL}
+const // should be defined in public section for proper inlining on Delphi
+  ASYNC_CAS_FLAGS = [fRegistered, fInGC, fWriteWait, fClosed
+    {$ifndef USE_WINIOCP} , fSubRead, fSubWrite {$endif USE_WINIOCP}];
+{$endif CPUINTEL}
+
 function ToText(so: TPollAsyncSocketOnReadWrite): PShortString; overload;
 
 
@@ -430,11 +503,117 @@ type
   /// exception associated with TAsyncConnection / TAsyncConnections process
   EAsyncConnections = class(ESynException);
 
+  TAsyncConnection = class;
   TAsyncConnections = class;
 
   /// 32-bit type used to store GetTickCount64 div 1000 values
   // - as used e.g. by TAsyncConnection.fLastOperation
   TAsyncConnectionSec = type cardinal;
+
+  /// the two independent byte flows of one transport relay
+  TAsyncRelayDirection = (
+    ardForward,
+    ardReverse);
+
+  /// state of a single bounded payload slot, including its directional EOF
+  TAsyncRelaySlotState = (
+    arsEmpty,
+    arsReading,
+    arsReady,
+    arsWriting,
+    arsEof,
+    arsFinishing,
+    arsFinished);
+
+  /// internal state of one direction of TAsyncConnectionRelay
+  TAsyncRelaySlot = record
+    Data: TRawByteStringBuffer;
+    Offset: integer;
+    State: TAsyncRelaySlotState;
+  end;
+
+  /// coalesced relay actions, scheduled on the existing writer
+  TAsyncRelayWork = set of (arwForwardRead, arwReverseRead,
+    arwForwardWrite, arwReverseWrite, arwForwardArm, arwReverseArm, arwClose);
+
+  /// bounded payload ownership for two connected asynchronous endpoints
+  // - no socket or connection pointer is owned here: the caller must keep both
+  // the relay and the relevant endpoint alive throughout each borrowed span
+  // - all transitions are protected by a short pair lock; no I/O, callback or
+  // endpoint locking is done under this lock
+  // - one immutable segment per direction: never receive into a pending send
+  // - queue/attachment ownership is tracked by an explicit reference count
+  // - connection attachment and actual I/O remain separate
+  TAsyncConnectionRelay = class
+  protected
+    fSafe: TLightLock;
+    fRefCount: integer; // creator, queued work and attached endpoints own refs
+    fSlot: array[TAsyncRelayDirection] of TAsyncRelaySlot;
+    // immutable after attachment; resolve through the owner's registry
+    fEndpoint: array[TAsyncRelayDirection] of TConnectionAsyncHandle;
+    fWorkOwner: TAsyncConnections;    // identity only, not a retained owner
+    fWorkNext: TAsyncConnectionRelay; // linked list of pending relay actions
+    fWork: TAsyncRelayWork;           // 8-bit
+    fWorkQueued: boolean;             // 8-bit
+    fAborted: boolean;                // 8-bit
+    procedure Retain;
+    procedure Release;
+    // called by the existing writer, without pair or registry locks
+    // - bounded and non-blocking; must not call owner.Shutdown()
+    procedure ProcessWork(aOwner: TAsyncConnections;
+      aWork: TAsyncRelayWork); virtual;
+    procedure SendPending(aOwner: TAsyncConnections;
+      aDirection: TAsyncRelayDirection);
+    function SendDrained(aConnection: TAsyncConnection): boolean;
+    // notify the pair before retiring its endpoint reference
+    function EndpointClosed(aConnection: TAsyncConnection): boolean; virtual;
+    procedure ReceivePending(aOwner: TAsyncConnections;
+      aDirection: TAsyncRelayDirection; aReadReady: boolean);
+    procedure CloseEndpoints(aOwner: TAsyncConnections);
+    // reserve the empty slot before arming/performing a real receive
+    // - result=0 means no credit; a nonzero result owns a writable span
+    // - match every successful claim with ReadEnd, even after Abort
+    function ReadBegin(aDirection: TAsyncRelayDirection;
+      out aData: pointer): integer;
+    // aCount is the actual Recv() count, including -1 on socket error
+    // - only nrClosed with aCount=0 means orderly EOF (not RST)
+    procedure ReadEnd(aDirection: TAsyncRelayDirection;
+      aResult: TNetResult; aCount: integer);
+    // claim the unsent suffix; keep it unchanged until WriteEnd
+    function WriteBegin(aDirection: TAsyncRelayDirection;
+      out aData: pointer): integer;
+    // aSent is the non-negative count actually accepted, not the requested
+    // length; nrRetry may also report progress made by RawWrite()
+    procedure WriteEnd(aDirection: TAsyncRelayDirection;
+      aResult: TNetResult; aSent: integer);
+    // claim a send-side shutdown after all payload was accepted
+    function FinBegin(aDirection: TAsyncRelayDirection): boolean;
+    procedure FinEnd(aDirection: TAsyncRelayDirection; aResult: TNetResult);
+    // copy a prefix of bytes already read by the protocol into one slot
+    // - caller owns the source span and advances it by the returned byte count
+    // - zero means nothing was consumed; drain the slot before retrying
+    // - hand off all buffered input before enabling further socket reads
+    function ReadBuffered(aDirection: TAsyncRelayDirection; aData: pointer;
+      aCount: PtrInt): integer;
+    // perform one non-blocking connection I/O operation using the slot
+    // - caller keeps the connection and relay alive and holds its endpoint lock
+    // - false means no operation claimed; aResult is then nrRetry
+    function ReadSocket(aDirection: TAsyncRelayDirection; aConnection: TAsyncConnection;
+      out aResult: TNetResult; out aRead: integer): boolean;
+    // aLimit caps one send; a positive aSent is actual accepted bytes
+    // - a drained EOF is forwarded by ShutdownSend, with aSent = 0
+    function WriteSocket(aDirection: TAsyncRelayDirection; aConnection: TAsyncConnection;
+      aLimit: integer; out aResult: TNetResult; out aSent: integer): boolean;
+    // no new operation may be claimed, but outstanding borrows stay valid
+    procedure Abort;
+    function Aborted: boolean;
+    // true when both FINs were sent, or Abort and all borrows acknowledged
+    // - the owner must still retire its endpoint and queued-work references
+    function CanRelease: boolean;
+  public
+    /// allocate exactly two fixed-capacity slots, only for an active relay
+    constructor Create;
+  end;
 
   /// abstract class to store one TAsyncConnections connection
   // - may implement e.g. WebSockets frames, or IoT binary protocol
@@ -448,6 +627,25 @@ type
     fRemoteIP4: cardinal; // may contain cLocalhost32 = 127.0.0.1
     fRemoteIP: RawUtf8;   // follow RemoteIPLocalHostAsVoidInServers
     fOwner: TAsyncConnections;
+    fRelay: TAsyncConnectionRelay; // retained, guarded by fOwner.fRelayWorkSafe
+    fRelayOnUnlock: TAsyncRelayWork; // guarded by the same lock
+    // called during owner-controlled setup with both endpoint locks held
+    // - both endpoints must be live, tracked plain TCP connections
+    // - this only binds lifetime; dispatch must be installed before takeover
+    function AttachRelay(aPeer: TAsyncConnection): boolean;
+    // start a relay on two connected sockets registered with ConnectionNew
+    // but not yet passed to Start or otherwise published to the socket polls
+    // - caller holds both endpoint locks and owns initial socket setup
+    // - aPeerDialed permits the connect subscription from FinishConnect
+    function StartRelay(aPeer: TAsyncConnection;
+      aPeerDialed: boolean = false): boolean;
+    function QueueRelayRead(events: TPollSocketEvents): boolean;
+    function QueueRelayClose: boolean;
+    // caller releases the returned reference after using it
+    function AcquireRelay: TAsyncConnectionRelay;
+    procedure DetachRelay(NotifyPair: boolean = true);
+    procedure UnlockRelay;
+    procedure DeferHttpRead(events: TPollSocketEvents);
     // called after TAsyncConnections.GetLastOperationIdleSeconds of no activity
     // - Sender.Write() could be used to send e.g. a hearbeat frame
     // - should finish quickly and be non-blocking
@@ -457,6 +655,8 @@ type
     /// initialize this instance
     constructor Create(aOwner: TAsyncConnections;
       const aRemoteIP: TNetAddr); reintroduce; virtual;
+    /// finalize this instance
+    destructor Destroy; override;
     /// reuse this instance for a new incoming connection
     procedure Recycle(const aRemoteIP: TNetAddr); virtual;
     /// read-only access to the associated connections list
@@ -482,19 +682,28 @@ type
     function GetTotal: integer;
       {$ifdef HASINLINE} inline; {$endif}
     procedure RegisterConnection(connection: TPollAsyncConnection); override;
+    function SubscribeClientRead(connection: TPollAsyncConnection): boolean;
     // just log the error, and close connection if acoOnErrorContinue is not set
     function OnError(connection: TPollAsyncConnection;
       events: TPollSocketEvents): boolean; override;
     procedure OnClosed(connection: TPollAsyncConnection); override;
-    // caller (OnRead/AsyncResponse) owns closing on failure
-    function WriteNoClose(connection: TPollAsyncConnection;
-      data: pointer; datalen: integer; timeout: integer): boolean;
   public
+    /// overriden method to call DetachRelay when needed
+    function Stop(connection: TPollAsyncConnection;
+      const caller: ShortString): boolean; override;
     /// add some data to the asynchronous output buffer of a given connection
     // - this overriden method will also log the write operation if needed
     // - can be executed from an TAsyncConnection.OnRead method
     function Write(connection: TPollAsyncConnection;
       data: pointer; datalen: integer; timeout: integer = 5000): boolean; override;
+    /// add some data to the asynchronous output buffer of a given connection
+    // - won't close the connection on failure, unlike Write(): the caller owns
+    // closing, e.g. from the OnRead method of another connection
+    // - acquires the connection write lock, and may call AfterWrite() within
+    // this lock if all data could be sent immediately
+    // - returns true if the data was sent or queued
+    function WriteNoClose(connection: TPollAsyncConnection;
+      data: pointer; datalen: integer; timeout: integer): boolean;
   published
     /// how many connections have been handled by the poll, from the beginning
     property Total: integer
@@ -539,7 +748,7 @@ type
     destructor Destroy; override;
     /// a TObject instance which will be owned by this thread once assigned
     // - Destroy will delete it when needed
-    // - could be used to maintain some thread-speficic resource, e.g. a raw 
+    // - could be used to maintain some thread-speficic resource, e.g. a raw
     // DB connection or a (set of) COM object(s)
     property CustomObject: TObject
       read fCustomObject write fCustomObject;
@@ -558,6 +767,7 @@ type
   // unless acoOnErrorContinue is defined
   // - acoNoLogRead and acoNoLogWrite could reduce the log verbosity
   // - acoVerboseLog will log transmitted frames content, for debugging purposes
+  // - acoRelayWork enables queued relay actions on the existing writer
   // - acoWritePollOnly and acoWriteNoLoop will be translated into
   // paoWritePollOnly/paoWriteNoLoop raw async TPollAsyncSockets options
   // - acoDebugReadWriteLog would make low-level send/receive logging
@@ -591,7 +801,8 @@ type
     acoThreadSmooting,
     acoWriteNoLoop,
     acoIocpWriteDirect,
-    acoCreateSuspended
+    acoCreateSuspended,
+    acoRelayWork
   );
 
   /// dynamic array of TAsyncConnectionsThread instances
@@ -613,6 +824,13 @@ type
     fSockets: TAsyncConnectionsSockets;
     fThreads: TAsyncConnectionsThreads;
     fConnectionLock: TRWLock;  // write lock/block only on connection add/remove
+    fRelayWorkSafe: TLightLock;
+    fRelayWorkHead, fRelayWorkTail: TAsyncConnectionRelay;
+    fRelayWorkClosed: boolean;
+    // finite HTTP continuation queue: handles, not borrowed connection pointers
+    // - guarded by fRelayWorkSafe; allocated only after a finite exchange
+    fHttpResumeQueue: TConnectionAsyncHandleDynArray;
+    fHttpResumeIndex, fHttpResumeCount: integer;
     fConnectionCount: integer; // only subscribed - not just after accept()
     fConnectionHigh: integer;
     fWakeupSafe: TLightLock;   // protect ThreadPollingWakeupLocked
@@ -649,7 +867,8 @@ type
       Address, Port: RawUtf8; // the remote server to connect to
     end;
     function AllThreadsStarted: boolean; virtual;
-    procedure AddGC(aConnection: TPollAsyncConnection; const aContext: ShortString);
+    procedure AddGC(aConnection: TPollAsyncConnection; const aContext: ShortString;
+      aUnregister: boolean = false);
     procedure DoGC;
     procedure FreeGC(var conn: TPollAsyncConnections);
     function ConnectionCreate(aSocket: TNetSocket; const aRemoteIp: TNetAddr;
@@ -666,6 +885,22 @@ type
     procedure DoLog(Level: TSynLogLevel; TextFmt: PUtf8Char;
       const TextArgs: array of const; Instance: TObject);
     procedure ProcessIdleTix(Sender: TObject; NowTix: Int64); virtual;
+    // caller owns a relay reference; queued work acquires its own reference
+    function QueueRelayWork(relay: TAsyncConnectionRelay;
+      work: TAsyncRelayWork): boolean;
+    // resolve a live endpoint and try its execution lock once
+    // - nil with deferred=true means its unlock will publish work again
+    // - non-nil result must be released with UnLock(false)
+    function TryLockRelayEndpoint(relay: TAsyncConnectionRelay;
+      endpoint: TAsyncRelayDirection; work: TAsyncRelayWork;
+      out deferred: boolean): TAsyncConnection;
+    function WakeupRelayWork: boolean;
+    procedure ProcessRelayWork(run: boolean = true);
+    procedure StopRelayWork;
+    // caller owns fRelayWorkSafe; wake only after releasing this lock
+    function QueueHttpResumeLocked(c: TAsyncConnection): boolean;
+    procedure WakeupHttpResume;
+    function ProcessHttpResume(Sender: TSynThread): boolean;
     function ProcessClientStart(Sender: TPollAsyncConnection): boolean;
     procedure IdleEverySecond; virtual;
     {$ifndef USE_WINIOCP}
@@ -717,7 +952,7 @@ type
     // - will also thread-safely attempt to acquire one of the connection's lock
     // - returns nil if the handle was not found and acquired within WaitTimeoutMS
     function ConnectionFindAndWaitLock(Handle: TConnectionAsyncHandle;
-      LockWriter: boolean; WaitTimeoutMS: cardinal): pointer;
+      LockWriter: boolean = false; WaitTimeoutMS: cardinal = 0): pointer;
     /// low-level access to a connection instance, from its handle
     // - use efficient O(log(n)) binary search, since handles are increasing
     // - caller should have called Lock before this method is done
@@ -743,9 +978,27 @@ type
     // - could be executed e.g. from a TAsyncConnection.OnRead method
     function WriteString(connection: TAsyncConnection; const data: RawByteString;
       timeout: integer = 5000): boolean;
+    /// start a relay from two connected plain TCP sockets owned by the caller
+    // - sockets must not be registered with any poller
+    // - validation failures leave them with the caller; once accepted both
+    // arguments are nil and this method owns cleanup, including on failure
+    // - use on a running relay-enabled owner, serialized with owner shutdown
+    // - can copy up to ASYNC_RELAY_SLOT_SIZE bytes from aFrontData before returning
+    function StartTcpRelay(var aFront, aBack: TNetSocket;
+      aFrontData: pointer = nil; aFrontLen: PtrInt = 0): TNetResult;
+    /// dial a resolved TCP address, then relay it to an unregistered frontend
+    // - nrOk means the non-blocking dial was initiated
+    // - validation failures leave aFront with the caller; once accepted
+    // aFront is nil, and the owner closes it if dialing or attachment fails
+    // - use on a running relay-enabled owner, serialized with owner shutdown
+    function DialTcpRelay(var aFront: TNetSocket;
+      const aUpstream: TNetAddr): TNetResult;
     /// low-level method to connect a client to this server
     // - is called e.g. from fThreadClients
     function ThreadClientsConnect: TAsyncConnection;
+    /// low-level method to check the current GC #2 state (mostly for testing)
+    // - true if at least one HTTP connection is available for recycling
+    function GC2Ready(EndTix: cardinal = 0): boolean;
     /// log some binary data with proper escape as sllTrace
     // - can be executed e.g. from an TAsyncConnection.OnRead method as such:
     // $ if acoVerboseLog in fOwner.Options then
@@ -827,11 +1080,14 @@ type
     fServer: TCrtSocket; // for proper complex binding (including TLS)
     fMaxPending: integer;
     fMaxConnections: integer;
+    fTlsHandshakeCount: integer;
+    fTlsHandshakeLimit: integer;
     fAccepted: Int64;
     fExecuteState: THttpServerExecuteState;
     fExecuteAcceptOnly: boolean; // W in other thread (POSIX THttpAsyncServer)
     fExecuteMessage: RawUtf8;
     fSockPort: RawUtf8;
+    fRelayUpstream: TNetAddr; // immutable after construction
     fBanned: THttpAcceptBan; // for hsoBan40xIP or BlackList
     procedure OnFirstReadDoTls(Sender: TPollAsyncConnection);
     procedure SetExecuteState(State: THttpServerExecuteState); virtual;
@@ -852,6 +1108,12 @@ type
       aConnectionClass: TAsyncConnectionClass; const ProcessName: RawUtf8;
       aLog: TSynLogClass; aOptions: TAsyncConnectionsOptions;
       aThreadPoolCount: integer); reintroduce; virtual;
+    /// listen for plain TCP and asynchronously relay to a resolved TCP address
+    // - call WaitStarted() before reading Server.Port or connecting clients
+    // - each accepted socket is relayed with DialTcpRelay before protocol reads
+    constructor CreateRelay(const aPort: RawUtf8; const aUpstream: TNetAddr;
+      const aProcessName: RawUtf8 = 'tcp-relay'; aLog: TSynLogClass = nil;
+      aThreadPoolCount: integer = 1);
     /// to be called just after Create to wait for Execute to Bind
     // - will raise an exception on timeout, or if the binding failed
     // - needed only for raw protocol implementation: THttpServerGeneric will
@@ -911,6 +1173,9 @@ type
 
 
 const
+  /// maximum payload borrowed by one direction of a raw TCP relay (32 KB)
+  ASYNC_RELAY_SLOT_SIZE = 32 shl 10;
+
   /// the TAsyncConnectionsOptions for THttpAsyncServer running on production
   // - with low verbosity of the logs - similar to a plain THttpServer
   ASYNC_OPTION_PROD = [
@@ -939,6 +1204,8 @@ type
   THttpAsyncClientConnection = class;
   THttpAsyncServer = class;
   THttpAsyncConnections = class;
+  THttpAsyncServerConnection = class;
+  THttpAsyncExchange = class;
 
   /// abstract HTTP server or client connection to our non-blocking THttpAsyncServer
   THttpAsyncConnection = class(TAsyncConnection)
@@ -987,28 +1254,49 @@ type
   protected
     fOnStateChanged: TOnHttpClientAsync;
     fResponseStatus: integer;
-    fOnStateChange: TOnHttpClientStates;
+    fOnStateChange: TOnHttpClientStates; // 8-bit
+    fTerminal: boolean;     // hcsFinished or hcsFailed, even if not subscribed
+    fStartFailed: boolean;  // hcsFailed reported inline by StartRequest
+    fProxyHeaders: boolean; // already filtered end-to-end request headers
     fTls: TNetTlsContext;
     fSecureHost: RawUtf8;
+    fRequestBody: RawByteString;
     fSender: TObject;
     procedure AfterCreate; override;
+    procedure OnClose; override;
     procedure BeforeDestroy; override;
     function OnRead: TPollAsyncSocketOnReadWrite; override;
     function AfterWrite: TPollAsyncSocketOnReadWrite; override;
-    function NotifyStateChange(state: TOnHttpClientState): TPollAsyncSocketOnReadWrite;
+    function NotifyStateChange(state: TOnHttpClientState;
+      aStartFailed: boolean = false): TPollAsyncSocketOnReadWrite;
       {$ifdef HASINLINE} inline; {$endif}
   public
+    /// access the request/response parser from within a state callback
+    property Http: THttpRequestContext
+      read fHttp;
     /// access to the associated progress event callback
     property OnStateChanged: TOnHttpClientAsync
       read fOnStateChanged;
     /// server response HTTP status code (e.g. 200)
     property ResponseStatus: integer
       read fResponseStatus;
+    /// true for hcsFailed reported inline during StartRequest setup
+    // - the caller should handle the returned TNetResult, not complete an
+    // asynchronous response from within this callback
+    property StartFailed: boolean
+      read fStartFailed;
     /// associated TLS options and informations
     property Tls: TNetTlsContext
       read fTls write fTls;
   end;
   PHttpAsyncClientConnection = ^THttpAsyncClientConnection;
+
+  /// result of trying to append a chunk to an asynchronous HTTP response
+  THttpAsyncChunkResult = (
+    acrClosed,       // no matching open response
+    acrAccepted,     // sent or queued: caller may release its data
+    acrBackpressure, // not queued: retry later (busy or output queue full)
+    acrInvalid);     // invalid pointer or length
 
   /// handle one HTTP server connection to our non-blocking THttpAsyncServer
   THttpAsyncServerConnection = class(THttpAsyncConnection)
@@ -1031,11 +1319,17 @@ type
     procedure BeforeProcessRead; override;
     // redirect to fHttp.ProcessRead()
     function OnRead: TPollAsyncSocketOnReadWrite; override;
+    function ProcessHttpInput: TPollAsyncSocketOnReadWrite;
+    // caller owns the endpoint lock, and no new ordinary read is pending
+    function ResumeHttpRead(Buffered: boolean; CheckTls: boolean = true): boolean;
+    function ProcessHttpResume(Sender: TSynThread): boolean;
+    function DoEarlyRequest: integer;
+    function PrepareExchange: boolean;
     // redirect to fHttp.ProcessWrite()
     function AfterWrite: TPollAsyncSocketOnReadWrite; override;
     // DoRequest gathered all output in fWr buffer to be sent at once
     function FlushPipelinedWrite: TPollAsyncSocketOnReadWrite;
-    // handle ifProcessing flag
+    // handle fProcessing flag
     procedure OnClose; override;
     // quickly reject incorrect requests (payload/timeout/OnBeforeBody)
     function DoReject(status: integer; const ExtraHeader: RawUtf8 = '';
@@ -1046,8 +1340,14 @@ type
     function DoHeaders: TPollAsyncSocketOnReadWrite;
     function DoRequest: TPollAsyncSocketOnReadWrite;
     function DoResponse(res: TPollAsyncSocketOnReadWrite): TPollAsyncSocketOnReadWrite;
+    function WriteChunk(Data: pointer; Len: integer): boolean;
     procedure DoAfterResponse;
   public
+    /// verified TLS client leaf certificate in DER, or empty
+    function VerifiedClientCertificate: RawByteString;
+    /// access the parsed headers during the opt-in early request callback
+    property Http: THttpRequestContext
+      read fHttp;
     /// reuse this instance for a new incoming connection
     procedure Recycle(const aRemoteIP: TNetAddr); override;
     /// access to the internal two PtrUInt tags of this connection
@@ -1103,13 +1403,20 @@ type
     constructor Create(aOwner: TAsyncConnections;
       aConnectionTimeoutSec: integer); reintroduce;
     /// start an async connection to a remote HTTP server using a callback
+    // - aBody is retained until sent; supply aContentType for an empty entity
     // - the aOnStateChanged event will be called after each http.State change
+    // - aProxyHeaders (implicit for aExchange) accepts already validated headers:
+    //   no PurgeHeaders or default User-Agent
+    // - aHost overrides the generated HTTP authority (not the dial address/SNI)
     function StartRequest(aSender: TObject; var aUrl: TUri;
       const aMethod, aHeaders: RawUtf8; const aDestFileName: TFileName;
       aTls: PNetTlsContext = nil; const aOnStateChanged: TOnHttpClientAsync = nil;
       aConnection: PHttpAsyncClientConnection = nil;
       aOnStateChange: TOnHttpClientStates =
-        [low(TOnHttpClientState) .. high(TOnHttpClientState)]): TNetResult;
+        [low(TOnHttpClientState) .. high(TOnHttpClientState)];
+      const aBody: RawByteString = ''; const aContentType: RawUtf8 = '';
+      aExchange: THttpAsyncExchange = nil; aAddress: PNetAddr = nil;
+      aProxyHeaders: boolean = false; const aHost: RawUtf8 = ''): TNetResult;
     /// called to notify that the main process is about to finish
     procedure Shutdown;
     /// allow to customize the User-Agent used by each client connection
@@ -1134,13 +1441,17 @@ type
     fHttpDateNowUtcSafe: TLightLock;
     fExecuteEvent: TSynEvent;
     fClientSockets: THttpAsyncClientConnections; // allocated when needed
+    fOnEarlyRequest: TOnHttpServerRequest;       // only installed by a streaming consumer
     fHttpDateNowUtc: THttpDateNowUtc;            // set by IdleEverySecond
     function GetHttpQueueLength: cardinal; override;
     procedure SetHttpQueueLength(aValue: cardinal); override;
     function GetConnectionsActive: cardinal; override;
     function GetExecuteState: THttpServerExecuteState; override;
     function GetBanned: THttpAcceptBan; override;
+    function LockChunkConnection(Handle: TConnectionAsyncHandle;
+      State: THttpRequestState; out Conn: THttpAsyncServerConnection): THttpAsyncChunkResult;
     procedure AppendHttpDate(var Dest: TRawByteStringBuffer); override;
+    procedure AsyncHandleRetrieved(Request: THttpServerRequest); override;
     // the main thread will Send output packets in the background
     procedure DoExecute; override;
     {$ifdef OSWINDOWS}
@@ -1155,9 +1466,39 @@ type
     /// finalize the HTTP Server
     destructor Destroy; override;
     /// send an asynchronous response to the client, e.g. after slow DB process
+    // - may be called before Request() returned HTTP_ASYNCRESPONSE (once
+    // Ctxt.AsyncHandle was retrieved): will wait for it, but raise an
+    // EHttpAsyncConnections after 5 seconds
     procedure AsyncResponse(Handle: TConnectionAsyncHandle;
       const Content, ContentType: RawUtf8; Status: cardinal = HTTP_SUCCESS;
       const CustomHeaders: RawUtf8 = ''); override;
+    /// start a streamed response after Request() returned HTTP_ASYNCRESPONSE
+    // - call from a producer outside Request(), using the request's AsyncHandle
+    // - HTTP/1.1 uses chunked encoding; HTTP/1.0 uses connection close
+    // - the connection is always closed at the end; no automatic compression
+    // - acrBackpressure if busy or interim output is pending: retry later
+    // - acrClosed if not waiting for a response or sending failed
+    // - acrBackpressure if called before Request() returned HTTP_ASYNCRESPONSE
+    // (once Ctxt.AsyncHandle was retrieved): retry later
+    // - acrInvalid for an incompatible status, content type or CONNECT request
+    function AsyncResponseStart(Handle: TConnectionAsyncHandle;
+      Status: cardinal; const ContentType: RawUtf8;
+      const CustomHeaders: RawUtf8 = ''): THttpAsyncChunkResult;
+    /// send or queue one chunk without waiting for the client
+    // - acrBackpressure means nothing was queued: retry later with the same data
+    // - at most one frame may be pending, also safe with IOCP overlapped writes
+    // - chunks must be no larger than ASYNC_CHUNK_MAXPENDING - 16 bytes
+    // - use a single logical producer per response, or serialize its events
+    function AsyncResponseChunk(Handle: TConnectionAsyncHandle;
+      Data: pointer; Len: PtrInt): THttpAsyncChunkResult;
+    /// finish an open stream, or close immediately without the terminating chunk
+    // - acrAccepted if end/abort was accepted; acrBackpressure if busy
+    // - acrClosed if not streaming or sending failed
+    function AsyncResponseEnd(Handle: TConnectionAsyncHandle;
+      Aborted: boolean = false): THttpAsyncChunkResult;
+    /// number of bytes in the user-space output queue of an open stream
+    // - returns -1 if not streaming/closed, -2 if the connection lock is busy
+    function AsyncResponsePending(Handle: TConnectionAsyncHandle): PtrInt;
     /// access async connections to any remote HTTP server
     // - will reuse the threads pool and sockets polling of this instance
     function Clients: THttpAsyncClientConnections;
@@ -1165,6 +1506,12 @@ type
     // - is called once per second from the main thread of this server
     // - for internal use e.g. in mormot.net.proxy
     procedure IdleEverySecond; virtual;
+    /// opt-in header-time request claim; return 0 to use the usual HTTP path
+    // - set before serving; claiming an exchange also requires hsoRelayWork
+    // - HTTP_ASYNCRESPONSE means an exchange owns the connection, other nonzero
+    // values reject the request; this callback must never wait for the backend
+    property OnEarlyRequest: TOnHttpServerRequest
+      read fOnEarlyRequest write fOnEarlyRequest;
     /// the class used for each THttpServerRequest instances
     property RequestClass: THttpServerRequestClass
       read fRequestClass write fRequestClass;
@@ -1184,6 +1531,61 @@ type
       read fAsync;
   end;
 
+  /// meta-class of THttpAsyncServer type
+  THttpAsyncServerClass = class of THttpAsyncServer;
+
+
+  /// HTTP-aware, bounded, fixed-length exchange on two existing async endpoints
+  // - reuses the paired-work queue, endpoint lifetime and one slot per direction
+  // - never calls the raw relay read or FIN path; proxy policy is in a subclass
+  // - one fresh plain upstream per exchange; frontend TLS remains on its owner
+  THttpAsyncExchange = class(TAsyncConnectionRelay)
+  protected
+    fProgressSec, fTimeoutSec: cardinal; // guarded by fSafe after attachment
+    fRequestLength: Int64;
+    fSharedFlags: set of (fConnected, fBackendClosed, fTimedOut); // under fSafe
+    // writer-owned state after attachment: never mix with fSharedFlags
+    fFlags: set of (fRequestDone, fResponseDone, fFinalStarted, fCloseFront,
+      fChunkedResponse, fHttp10, fStopUpload, fFrontFinished, fBackFinished, fUpgraded);
+    fArmed: set of TAsyncRelayDirection;
+    fHead: RawUtf8;
+    fUpgrade: RawUtf8; // immutable after Start
+    fHeadOffset: PtrInt;
+    fStatus: integer;
+    procedure CheckIdle(nowsec: cardinal);
+    procedure Progress;
+    function BindEndpoint(c: TAsyncConnection;
+      d: TAsyncRelayDirection): boolean;
+    function EndpointClosed(aConnection: TAsyncConnection): boolean; override;
+    function ClientHeadersSent(c: THttpAsyncClientConnection): boolean;
+    function SlotEmpty(d: TAsyncRelayDirection): boolean;
+    function Arm(c: TAsyncConnection; d: TAsyncRelayDirection): boolean;
+    function ReadHeaders(c: THttpAsyncClientConnection; out Yielded: boolean): boolean;
+    function ReadBody(c: THttpAsyncConnection; d: TAsyncRelayDirection): boolean;
+    procedure MakeHead(Status: integer; Length: Int64; const Headers: RawUtf8;
+      Interim: boolean = false);
+    procedure GatewayError(Status: integer = HTTP_BADGATEWAY);
+    procedure PumpRead(d: TAsyncRelayDirection; ReadReady: boolean);
+    procedure PumpHead;
+    procedure FinishFront;
+    procedure CloseBackend;
+    procedure ProcessWork(aOwner: TAsyncConnections;
+      aWork: TAsyncRelayWork); override;
+    // policy callback: validate the upstream status and filter its headers
+    function ResponseHeaders(var Http: THttpRequestContext; out Status: integer;
+      out Headers: RawUtf8): boolean; virtual; abstract;
+  public
+    /// called only from the header-time callback with the frontend locked
+    // - Start retains references for the endpoints and queue; creator calls Free
+    // only through Release, via Start's finally block
+    function Start(Front: THttpAsyncServerConnection; var Url: TUri;
+      const Addr: TNetAddr; const Headers: RawUtf8;
+      const Upgrade: RawUtf8 = ''; const Host: RawUtf8 = ''): cardinal;
+  end;
+
+const
+  /// maximum pending frame size of an asynchronous chunked HTTP response (bytes)
+  ASYNC_CHUNK_MAXPENDING = 256 shl 10;
 
 implementation
 
@@ -1191,6 +1593,83 @@ implementation
 { ******************** Low-Level Non-blocking Connections }
 
 { TPollAsyncConnection }
+
+type
+  TAsyncRelayConnection = class(TAsyncConnection)
+  protected
+    function OnRead: TPollAsyncSocketOnReadWrite; override;
+  end;
+
+  // the pending dial owns the frontend until connect completion: it is never
+  // recycled as a native connection by the owner's connection class pool
+  TAsyncRelayDialConnection = class(TAsyncRelayConnection)
+  protected
+    fFrontSocket: TNetSocket; // published and claimed under fRelayWorkSafe
+    fFrontAddr: TNetAddr;
+    function TakeFrontend: TNetSocket;
+    procedure CloseFrontend;
+    function AfterWrite: TPollAsyncSocketOnReadWrite; override;
+    procedure OnClose; override;
+  end;
+
+function TPollAsyncConnection.HasFlag(const aFlag: TPollAsyncConnectionFlag): boolean;
+begin
+  {$ifndef CPUINTEL} // CAS only when HasFlagFast() is not enough
+  if aFlag in ASYNC_CAS_FLAGS then
+    result := LockedHas32(fFlags, cardinal(1) shl ord(aFlag)) // need atomic CAS
+  else
+  {$endif CPUINTEL}
+    result := (fFlags and (cardinal(1) shl ord(aFlag))) <> 0; // = HasFlagFast()
+end;
+
+function TPollAsyncConnection.HasAnyFlag(
+  const aFlags: TPollAsyncConnectionFlags): boolean;
+var
+  snapshot: cardinal;
+begin
+  {$ifndef CPUINTEL}
+  if aFlags * ASYNC_CAS_FLAGS <> [] then
+    snapshot := LockedSet32(fFlags, 0, 0) // atomic snapshot without changing bits
+  else
+  {$endif CPUINTEL}
+    snapshot := fFlags;
+  result := PPollAsyncConnectionFlags(@snapshot)^ * aFlags <> [];
+end;
+
+function TPollAsyncConnection.HasFlagFast(const aFlag: TPollAsyncConnectionFlag): boolean;
+begin
+  result := (fFlags and (cardinal(1) shl ord(aFlag))) <> 0; // relaxed access
+end;
+
+function TPollAsyncConnection.SetFlag(aFlag: TPollAsyncConnectionFlag): boolean;
+var
+  mask: cardinal;
+begin
+  mask := cardinal(1) shl ord(aFlag);
+  result := (LockedSet32(fFlags, mask, 0) and mask) <> 0;
+end;
+
+function TPollAsyncConnection.ClearFlag(aFlag: TPollAsyncConnectionFlag): boolean;
+var
+  mask: cardinal;
+begin
+  mask := cardinal(1) shl ord(aFlag);
+  result := (LockedSet32(fFlags, 0, mask) and mask) <> 0;
+end;
+
+function TPollAsyncConnection.ConsumeActivity(out aMemClean: boolean): boolean;
+const
+  ACTIVE = cardinal(1) shl ord(fWasActive);
+  CLEAN  = cardinal(1) shl ord(fMemClean);
+var
+  old: cardinal;
+begin
+  old := fFlags;
+  if old and ACTIVE <> 0 then
+    old := LockedSet32(fFlags, 0, ACTIVE or CLEAN, ACTIVE);
+  result := (old and ACTIVE) <> 0;
+  aMemClean := (old and CLEAN) <> 0;
+end;
 
 constructor TPollAsyncConnection.Create;
 begin
@@ -1203,7 +1682,7 @@ var
 begin
   // note: our light locks do not need any specific release
   try
-    if not (fClosed in fFlags) then
+    if not HasFlag(fClosed) then
       try
         OnClose;
       except
@@ -1281,15 +1760,16 @@ begin
   result := (self = nil) or
             (fHandle = 0) or
             (fSocket = nil) or
-            (fClosed in fFlags);
+            HasFlagFast(fClosed);
 end;
 
 function TPollAsyncConnection.TryLock(writer: boolean): boolean;
 begin
   if (fSocket <> nil) and
-     fRWSafe[ord(writer and (ifSeparateWLock in fInternalFlags))].TryLock then
+     fRWSafe[ord(writer and HasFlagFast(fSeparateWLock))].TryLock then
   begin
-    include(fFlags, fWasActive);
+    if not HasFlagFast(fWasActive) then // CAS update only if needed
+      SetFlag(fWasActive);
     result := true;
   end
   else
@@ -1299,12 +1779,16 @@ end;
 procedure TPollAsyncConnection.UnLock(writer: boolean);
 begin
   if self <> nil then
-    fRWSafe[ord(writer and (ifSeparateWLock in fInternalFlags))].UnLock;
+    if HasFlagFast(fRelayUnlock) and
+       not (writer and HasFlagFast(fSeparateWLock)) then
+      TAsyncConnection(self).UnlockRelay
+    else
+      fRWSafe[ord(writer and HasFlagFast(fSeparateWLock))].UnLock;
 end;
 
 procedure TPollAsyncConnection.OnClose;
 begin
-  include(fFlags, fClosed);
+  SetFlag(fClosed);
 end;
 
 function TPollAsyncConnection.ReleaseReadMemoryOnIdle: PtrInt;
@@ -1334,7 +1818,7 @@ function TPollAsyncConnection.ReleaseMemoryOnIdle: PtrInt;
     inc(result, ReleaseWriteMemoryOnIdle);
     if fSecure <> nil then
       inc(result, fSecure.ReleaseBuffers);
-    include(fFlags, fMemClean); // no need to call this method anymore
+    SetFlag(fMemClean); // no need to call this method anymore
   end;
 
 begin
@@ -1346,7 +1830,7 @@ begin
     if fRd.Len <> 0 then
       exit;
     inc(result, ReleaseReadMemoryOnIdle);
-    if ifSeparateWLock in fInternalFlags then
+    if HasFlagFast(fSeparateWLock) then
       if fRWSafe[1].TryLock then
       try
         ReleaseWriteSecure;
@@ -1356,7 +1840,7 @@ begin
     else
       ReleaseWriteSecure;
   finally
-    fRWSafe[0].UnLock;
+    UnLock(false);
   end;
 end;
 
@@ -1421,9 +1905,10 @@ begin
     // nothing more to send
     result := true
   else if fSecure = nil then
-    // try to send some plain data asynchronously
-    // otherwise GetNext() would return with no delay
-    result := queue.PrepareNext('next', fIocpSub, wieSend, fWr.Buffer, fWr.len)
+    // the OS may still own this payload when fWr grows or the connection is
+    // recycled: copy only a bounded prefix for the delayed IOCP send
+    result := queue.PrepareNext('next', fIocpSub, wieSend, fWr.Buffer,
+      MinPtrInt(fWr.Len, 32 shl 10), nil, {copySend=}true)
   else
     // on TLS, don't send any plain buffer but let INetTls handle the socket
     result := queue.PrepareNext('tls', fIocpSub, wieSend);
@@ -1438,33 +1923,36 @@ begin
   // fast O(1) flag access
   if tag = 0 then // tag = 0 at shutdown
     result := false
+  else if TPollAsyncConnection(tag).HasFlagFast(fReadPending) then
+    result := true
   else
-  begin
-    result := fReadPending in TPollAsyncConnection(tag).fFlags;
-    include(TPollAsyncConnection(tag).fFlags, fReadPending); // always set
-  end;
+    result := TPollAsyncConnection(tag).SetFlag(fReadPending); // old state
 end;
 
 procedure TPollReadSockets.SetPending(tag: TPollSocketTag);
 begin
   if tag <> 0 then // tag = 0 at shutdown
-    include(TPollAsyncConnection(tag).fFlags, fReadPending);
+    TPollAsyncConnection(tag).SetFlag(fReadPending);
 end;
 
 function TPollReadSockets.UnsetPending(tag: TPollSocketTag): boolean;
+var
+  c: TPollAsyncConnection;
 begin
   result := false;
-  if tag <> 0 then
-    // same paranoid logic than TPollAsyncConnection IsDangling() + TryLock()
-    if // avoid dangling pointer
-       (TPollAsyncConnection(tag).fHandle <> 0) and
-       // another atpReadPending thread may currently own this connection
-       // (occurs if PollForPendingEvents was called in between)
-       (not TPollAsyncConnection(tag).fRWSafe[0].IsLocked) then
-    begin
-      exclude(TPollAsyncConnection(tag).fFlags, fReadPending);
-      result := true;
-    end;
+  c := pointer(tag);
+  if (c = nil) or
+     (c.fHandle = 0) then
+    exit;
+  // the queue entry is consumed even if the notification is discarded
+  // - AddOnePending may have queued it without setting fReadPending
+  if c.HasFlagFast(fReadPending) then
+    c.ClearFlag(fReadPending);
+  // continuous reads may be polled again, but relay reads are one-shot
+  // - the actual execution lock is acquired by ProcessRead/relay work
+  result := c.HasFlagFast(fRelayActive) or
+            c.HasFlagFast(fHttpReadOnce) or
+            not c.fRWSafe[0].IsLocked;
 end;
 
 {$endif USE_WINIOCP}
@@ -1482,9 +1970,11 @@ begin
   fIocpRecvSend := TWinIocp.Create(aThreadCount,
     [wioUnsubscribeShutdownSocket {, wioLockEvent} ]);
   {$else}
-  fRead := TPollReadSockets.Create;
+  // relay credit can be returned by the writer while the reader is polling
+  // - queued read interest changes will interrupt poll/select on relay owners
+  fRead := TPollReadSockets.Create(nil, paoRelayWork in aOptions);
   fRead.UnsubscribeShouldShutdownSocket := true;
-  fWrite := TPollWriteSockets.Create;
+  fWrite := TPollWriteSockets.Create(nil, paoRelayWork in aOptions);
   {$endif USE_WINIOCP}
 end;
 
@@ -1571,8 +2061,8 @@ begin
       {$else}
       fDebugLog.Add.Log(sllDebug, 'Stop(%) sock=% handle=% r=%% w=%%',
         [caller, pointer(sock), connection.Handle,
-         connection.fRWSafe[0].IsLocked, _SUB[fSubRead in connection.fFlags],
-         connection.fRWSafe[1].IsLocked, _SUB[fSubWrite in connection.fFlags]], self);
+         connection.fRWSafe[0].IsLocked, _SUB[connection.HasFlagFast(fSubRead)],
+         connection.fRWSafe[1].IsLocked, _SUB[connection.HasFlagFast(fSubWrite)]], self);
       {$endif USE_WINIOCP}
     if sock <> nil then
     begin
@@ -1594,10 +2084,10 @@ begin
         // close the socket even if not subscribed (e.g. HTTP/1.0)
         sock.ShutdownAndClose({rdwr=}true, {waitms=}100); // ensure sent
       {$else}
-      if fSubWrite in connection.fFlags then
+      if connection.HasFlag(fSubWrite) then
         // write first because of fRead.UnsubscribeShouldShutdownSocket=true
         fWrite.Unsubscribe(sock, TPollSocketTag(connection));
-      if fSubRead in connection.fFlags then
+      if connection.HasFlag(fSubRead) then
         // note: fRead.UnsubscribeShouldShutdownSocket=true, so ShutdownAndClose
         // is done now on Epoll/TWinIocp, or at next PollForPendingEvents()
         fRead.Unsubscribe(sock, TPollSocketTag(connection))
@@ -1726,10 +2216,17 @@ begin
      fTerminated or
      connection.IsClosed then
     exit;
+  if connection.HasAnyFlag([fRelayAttached, fRelayDial]) then
+    exit; // the relay owns this connection's output
   // try and wait for another ProcessWrite
   LockedInc32(@fProcessingWrite);
   if connection.WaitLock({writer=}true, timeout) then
   try
+    if connection.HasAnyFlag([fRelayAttached, fRelayDial]) then
+    begin
+      closeOnFailure := false; // ownership changed while acquiring the lock
+      exit;
+    end;
     // we acquired the write lock: immediate or delayed/buffered sending
     //DoLog('Write: WaitLock fProcessingWrite=%', [fProcessingWrite]);
     P := data;
@@ -1784,50 +2281,148 @@ begin
   //DoLog('Write: done fProcessingWrite=%', [fProcessingWrite]);
 end;
 
+function TPollAsyncSockets.SetReadInterest(const caller: ShortString;
+  connection: TPollAsyncConnection; mode: TPollSocketsSubscribeMode): boolean;
+var
+  tag: TPollSocketTag absolute connection;
+begin
+  result := false;
+  if fTerminated or
+     (connection.fSocket = nil) then
+    exit;
+  {$ifdef USE_WINIOCP}
+  if connection.fIocpSub = nil then
+  begin
+    if mode in [psmReadRearm, psmReadPause] then
+      exit;
+    connection.fIocpSub := fIocpRecvSend.Subscribe(connection.fSocket, tag);
+    if connection.fIocpSub = nil then
+      exit;
+  end;
+  if mode = psmReadPause then
+    result := true // previous readiness already consumed; leave it dormant
+  else
+    result := fIocpRecvSend.PrepareNext(caller, connection.fIocpSub, wieRecv);
+  {$else}
+  case mode of
+    psmContinuous, psmReadOnce:
+      begin
+        // claim before publishing the socket: epoll can report it immediately
+        if connection.SetFlag(fSubRead) then
+          exit;
+        try
+          if mode = psmContinuous then
+            result := fRead.Subscribe(connection.fSocket, [pseRead], tag)
+          else
+            result := fRead.ArmRead(connection.fSocket, tag, mode);
+        finally
+          if not result then
+            connection.ClearFlag(fSubRead);
+        end;
+      end;
+    psmReadRearm, psmReadPause:
+      if connection.HasFlag(fSubRead) then
+        result := fRead.ArmRead(connection.fSocket, tag, mode);
+  end;
+  {$endif USE_WINIOCP}
+end;
+
 function TPollAsyncSockets.SubscribeConnection(const caller: ShortString;
   connection: TPollAsyncConnection; sub: TPollSocketEvent): boolean;
 var
   tag: TPollSocketTag absolute connection;
 begin
-  if not (fRegistered in connection.fFlags) then // not already registered
-    RegisterConnection(connection);
+  if not connection.HasFlagFast(fRegistered) then
+    RegisterConnection(connection); // ConnectionAdd claims the flag atomically
   result := false;
-  if not (sub in [pseRead, pseWrite]) then
+  case sub of
+    pseRead:
+      result := SetReadInterest('sub', connection, psmContinuous);
+    pseWrite:
+      begin
+        {$ifdef USE_WINIOCP}
+        if connection.fIocpSub = nil then
+          connection.fIocpSub := fIocpRecvSend.Subscribe(connection.fSocket, tag);
+        if connection.fIocpSub <> nil then
+          result := fIocpRecvSend.PrepareNext('sub', connection.fIocpSub, wieSend);
+        {$else}
+        if connection.SetFlag(fSubWrite) then
+          exit;
+        try
+          result := fWrite.Subscribe(connection.fSocket, [pseWrite], tag);
+        finally
+          if not result then
+            connection.ClearFlag(fSubWrite);
+        end;
+        if result and
+           not connection.HasFlagFast(fRelayActive) then
+          connection.OnAfterWriteSubscribe; // native protocol writer wake
+        {$endif USE_WINIOCP}
+      end;
+  else
     exit;
-  {$ifdef USE_WINIOCP}
-  if connection.fIocpSub = nil then
-    connection.fIocpSub := fIocpRecvSend.Subscribe(connection.fSocket, tag);
-  result := connection.fIocpSub <> nil;
-  if result then
-    case sub of
-      pseRead:
-        result := fIocpRecvSend.PrepareNext('sub', connection.fIocpSub, wieRecv);
-      pseWrite:
-        result := fIocpRecvSend.PrepareNext('sub', connection.fIocpSub, wieSend);
-    end;
-  {$else}
-  if sub = pseRead then
-    if fSubRead in connection.fFlags then
-      exit
-    else
-      result := fRead.Subscribe(connection.fSocket, [pseRead], tag)
-  else if fSubWrite in connection.fFlags then
-      exit
-    else
-      result := fWrite.Subscribe(connection.fSocket, [pseWrite], tag);
-  if result then
-     if sub = pseRead then
-       include(connection.fFlags, fSubRead)
-     else
-     begin
-       include(connection.fFlags, fSubWrite);
-       connection.OnAfterWriteSubscribe; // overriden in THttpAsyncConnection
-     end;
-  {$endif USE_WINIOCP}
+  end;
   if fDebugLog <> nil then
     fDebugLog.Add.Log(sllDebug, 'Subscribe(%,%)=% % handle=%',
       [pointer(connection.fSocket), POLL_SOCKET_EVENT[sub], BOOL_STR[result],
        caller, connection.Handle], self);
+end;
+
+function TPollAsyncSockets.StartConnect(connection: TPollAsyncConnection;
+  var addr: TNetAddr): TNetResult;
+{$ifdef USE_WINIOCP}
+var
+  tag: TPollSocketTag absolute connection;
+{$endif USE_WINIOCP}
+begin
+  result := nrNoSocket;
+  if (self = nil) or
+     fTerminated or
+     connection.IsClosed or
+     not connection.TryLock({writer=}true) then
+    exit;
+  try
+    if connection.IsClosed then
+      exit;
+    if not connection.HasFlag(fRegistered) or
+       (connection.fWr.Len <> 0) or
+       connection.SetFlag(fWriteWait) then
+    begin
+      result := nrInvalidParameter;
+      exit;
+    end;
+    // keep the endpoint locked until its write subscription is published
+    {$ifdef USE_WINIOCP}
+    if connection.fIocpSub = nil then
+      connection.fIocpSub := fIocpRecvSend.Subscribe(connection.fSocket, tag);
+    if fIocpRecvSend.PrepareNext('client', connection.fIocpSub,
+         wieConnect, @addr, addr.Size, connection.fSocket) then
+      result := nrOk;
+    {$else}
+    result := addr.SocketConnect(connection.fSocket, -1);
+    if result <> nrOk then
+      exit;
+    result := nrNoSocket;
+    if SubscribeConnection('client', connection, pseWrite) then
+      result := nrOk;
+    {$endif USE_WINIOCP}
+  finally
+    connection.UnLock({writer=}true);
+  end;
+end;
+
+function TPollAsyncSockets.FinishConnect(connection: TPollAsyncConnection): boolean;
+begin
+  result := false;
+  if not connection.ClearFlag(fWriteWait) then
+    exit; // duplicate/unexpected completion
+  {$ifdef USE_WINIOCP}
+  result := fIocpRecvSend.GetNextConnect(connection.fIocpSub);
+  {$else}
+  result := connection.fSocket.GetRawSocketError = nrOk;
+  {$endif USE_WINIOCP}
+  if result then
+    connection.SetFlag(fFirstRead); // outbound: no listener TLS accept/setup
 end;
 
 {$ifndef USE_WINIOCP}
@@ -1846,7 +2441,7 @@ begin
       continue;
     c := TPollAsyncConnection(ResToTag(res));
     if (c <> nil) and
-       not (ifInGC in c.fInternalFlags) then
+       not c.HasFlag(fInGC) then
       CloseConnection(c, 'ClosePendingRead');
   end;
   fRead.fPending.Count := 0;
@@ -1868,14 +2463,14 @@ begin
       exit;
     // final acquisition of connection's read+write locks for this thread
     if (not c.WaitLock({writer=}false, 500)) or
-       ((ifSeparateWLock in c.fInternalFlags) and
+       (c.HasFlagFast(fSeparateWLock) and
         (not c.WaitLock({writer=}true, 500))) then
     begin
       c.fRWSafe[0].ForceLock; // locks should be available within 0.5 second
       c.fRWSafe[1].ForceLock;
     end;
     // call OnClose virtual method once
-    if not (fClosed in c.fFlags) then
+    if not c.HasFlag(fClosed) then
       // before slot/socket closing: needed for TWebSocketAsyncConnection
       c.OnClose; // set fClosed flag
     // set socket := nil and async unsubscribe for next PollForPendingEvents()
@@ -1904,12 +2499,15 @@ begin
   if (self = nil) or
      connection.IsClosed then
     exit;
+  if connection.HasFlagFast(fRelayActive) and
+     not fTerminated then
+    if TAsyncConnection(connection).QueueRelayRead(ResToEvents(notif)) then
+      exit; // detach may have won the race: dispatch normally in that case
   if fTerminated then // avoid paranoid leak
   begin
     CloseConnection(connection, 'ProcessRead terminated');
     exit;
   end;
-  connection.fReadThread := Sender;
   LockedInc32(@fProcessingRead);
   try
     pse := ResToEvents(notif);
@@ -1938,10 +2536,26 @@ begin
       if connection.TryLock({writer=}false) then
       // GetOnePending may be from several threads -> ensure locked
       begin
-        // implement TLS handshake at socket level before any user-level process
-        if not (fFirstRead in connection.fFlags) then
+        // the header-time claim may have happened after the initial flag test
+        if connection.HasFlagFast(fRelayActive) then
         begin
-          include(connection.fFlags, fFirstRead);
+          TAsyncConnection(connection).QueueRelayRead(pse);
+          connection.UnLock(false);
+          exit;
+        end;
+        // post-exchange ordinary one-shot event has exactly one owner:
+        // stale notifications must not read while another response is pending
+        if connection.HasFlagFast(fHttpReadOnce) and
+           not connection.ClearFlag(fHttpReadArmed) then
+        begin
+          connection.UnLock(false);
+          exit;
+        end;
+        connection.fReadThread := Sender; // only the actual read owner
+        // implement TLS handshake at socket level before any user-level process
+        if (not connection.HasFlagFast(fFirstRead)) and
+           (not connection.SetFlag(fFirstRead)) then
+        begin
           // calls e.g. TAsyncServer.OnFirstReadDoTls
           if not connection.OnFirstRead(self) then
           begin
@@ -2003,6 +2617,7 @@ begin
           connection.fRd.Append(@temp, recved);
           inc(added, recved);
         until (recved < SizeOf(temp)) or
+              connection.HasFlagFast(fHttpProbe) or
               (added + SizeOf(temp) > fReadMaxBytes);
         // process the received data by calling connection.OnRead
         if added > 0 then
@@ -2019,6 +2634,15 @@ begin
         end
         else
           result := false; // retry later
+        if (connection <> nil) and
+           connection.HasFlagFast(fRelayActive) then
+        begin
+          // the exchange consumed this readiness notification - owns rearm
+          if res = nrClosed then
+            TAsyncConnection(connection).QueueRelayRead([pseClosed]);
+          connection.UnLock(false);
+          exit;
+        end;
         if (res = nrClosed) and
            (connection <> nil) then
           // the peer closed the socket once its data was processed above
@@ -2026,11 +2650,22 @@ begin
         // ensure this connection will be tracked for next recv()
         if connection <> nil then // CloseConnection() set connection := nil
         begin
+          if connection.HasFlagFast(fHttpReadOnce) then
+          begin
+            // do not rearm while an ordinary asynchronous/large response owns
+            // the parser: its final write will publish the continuation
+            if not THttpAsyncServerConnection(connection).ResumeHttpRead(
+                false, res <> nrRetry) then
+              CloseConnection(connection, 'http read resume');
+            connection.UnLock(false);
+            exit;
+          end;
           {$ifdef USE_WINIOCP}
           // IOCP requires per-notification subscription
-          if not fIocpRecvSend.PrepareNext('next', connection.fIocpSub, wieRecv) then
+          if not SetReadInterest('next', connection, psmReadRearm) then
           {$else}
-          if not (fSubRead in connection.fFlags) then
+          if not connection.HasFlagFast(fSubRead)
+             {$ifndef CPUINTEL} and not connection.HasFlag(fSubRead) {$endif} then
             // it is time to subscribe for any future read on this connection
             if not SubscribeConnection('read', connection, pseRead) then
           {$endif USE_WINIOCP}
@@ -2044,13 +2679,21 @@ begin
       end
       else // TryLock(read) failed
       begin
+        if connection.HasFlagFast(fHttpReadOnce) then
+        begin
+          TAsyncConnection(connection).DeferHttpRead(pse);
+          exit; // no speculative rearm, especially on IOCP
+        end;
+        if connection.HasFlagFast(fRelayActive) then
+          if TAsyncConnection(connection).QueueRelayRead(pse) then
+            exit;
         if fDebugLog <> nil then
           // happens on thread contention
           DoLog('ProcessRead: TryLock failed %', [connection]);
         SleepHiRes(0); // avoid switch threads for nothing
         {$ifdef USE_WINIOCP}
         // IOCP requires per-notification subscription
-        if not fIocpRecvSend.PrepareNext('next', connection.fIocpSub, wieRecv) then
+        if not SetReadInterest('next', connection, psmReadRearm) then
           CloseConnection(connection, 'ProcessRead waitlock iocp');
         {$endif USE_WINIOCP}
         result := false; // retry later
@@ -2059,7 +2702,7 @@ begin
   finally
     if fTerminated and // avoid paranoid leak
        (connection <> nil) and
-       not (ifInGC in connection.fInternalFlags) then 
+       not connection.HasFlag(fInGC) then
       CloseConnection(connection, 'ProcessRead shutdown');
     LockedDec32(@fProcessingRead);
   end;
@@ -2077,10 +2720,15 @@ begin
   connection := TPollAsyncConnection(ResToTag(notif));
   if (self = nil) or
      fTerminated or
-     connection.IsClosed or
-     ((ResToEvents(notif) <> [pseWrite]) and // e.g. pseError or pseClosed
-      not (ifWriteWait in connection.fInternalFlags)) then // failed connect()
+     connection.IsClosed then
     exit;
+  if (ResToEvents(notif) <> [pseWrite]) and
+     not connection.HasFlag(fWriteWait) then
+  begin
+    if connection.HasFlagFast(fRelayActive) then
+      TAsyncConnection(connection).QueueRelayClose;
+    exit;
+  end;
   // we are now sure that the socket is writable and safe
   //DoLog('ProcessWrite: fProcessingWrite=%', [fProcessingWrite]);
   LockedInc32(@fProcessingWrite);
@@ -2088,7 +2736,7 @@ begin
     res := soContinue;
     {$ifdef USE_WINIOCP}
     if ((connection.fSecure = nil) or // ensure TLS won't actually block
-        (ifWriteWait in connection.fInternalFlags) or
+        connection.HasFlag(fWriteWait) or
         (neWrite in connection.Socket.WaitFor(0, [neWrite, neError]))) and
        connection.WaitLock({writer=}true, iocpwaitms) then
        // iocpwaitms allows to wait a little from the main W thread
@@ -2099,7 +2747,7 @@ begin
       repeat
         buflen := connection.fWr.Len;
         if buflen = 0 then
-          if ifWriteWait in connection.fInternalFlags then
+          if connection.HasFlagFast(fWriteWait) then
           begin
             // connect() of an outbound connection did complete: let its
             // AfterWrite() send the request, e.g. THttpAsyncClientConnection
@@ -2127,7 +2775,7 @@ begin
           begin
             {$ifndef USE_WINIOCP} // no TWinIocp.PrepareNext() call is enough
             fWrite.Unsubscribe(connection.fSocket, TPollSocketTag(connection));
-            exclude(connection.fFlags, fSubWrite);
+            connection.ClearFlag(fSubWrite);
             {$endif USE_WINIOCP}
             res := soClose;
             exit; // socket closed gracefully or unrecoverable error -> abort
@@ -2143,6 +2791,9 @@ begin
         else if fDebugLog <> nil then
           fDebugLog.Add.Log(sllTrace, 'ProcessWrite sent(%)=% pw=%',
             [pointer(connection.fSocket), sent, fProcessingWrite], self);
+        if (sent > 0) and
+           connection.HasFlagFast(fHttpExchange) then
+          THttpAsyncExchange(TAsyncConnection(connection).fRelay).Progress;
         connection.fWr.Remove(sent); // is very likely to just set fWr.Len := 0
         if connection.fWr.Len <> 0 then
           break; // still some data in the output buffer - subscribe for writes
@@ -2160,7 +2811,7 @@ begin
       begin
         // no further ProcessWrite unless slot.fWr contains pending data
         fWrite.Unsubscribe(connection.fSocket, TPollSocketTag(connection));
-        exclude(connection.fFlags, fSubWrite);
+        connection.ClearFlag(fSubWrite);
         if fDebugLog <> nil then
           fDebugLog.Add.Log(sllTrace, 'ProcessWrite Unsubscribe(sock=%,handle=%)=%',
            [pointer(connection.fSocket), connection.Handle], self);
@@ -2190,8 +2841,24 @@ end;
 
 function TPollAsyncSockets.DoAfterWrite(const caller: ShortString;
   connection: TPollAsyncConnection): TPollAsyncSocketOnReadWrite;
+var
+  relay: TAsyncConnectionRelay;
 begin
   try
+    if connection.HasFlagFast(fRelayWriting) and
+       connection.ClearFlag(fRelayWriting) then
+    begin
+      result := soClose;
+      relay := TAsyncConnection(connection).AcquireRelay;
+      if relay <> nil then
+        try
+          if relay.SendDrained(TAsyncConnection(connection)) then
+            result := soContinue;
+        finally
+          relay.Release;
+        end;
+      exit;
+    end;
     result := connection.AfterWrite;
     case result of
       soContinue,
@@ -2268,6 +2935,517 @@ end;
 
 { ******************** Client or Server Asynchronous Process }
 
+{ TAsyncConnectionRelay }
+
+constructor TAsyncConnectionRelay.Create;
+var
+  d: TAsyncRelayDirection;
+begin
+  inherited Create;
+  fRefCount := 1; // initial creator reference
+  // TRawByteStringBuffer.Reserve allocates exact capacity and resets Len
+  // - both slots are regular managed class fields, not TLockedList raw memory
+  for d := low(TAsyncRelayDirection) to high(TAsyncRelayDirection) do
+    fSlot[d].Data.Reserve(ASYNC_RELAY_SLOT_SIZE);
+end;
+
+procedure TAsyncConnectionRelay.Retain;
+begin
+  InterlockedIncrement(fRefCount);
+end;
+
+procedure TAsyncConnectionRelay.Release;
+begin
+  if InterlockedDecrement(fRefCount) = 0 then
+    Free;
+end;
+
+function TAsyncConnectionRelay.EndpointClosed(aConnection: TAsyncConnection): boolean;
+begin
+  Abort;
+  result := aConnection.fOwner.QueueRelayWork(self, [arwClose]);
+end;
+
+const
+  RELAY_READ_WORK: array[TAsyncRelayDirection] of TAsyncRelayWork =
+    ([arwForwardRead], [arwReverseRead]);
+  RELAY_WRITE_WORK: array[TAsyncRelayDirection] of TAsyncRelayWork =
+    ([arwForwardWrite], [arwReverseWrite]);
+  RELAY_ARM_WORK: array[TAsyncRelayDirection] of TAsyncRelayWork =
+    ([arwForwardArm], [arwReverseArm]);
+
+procedure TAsyncConnectionRelay.ProcessWork(aOwner: TAsyncConnections;
+  aWork: TAsyncRelayWork);
+begin
+  if arwClose in aWork then
+    Abort;
+  if arwForwardRead in aWork then
+    ReceivePending(aOwner, ardForward, true)
+  else if arwForwardArm in aWork then
+    ReceivePending(aOwner, ardForward, false);
+  if arwReverseRead in aWork then
+    ReceivePending(aOwner, ardReverse, true)
+  else if arwReverseArm in aWork then
+    ReceivePending(aOwner, ardReverse, false);
+  if arwForwardWrite in aWork then
+    SendPending(aOwner, ardForward);
+  if arwReverseWrite in aWork then
+    SendPending(aOwner, ardReverse);
+  if Aborted or CanRelease then
+    CloseEndpoints(aOwner);
+end;
+
+procedure TAsyncConnectionRelay.ReceivePending(aOwner: TAsyncConnections;
+  aDirection: TAsyncRelayDirection; aReadReady: boolean);
+var
+  source: TAsyncConnection;
+  sockets: TAsyncConnectionsSockets;
+  work: TAsyncRelayWork;
+  mode: TPollSocketsSubscribeMode;
+  deferred: boolean;
+  res: TNetResult;
+  count: integer;
+begin
+  if Aborted then
+    exit;
+  if aReadReady then
+    work := RELAY_READ_WORK[aDirection]
+  else
+    work := RELAY_ARM_WORK[aDirection];
+  source := aOwner.TryLockRelayEndpoint(self, aDirection, work, deferred);
+  if source = nil then
+  begin
+    if not deferred then
+      Abort;
+    exit;
+  end;
+  try
+    sockets := aOwner.fSockets;
+    if aReadReady then
+    begin
+      if not ReadSocket(aDirection, source, res, count) then
+        exit; // credit is already held by a pending send
+      if count <> 0 then
+      begin
+        // TAsyncConnection.Recv() already updates fBytesRecv, including TLS
+        // accounting; only the poller-wide counters are updated here
+        inc(sockets.fReadCount);
+        inc(sockets.fReadBytes, count);
+      end;
+      case res of
+        nrOk, nrClosed:
+          begin
+            if not Aborted and
+               not aOwner.QueueRelayWork(self, RELAY_WRITE_WORK[aDirection]) then
+              Abort;
+            exit;
+          end;
+        nrRetry:
+          ; // readiness consumed without copying bytes: arm again
+      else
+        Abort;
+        exit;
+      end;
+    end
+    else if source.fRd.Len <> 0 then
+    begin
+      count := ReadBuffered(aDirection, source.fRd.Buffer, source.fRd.Len);
+      if count <> 0 then
+      begin
+        source.fRd.Remove(count);
+        if not aOwner.QueueRelayWork(self, RELAY_WRITE_WORK[aDirection]) then
+          Abort;
+      end;
+      exit;
+    end;
+    mode := psmReadOnce;
+    {$ifdef USE_WINIOCP}
+    if source.fIocpSub <> nil then
+    {$else}
+    if source.HasFlagFast(fSubRead) then
+    {$endif USE_WINIOCP}
+      mode := psmReadRearm;
+    if not sockets.SetReadInterest('relay read', source, mode) then
+      Abort;
+  finally
+    source.UnLock(false);
+  end;
+end;
+
+procedure TAsyncConnectionRelay.CloseEndpoints(aOwner: TAsyncConnections);
+var
+  direction: TAsyncRelayDirection;
+  endpoint: TAsyncConnection;
+  connection: TPollAsyncConnection;
+  deferred: boolean;
+begin
+  for direction := low(direction) to high(direction) do
+  begin
+    endpoint := aOwner.TryLockRelayEndpoint(self, direction, [arwClose], deferred);
+    if endpoint <> nil then
+      try
+      // this thread already owns the endpoint's single execution lock
+      connection := endpoint;
+        aOwner.fSockets.CloseConnection(connection, 'relay');
+      finally
+        endpoint.UnLock(false);
+      end;
+  end;
+end;
+
+procedure TAsyncConnectionRelay.SendPending(aOwner: TAsyncConnections;
+  aDirection: TAsyncRelayDirection);
+var
+  endpoint: TAsyncConnection;
+  sockets: TAsyncConnectionsSockets;
+  deferred, posted: boolean;
+  data: pointer;
+  count: integer;
+  res: TNetResult;
+begin
+  if Aborted then
+    exit;
+  endpoint := aOwner.TryLockRelayEndpoint(self,
+    TAsyncRelayDirection(1 - ord(aDirection)), RELAY_WRITE_WORK[aDirection],
+    deferred);
+  if endpoint = nil then
+  begin
+    if not deferred then
+      Abort;
+    exit;
+  end;
+  try
+    if endpoint.IsClosed then
+    begin
+      Abort;
+      exit;
+    end;
+    // the existing writer resumes this send on short writes or IOCP completion
+    if endpoint.HasFlagFast(fRelayWriting) then
+      exit;
+    if endpoint.fWr.Len <> 0 then
+    begin
+      Abort;
+      exit;
+    end;
+    count := WriteBegin(aDirection, data);
+    if count <> 0 then
+    begin
+      posted := false;
+      try
+        if endpoint.fWr.Capacity <> ASYNC_RELAY_SLOT_SIZE then
+        begin
+          endpoint.fWr.Clear;
+          endpoint.fWr.Reserve(ASYNC_RELAY_SLOT_SIZE);
+        end;
+        endpoint.fWr.Append(data, count);
+        endpoint.SetFlag(fRelayWriting);
+        sockets := aOwner.fSockets;
+        posted := sockets.SubscribeConnection('relay write', endpoint, pseWrite);
+      finally
+        if not posted then
+        begin
+          endpoint.ClearFlag(fRelayWriting);
+          endpoint.fWr.Reset;
+          WriteEnd(aDirection, nrFatalError, 0);
+        end;
+      end;
+    end
+    else if FinBegin(aDirection) then
+    begin
+      res := nrFatalError;
+      try
+        res := endpoint.fSocket.ShutdownSend;
+      finally
+        FinEnd(aDirection, res);
+      end;
+    end;
+  finally
+    endpoint.UnLock(false);
+  end;
+end;
+
+function TAsyncConnectionRelay.SendDrained(aConnection: TAsyncConnection): boolean;
+var
+  direction: TAsyncRelayDirection;
+  count: integer;
+begin
+  // the destination is the opposite endpoint of this slot's byte flow
+  direction := ardForward;
+  if aConnection.Handle = fEndpoint[ardForward] then
+    direction := ardReverse;
+  fSafe.Lock;
+  count := fSlot[direction].Data.Len - fSlot[direction].Offset;
+  fSafe.UnLock;
+  WriteEnd(direction, nrOk, count);
+  result := not Aborted and
+            aConnection.fOwner.QueueRelayWork(self, RELAY_ARM_WORK[direction]);
+  if not result then
+    Abort;
+end;
+
+function TAsyncConnectionRelay.ReadBegin(aDirection: TAsyncRelayDirection;
+  out aData: pointer): integer;
+begin
+  result := 0;
+  aData := nil;
+  fSafe.Lock;
+  try
+    with fSlot[aDirection] do
+      if not fAborted and
+         (State = arsEmpty) then
+      begin
+        State := arsReading;
+        aData := Data.Buffer;
+        result := ASYNC_RELAY_SLOT_SIZE;
+      end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+procedure TAsyncConnectionRelay.ReadEnd(aDirection: TAsyncRelayDirection;
+  aResult: TNetResult; aCount: integer);
+begin
+  fSafe.Lock;
+  try
+    with fSlot[aDirection] do
+    begin
+      if State <> arsReading then
+      begin
+        fAborted := true; // invalid completion; don't release another borrow
+        exit;
+      end;
+      State := arsEmpty; // acknowledge the borrow, including on cancellation
+      if fAborted then
+        exit;
+      case aResult of
+        nrOk:
+          if (aCount > 0) and
+             (aCount <= ASYNC_RELAY_SLOT_SIZE) then
+          begin
+            Data.Len := aCount;
+            Offset := 0;
+            State := arsReady; // publish the immutable payload
+          end
+          else
+            fAborted := true;
+        nrRetry:
+          if aCount > 0 then
+            fAborted := true; // socket Recv() returned no bytes
+        nrClosed:
+          if aCount = 0 then
+            State := arsEof // never infer FIN from nrClosed alone
+          else
+            fAborted := true;
+      else
+        fAborted := true;
+      end;
+    end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+function TAsyncConnectionRelay.WriteBegin(aDirection: TAsyncRelayDirection;
+  out aData: pointer): integer;
+begin
+  result := 0;
+  aData := nil;
+  fSafe.Lock;
+  try
+    with fSlot[aDirection] do
+      if not fAborted and
+         (State = arsReady) then
+      begin
+        State := arsWriting;
+        aData := @PByteArray(Data.Buffer)[Offset];
+        result := Data.Len - Offset;
+      end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+procedure TAsyncConnectionRelay.WriteEnd(aDirection: TAsyncRelayDirection;
+  aResult: TNetResult; aSent: integer);
+begin
+  fSafe.Lock;
+  try
+    with fSlot[aDirection] do
+    begin
+      if State <> arsWriting then
+      begin
+        fAborted := true;
+        exit;
+      end;
+      State := arsReady; // release the writer's borrow, retain any unsent bytes
+      if not fAborted then
+        if (aResult in [nrOk, nrRetry]) and
+           (aSent >= 0) and
+           (aSent <= Data.Len - Offset) and
+           ((aSent <> 0) or
+            (aResult = nrRetry)) then
+          inc(Offset, aSent)
+        else
+          fAborted := true;
+      if fAborted or
+         (Offset = Data.Len) then
+      begin
+        Offset := 0;
+        Data.Reset; // keep the allocated capacity and never move the suffix
+        State := arsEmpty;
+      end;
+    end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+function TAsyncConnectionRelay.FinBegin(aDirection: TAsyncRelayDirection): boolean;
+begin
+  fSafe.Lock;
+  try
+    with fSlot[aDirection] do
+    begin
+      result := not fAborted and
+                (State = arsEof);
+      if result then
+        State := arsFinishing;
+    end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+procedure TAsyncConnectionRelay.FinEnd(aDirection: TAsyncRelayDirection;
+  aResult: TNetResult);
+begin
+  fSafe.Lock;
+  try
+    with fSlot[aDirection] do
+      if State <> arsFinishing then
+        fAborted := true
+      else
+      begin
+        State := arsFinished;
+        if aResult <> nrOk then
+          fAborted := true;
+      end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+function TAsyncConnectionRelay.ReadBuffered(aDirection: TAsyncRelayDirection;
+  aData: pointer; aCount: PtrInt): integer;
+var
+  data: pointer;
+begin
+  result := 0;
+  if (aData = nil) or
+     (aCount <= 0) then
+    exit;
+  result := ReadBegin(aDirection, data);
+  if result = 0 then
+    exit;
+  if aCount < result then
+    result := aCount;
+  MoveFast(aData^, data^, result);
+  ReadEnd(aDirection, nrOk, result);
+end;
+
+function TAsyncConnectionRelay.ReadSocket(aDirection: TAsyncRelayDirection;
+  aConnection: TAsyncConnection; out aResult: TNetResult; out aRead: integer): boolean;
+var
+  data: pointer;
+  count: integer;
+begin
+  count := ReadBegin(aDirection, data);
+  result := count <> 0;
+  aRead := 0;
+  aResult := nrRetry;
+  if not result then
+    exit;
+  aResult := nrFatalError;
+  try
+    aResult := aConnection.Recv(data, count);
+    if aResult = nrOk then
+      aRead := count;
+  finally
+    ReadEnd(aDirection, aResult, count);
+  end;
+end;
+
+function TAsyncConnectionRelay.WriteSocket(aDirection: TAsyncRelayDirection;
+  aConnection: TAsyncConnection; aLimit: integer;
+  out aResult: TNetResult; out aSent: integer): boolean;
+var
+  data: pointer;
+  count: integer;
+begin
+  aSent := 0;
+  aResult := nrRetry;
+  result := false;
+  if aLimit <= 0 then
+    exit;
+  count := WriteBegin(aDirection, data);
+  if count <> 0 then
+  begin
+    result := true;
+    count := MinPtrInt(count, aLimit);
+    aResult := nrFatalError;
+    try
+      aResult := aConnection.Send(data, count);
+      if aResult = nrOk then
+        aSent := count;
+    finally
+      WriteEnd(aDirection, aResult, aSent);
+    end;
+  end
+  else if FinBegin(aDirection) then
+  begin
+    result := true;
+    aResult := nrFatalError;
+    try
+      // TLS relays are still rejected by AttachRelay(): INetTls has no
+      // send-side close_notify operation for forwarding a half-close
+      aResult := aConnection.fSocket.ShutdownSend;
+    finally
+      FinEnd(aDirection, aResult);
+    end;
+  end;
+end;
+
+procedure TAsyncConnectionRelay.Abort;
+begin
+  fSafe.Lock;
+  fAborted := true;
+  fSafe.UnLock;
+end;
+
+function TAsyncConnectionRelay.Aborted: boolean;
+begin
+  fSafe.Lock;
+  result := fAborted;
+  fSafe.UnLock;
+end;
+
+function TAsyncConnectionRelay.CanRelease: boolean;
+const
+  BORROWED = [arsReading, arsWriting, arsFinishing];
+begin
+  fSafe.Lock;
+  if fAborted then
+    result := not (fSlot[ardForward].State in BORROWED) and
+              not (fSlot[ardReverse].State in BORROWED)
+  else
+    result := (fSlot[ardForward].State = arsFinished) and
+              (fSlot[ardReverse].State = arsFinished);
+  fSafe.UnLock;
+end;
+
+
 { TAsyncConnection }
 
 constructor TAsyncConnection.Create(aOwner: TAsyncConnections;
@@ -2275,15 +3453,282 @@ constructor TAsyncConnection.Create(aOwner: TAsyncConnections;
 begin
   fOwner := aOwner;
   // inherited Create; use AfterCreate instead
-  fFlags := [fWasActive]; // by definition
+  fFlags := (cardinal(1) shl ord(fWasActive));
   fRemoteIP4 := aRemoteIP.IP4;
   aRemoteIP.IP(fRemoteIP, RemoteIPLocalHostAsVoidInServers);
 end;
 
+destructor TAsyncConnection.Destroy;
+begin
+  DetachRelay;
+  inherited Destroy;
+end;
+
+function TAsyncConnection.AttachRelay(aPeer: TAsyncConnection): boolean;
+var
+  relay: TAsyncConnectionRelay;
+begin
+  result := false;
+  if (aPeer = nil) or
+     (aPeer = self) or
+     (fOwner = nil) or
+     (aPeer.fOwner <> fOwner) or
+     not (acoRelayWork in fOwner.fOptions) or
+     (acoNoConnectionTrack in fOwner.fOptions) then
+    exit;
+  relay := TAsyncConnectionRelay.Create;
+  try
+    fOwner.fRelayWorkSafe.Lock;
+    try
+      if fOwner.Terminated or fOwner.fRelayWorkClosed or
+         (fSocket = nil) or
+         (aPeer.fSocket = nil) or
+         (fHandle <= 0) or
+         (aPeer.fHandle <= 0) or
+         (not HasFlag(fRegistered) or
+          not aPeer.HasFlag(fRegistered)) or
+         HasAnyFlag([fClosed, fWriteWait, fSeparateWLock]) or
+         aPeer.HasAnyFlag([fClosed, fWriteWait, fSeparateWLock]) or
+         // TLS half-close/close_notify is not implemented by INetTls yet
+         (fSecure <> nil) or
+         (aPeer.fSecure <> nil) or
+         (fWr.Len <> 0) or
+         (aPeer.fWr.Len <> 0) or
+         (fRelay <> nil) or
+         (aPeer.fRelay <> nil) then
+        exit;
+      relay.fEndpoint[ardForward] := fHandle;
+      relay.fEndpoint[ardReverse] := aPeer.fHandle;
+      relay.fWorkOwner := fOwner;
+      relay.Retain;
+      relay.Retain;
+      fRelay := relay;
+      aPeer.fRelay := relay;
+      SetFlag(fRelayUnlock);
+      aPeer.SetFlag(fRelayUnlock);
+      SetFlag(fRelayAttached);
+      aPeer.SetFlag(fRelayAttached);
+      result := true;
+    finally
+      fOwner.fRelayWorkSafe.UnLock;
+    end;
+  finally
+    relay.Release; // hand off the creator reference
+  end;
+end;
+
+function TAsyncConnection.StartRelay(aPeer: TAsyncConnection;
+  aPeerDialed: boolean): boolean;
+var
+  relay: TAsyncConnectionRelay;
+begin
+  result := false;
+  if (aPeer = nil) or
+     (aPeerDialed and
+      not aPeer.HasFlagFast(fFirstRead)) or
+     {$ifdef USE_WINIOCP}
+     (fIocpSub <> nil) or
+     ((aPeer.fIocpSub <> nil) and
+      not aPeerDialed) or
+     {$else}
+     HasAnyFlag([fSubRead, fSubWrite, fReadPending]) or
+     aPeer.HasAnyFlag([fSubRead, fReadPending]) or
+     (not aPeerDialed and aPeer.HasFlag(fSubWrite)) or
+     {$endif USE_WINIOCP}
+     not AttachRelay(aPeer) then
+    exit;
+  SetFlag(fRelayActive);
+  aPeer.SetFlag(fRelayActive);
+  relay := AcquireRelay;
+  if relay <> nil then
+    try
+      result := fOwner.QueueRelayWork(relay, [arwForwardArm, arwReverseArm]);
+    finally
+      relay.Release;
+    end;
+  if not result then
+  begin
+    ClearFlag(fRelayActive);
+    aPeer.ClearFlag(fRelayActive);
+    DetachRelay;
+    aPeer.DetachRelay;
+    ClearFlag(fRelayUnlock);
+    aPeer.ClearFlag(fRelayUnlock);
+  end;
+end;
+
+function TAsyncConnection.QueueRelayRead(events: TPollSocketEvents): boolean;
+var
+  relay: TAsyncConnectionRelay;
+  direction: TAsyncRelayDirection;
+begin
+  if pseError in events then
+  begin
+    result := QueueRelayClose;
+    exit;
+  end;
+  result := false;
+  relay := AcquireRelay;
+  if relay <> nil then
+    try
+      direction := ardForward;
+      if fHandle = relay.fEndpoint[ardReverse] then
+        direction := ardReverse;
+      result := fOwner.QueueRelayWork(relay, RELAY_READ_WORK[direction]);
+      if not result then
+        relay.Abort;
+    finally
+      relay.Release;
+    end;
+end;
+
+function TAsyncConnection.QueueRelayClose: boolean;
+var
+  relay: TAsyncConnectionRelay;
+begin
+  result := false;
+  relay := AcquireRelay;
+  if relay <> nil then
+    try
+      result := relay.EndpointClosed(self);
+    finally
+      relay.Release;
+    end;
+end;
+
+function TAsyncConnection.AcquireRelay: TAsyncConnectionRelay;
+begin
+  result := nil;
+  if (fOwner = nil) or
+     not (acoRelayWork in fOwner.fOptions) then
+    exit;
+  fOwner.fRelayWorkSafe.Lock;
+  result := fRelay;
+  if result <> nil then
+    result.Retain;
+  fOwner.fRelayWorkSafe.UnLock;
+end;
+
+procedure TAsyncConnection.DetachRelay(NotifyPair: boolean);
+var
+  relay: TAsyncConnectionRelay;
+  active: boolean;
+begin
+  if (fOwner = nil) or
+     not (acoRelayWork in fOwner.fOptions) then
+    exit;
+  fOwner.fRelayWorkSafe.Lock;
+  relay := fRelay;
+  active := false;
+  if relay <> nil then
+  begin
+    fRelay := nil;
+    fRelayOnUnlock := [];
+    active := ClearFlag(fRelayActive);
+    ClearFlag(fHttpExchange);
+    ClearFlag(fRelayAttached); // native writes are allowed again after detach
+  end;
+  fOwner.fRelayWorkSafe.UnLock;
+  if relay <> nil then
+    try
+      if NotifyPair then
+        if active then
+          relay.EndpointClosed(self)
+        else
+          relay.Abort;
+    finally
+      relay.Release;
+    end;
+end;
+
+procedure TAsyncConnection.UnlockRelay;
+var
+  owner: TAsyncConnections;
+  relay: TAsyncConnectionRelay;
+  work: TAsyncRelayWork;
+  wake: boolean;
+begin
+  owner := fOwner;
+  relay := nil;
+  wake := false;
+  owner.fRelayWorkSafe.Lock;
+  try
+    fRWSafe[0].UnLock;
+    if not fRWSafe[0].IsLocked then
+    begin
+      if fRelayOnUnlock <> [] then
+      begin
+        work := fRelayOnUnlock;
+        fRelayOnUnlock := [];
+        relay := fRelay;
+        relay.Retain;
+      end;
+      if ClearFlag(fHttpResumeOnUnlock) then
+        wake := owner.QueueHttpResumeLocked(self);
+    end;
+  finally
+    owner.fRelayWorkSafe.UnLock;
+  end;
+  if wake then
+    owner.WakeupHttpResume;
+  if relay <> nil then
+    try
+      if not owner.QueueRelayWork(relay, work) then
+        relay.Abort;
+    finally
+      relay.Release;
+    end;
+end;
+
+procedure TAsyncConnection.DeferHttpRead(events: TPollSocketEvents);
+var
+  owner: TAsyncConnections;
+  relay: TAsyncConnectionRelay;
+  wake: boolean;
+begin
+  // called only for a post-exchange HTTP frontend, after a failed TryLock:
+  // the actual notification has been consumed - transfer its ownership either
+  // to the current pair or to the next reader, never post a second IOCP read
+  owner := fOwner;
+  relay := nil;
+  wake := false;
+  owner.fRelayWorkSafe.Lock;
+  try
+    if HasFlagFast(fRelayActive) then
+    begin
+      relay := fRelay;
+      if relay <> nil then
+        relay.Retain;
+    end
+    else if not IsClosed and ClearFlag(fHttpReadArmed) then
+    begin
+      SetFlag(fHttpResumeRead);
+      if fRWSafe[0].IsLocked then
+        SetFlag(fHttpResumeOnUnlock)
+      else
+        wake := owner.QueueHttpResumeLocked(self);
+    end;
+  finally
+    owner.fRelayWorkSafe.UnLock;
+  end;
+  if wake then
+    owner.WakeupHttpResume;
+  if relay <> nil then
+    try
+      if pseError in events then
+        relay.EndpointClosed(self)
+      else if not owner.QueueRelayWork(relay, [arwForwardRead]) then
+        relay.Abort;
+    finally
+      relay.Release;
+    end;
+end;
+
 procedure TAsyncConnection.Recycle(const aRemoteIP: TNetAddr);
 begin
-  fFlags := [fWasActive];
-  fInternalFlags := [ifFromGC];
+  DetachRelay;
+  fFlags := (cardinal(1) shl ord(fWasActive)) or
+            (cardinal(1) shl ord(fFromGC));
   fRd.Reset;
   fWr.Reset;
   fRWSafe[0].Init;
@@ -2304,6 +3749,22 @@ end;
 
 
 { TAsyncConnectionsSockets }
+
+function TAsyncConnectionsSockets.Stop(connection: TPollAsyncConnection;
+  const caller: ShortString): boolean;
+begin
+  try
+    result := inherited Stop(connection, caller);
+  finally
+    if (connection <> nil) and
+       (connection.fSocket = nil) then
+    begin
+      if connection.HasFlagFast(fRelayDial) then
+        TAsyncRelayDialConnection(connection).CloseFrontend;
+      TAsyncConnection(connection).DetachRelay;
+    end;
+  end;
+end;
 
 procedure TAsyncConnectionsSockets.OnClosed(connection: TPollAsyncConnection);
 begin
@@ -2353,6 +3814,17 @@ end;
 procedure TAsyncConnectionsSockets.RegisterConnection(connection: TPollAsyncConnection);
 begin
   fOwner.ConnectionAdd(TAsyncConnection(connection));
+end;
+
+function TAsyncConnectionsSockets.SubscribeClientRead(
+  connection: TPollAsyncConnection): boolean;
+begin
+  result := SubscribeConnection('client', connection, pseRead);
+  {$ifndef USE_WINIOCP}
+  if result and
+     (fOwner.fThreadReadPoll <> nil) then
+    fOwner.fThreadReadPoll.fEvent.SetEvent;
+  {$endif USE_WINIOCP}
 end;
 
 
@@ -2440,8 +3912,10 @@ var
   e: TWinIocpEvent;
   sub: PWinIocpSubscription;
   bytes: cardinal;
+  wakeup: boolean;
   {$else}
   new, ms: integer;
+  resumed: boolean;
   read: TPollReadSockets; // cleaner code
   {$endif USE_WINIOCP}
   notif: TPollSocketResult;
@@ -2458,14 +3932,21 @@ begin
           (fOwner.fSockets <> nil) and
           (fOwner.fSockets.fIocpRecvSend <> nil) do
     begin
-      sub := fOwner.fSockets.fIocpRecvSend.GetNext(INFINITE, e, bytes);
+      sub := fOwner.fSockets.fIocpRecvSend.GetNext(INFINITE, e, bytes, @wakeup);
       if sub = nil then
-        break; // Terminated
+      begin
+        if not wakeup then
+          break; // Terminated
+        fOwner.ProcessHttpResume(self); // distinct control wake, not socket I/O
+        continue;
+      end;
       try
         case e of
           wieRecv:
             begin
-              if sub^.Tag <> 0 then // not needed outside IOCP
+              if (sub^.Tag <> 0) and
+                 not TPollAsyncConnection(sub^.Tag).HasAnyFlag([
+                   fRelayActive, fHttpReadOnce]) then
                 TPollAsyncConnection(sub^.Tag).BeforeProcessRead;
               SetRes(notif, sub^.Tag, [pseRead]);
               fOwner.fSockets.ProcessRead(self, notif);
@@ -2513,8 +3994,14 @@ begin
       case fProcess of
         atpReadSingle:
           // a single thread to rule them all: polling, reading and processing
-          if read.GetOne(ms, fProcessName, notif) then
-            fOwner.fSockets.ProcessRead(self, notif);
+          begin
+            if fOwner.ProcessHttpResume(self) then
+              resumed := read.GetOne(0, fProcessName, notif)
+            else
+              resumed := read.GetOne(ms, fProcessName, notif);
+            if resumed then
+              fOwner.fSockets.ProcessRead(self, notif);
+          end;
         atpReadPoll:
           // main thread will just fill pending events from socket polls
           // (no process because a faulty service would delay all reading)
@@ -2525,14 +4012,18 @@ begin
             fEvent.ResetEvent;
             if new <> 0 then
               fOwner.ThreadPollingWakeupEvents(new) // distribute those events
-            else if read.fPending.Count <> 0 then
+            else if (read.fPending.Count <> 0) or
+                    (fOwner.fHttpResumeCount <> 0) then
               fOwner.ThreadPollingWakeupOne; // scale up by waking a new thread
             // wait for the sub-threads to wake up this one
             if Terminated then
               break;
-            if (read.fPending.Count = 0) and
+            if not (acoRelayWork in fOwner.fOptions) and
+               (read.fPending.Count = 0) and
+               (read.SubscribeCount = 0) and
                (read.Count = 0) then
-              // there is no connection any more: wait for next accept
+              // wait for the next accept; relay owners stay on the poller's
+              // wake channel, which also handles the first one-shot read
               fEvent.WaitForEver
             else
               // always release current thread to avoid CPU burning
@@ -2545,11 +4036,14 @@ begin
             // atomically switch from queue consumer to idle worker
             fEvent.ResetEvent;
             if read.fPendingSafe.TryLock then
-              if read.fPending.Count = 0 then
+              if (read.fPending.Count = 0) and
+                 (fOwner.fHttpResumeCount = 0) then
               begin
                 include(fWakeUp, wuPossible); // set before WaitForEver
                 read.fPendingSafe.UnLock;
-                fEvent.WaitForEver;
+                // ResetEvent may have cleared the shutdown signal
+                if not Terminated then
+                  fEvent.WaitForEver;
               end
               else
                 read.fPendingSafe.UnLock;
@@ -2557,8 +4051,14 @@ begin
               break;
             LockedInc32(@fOwner.fThreadPollingAwakeCount);
             exclude(fWakeUp, wuFromSlowProcess);
-            while GetNextRead(notif) do
-              fOwner.fSockets.ProcessRead(self, notif);
+            while not Terminated do
+            begin
+              resumed := fOwner.ProcessHttpResume(self);
+              if GetNextRead(notif) then
+                fOwner.fSockets.ProcessRead(self, notif)
+              else if not resumed then
+                break;
+            end;
             fThreadPollingLastWakeUpTix := 0; // will now need to wakeup
             LockedDec32(@fOwner.fThreadPollingAwakeCount);
             fOwner.fThreadReadPoll.fEvent.SetEvent; // atpReadPoll lock above
@@ -2619,6 +4119,8 @@ begin
   SetLength(fGC2.Items, 512);
   // setup associated event-driven sockets polling
   opt := [];
+  if acoRelayWork in aOptions then
+    include(opt, paoRelayWork);
   if acoWritePollOnly in aOptions then
     include(opt, paoWritePollOnly);
   if acoWriteNoLoop in aOptions then
@@ -2697,12 +4199,17 @@ end;
 
 {.$define GCVERBOSE} // help debugging
 
-procedure TAsyncConnections.AddGC(aConnection: TPollAsyncConnection; const aContext: ShortString);
+procedure TAsyncConnections.AddGC(aConnection: TPollAsyncConnection;
+  const aContext: ShortString; aUnregister: boolean);
 begin
   if (aConnection = nil) or // no Terminated check here to avoid leaks
-     (ifInGC in aConnection.fInternalFlags) then
+     aConnection.SetFlag(fInGC) then // atomic claim: queue at most once
     exit;
-  include(aConnection.fInternalFlags, ifInGC); // ensure AddGC() done once
+  // for acoNoConnectionTrack, only the GC owner releases the count
+  // and only if ConnectionNew had actually registered this instance
+  if aUnregister then
+    if aConnection.ClearFlag(fRegistered) then
+      LockedDec32(@fConnectionCount); // before publication to GC
   {$ifdef GCVERBOSE}
   if Assigned(fLogClass) then
     fLogClass.Add.Log(sllTrace, 'AddGC %', [aContext], aConnection);
@@ -2854,6 +4361,313 @@ begin
   conn.Items := nil;
 end;
 
+function TAsyncConnections.QueueRelayWork(relay: TAsyncConnectionRelay;
+  work: TAsyncRelayWork): boolean;
+var
+  wake: boolean;
+begin
+  result := false;
+  if (self = nil) or
+     (relay = nil) or
+     (work = []) or
+     not (acoRelayWork in fOptions) then
+    exit;
+  fRelayWorkSafe.Lock;
+  try
+    if Terminated or fRelayWorkClosed then
+      exit;
+    relay.fSafe.Lock;
+    try
+      if (relay.fWorkOwner <> nil) and
+         (relay.fWorkOwner <> self) then
+        exit;
+      relay.fWork := relay.fWork + work;
+      if relay.fWorkQueued then
+      begin
+        result := true;
+        exit;
+      end;
+      wake := fRelayWorkHead = nil;
+      relay.Retain; // the queue owns this reference until dispatch or shutdown
+      relay.fWorkQueued := true;
+      relay.fWorkNext := nil;
+      relay.fWorkOwner := self;
+      if fRelayWorkTail = nil then
+        fRelayWorkHead := relay
+      else
+        fRelayWorkTail.fWorkNext := relay;
+      fRelayWorkTail := relay;
+      result := true;
+    finally
+      relay.fSafe.UnLock;
+    end;
+    if wake and
+       not WakeupRelayWork then
+    begin
+      // the writer cannot pop while the queue lock is held
+      fRelayWorkHead := nil;
+      fRelayWorkTail := nil;
+      relay.fSafe.Lock;
+      relay.fWork := [];
+      relay.fWorkQueued := false;
+      relay.fWorkNext := nil;
+      relay.fSafe.UnLock;
+      relay.Release;
+      result := false;
+    end;
+  finally
+    fRelayWorkSafe.UnLock;
+  end;
+end;
+
+function TAsyncConnections.TryLockRelayEndpoint(relay: TAsyncConnectionRelay;
+  endpoint: TAsyncRelayDirection; work: TAsyncRelayWork;
+  out deferred: boolean): TAsyncConnection;
+var
+  conn: TAsyncConnection;
+begin
+  result := nil;
+  deferred := false;
+  if (relay = nil) or
+     (relay.fWorkOwner <> self) or
+     Terminated then
+    exit;
+  fConnectionLock.ReadOnlyLock;
+  try
+    conn := LockedConnectionSearch(relay.fEndpoint[endpoint]);
+    if conn = nil then
+      exit;
+    // Unlock takes this same lock before releasing the endpoint, so it
+    // cannot miss a waiter installed after a failed TryLock
+    fRelayWorkSafe.Lock;
+    try
+      if fRelayWorkClosed or
+         (conn.fRelay <> relay) then
+        exit;
+      if conn.TryLock(false) then
+        result := conn
+      else if (work <> []) and
+              not conn.IsClosed then
+      begin
+        conn.fRelayOnUnlock := conn.fRelayOnUnlock + work;
+        deferred := true;
+      end;
+    finally
+      fRelayWorkSafe.UnLock;
+    end;
+  finally
+    fConnectionLock.ReadOnlyUnLock;
+  end;
+end;
+
+function TAsyncConnections.WakeupRelayWork: boolean;
+begin
+  {$ifdef USE_WINIOCP}
+  result := fIocpAccept.WakeUp;
+  {$else}
+  result := fSockets.fWrite.WakeUp;
+  if InheritsFrom(THttpAsyncConnections) then
+    // HTTP may be waiting on its own event, rather than fWrite.GetOne()
+    THttpAsyncConnections(self).WakeupServerMainThread;
+  {$endif USE_WINIOCP}
+end;
+
+procedure TAsyncConnections.ProcessRelayWork(run: boolean);
+const
+  MAX_BATCH = 32;
+var
+  processed: integer;
+  relay: TAsyncConnectionRelay;
+  work: TAsyncRelayWork;
+begin
+  if not (acoRelayWork in fOptions) then
+    exit;
+  processed := 0;
+  repeat
+    fRelayWorkSafe.Lock;
+    relay := fRelayWorkHead;
+    if (relay = nil) or
+       (run and fRelayWorkClosed) then
+    begin
+      fRelayWorkSafe.UnLock;
+      exit;
+    end;
+    fRelayWorkHead := relay.fWorkNext;
+    if fRelayWorkHead = nil then
+      fRelayWorkTail := nil;
+    relay.fSafe.Lock;
+    relay.fWorkNext := nil;
+    work := relay.fWork;
+    relay.fWork := [];
+    relay.fWorkQueued := false;
+    relay.fSafe.UnLock;
+    fRelayWorkSafe.UnLock;
+    try
+      if run and
+         not Terminated then
+        try
+          relay.ProcessWork(self, work);
+        except
+          relay.Abort;
+          DoLog(sllWarning, 'ProcessRelayWork: % failed', [relay], self);
+        end
+      else
+        relay.Abort;
+    finally
+      relay.Release;
+    end;
+    inc(processed);
+  until run and
+        (processed = MAX_BATCH);
+  // return to the writer loop so it can service socket events: producers only
+  // wake on an empty-to-nonempty transition, so signal any remaining work here
+  fRelayWorkSafe.Lock;
+  try
+    if (fRelayWorkHead <> nil) and
+       not fRelayWorkClosed and
+       not Terminated then
+      WakeupRelayWork;
+  finally
+    fRelayWorkSafe.UnLock;
+  end;
+end;
+
+function TAsyncConnections.QueueHttpResumeLocked(c: TAsyncConnection): boolean;
+var
+  n: integer;
+begin
+  result := false;
+  if fRelayWorkClosed or Terminated or c.IsClosed or
+     c.HasAnyFlag([fRelayActive, fHttpReadArmed, fHttpResumeQueued]) then
+    exit;
+  n := fHttpResumeCount;
+  if n = length(fHttpResumeQueue) then
+    if fHttpResumeIndex <= n shr 1 then
+      SetLength(fHttpResumeQueue, NextGrow(n))
+    else
+    begin
+      dec(n, fHttpResumeIndex);
+      MoveFast(fHttpResumeQueue[fHttpResumeIndex], fHttpResumeQueue[0],
+        n * SizeOf(TConnectionAsyncHandle));
+      fHttpResumeIndex := 0;
+    end;
+  fHttpResumeQueue[n] := c.Handle;
+  c.SetFlag(fHttpResumeQueued);
+  fHttpResumeCount := n + 1;
+  result := true;
+end;
+
+procedure TAsyncConnections.WakeupHttpResume;
+begin
+  if Terminated or
+     (fSockets = nil) then
+    exit;
+  {$ifdef USE_WINIOCP}
+  fSockets.fIocpRecvSend.WakeUp;
+  {$else}
+  if fThreadReadPoll <> nil then
+  begin
+    // synchronize with a worker publishing wuPossible before WaitForEver:
+    // never hold fRelayWorkSafe while acquiring the pending notification lock
+    fSockets.fRead.fPendingSafe.Lock;
+    fSockets.fRead.fPendingSafe.UnLock;
+    ThreadPollingWakeupOne;
+  end;
+  fSockets.fRead.WakeUp; // also interrupts atpReadSingle.GetOne
+  {$endif USE_WINIOCP}
+end;
+
+function TAsyncConnections.ProcessHttpResume(Sender: TSynThread): boolean;
+var
+  handle: TConnectionAsyncHandle;
+  c: TAsyncConnection;
+  pc: TPollAsyncConnection;
+begin
+  result := false;
+  if (fHttpResumeCount = 0) or Terminated then
+    exit; // ordinary HTTP has no queue and takes only this branch
+  fRelayWorkSafe.Lock;
+  try
+    if fRelayWorkClosed or
+       (fHttpResumeCount = 0) then
+      exit;
+    handle := fHttpResumeQueue[fHttpResumeIndex];
+    inc(fHttpResumeIndex);
+    if fHttpResumeIndex = fHttpResumeCount then
+    begin
+      fHttpResumeIndex := 0;
+      fHttpResumeCount := 0;
+    end;
+  finally
+    fRelayWorkSafe.UnLock;
+  end;
+  result := true; // consumed one control entry, even if its endpoint closed
+  fConnectionLock.ReadOnlyLock;
+  try
+    c := LockedConnectionSearch(handle);
+    if c = nil then
+      exit;
+    fRelayWorkSafe.Lock;
+    try
+      if (not c.ClearFlag(fHttpResumeQueued)) or
+         fRelayWorkClosed or
+         c.HasAnyFlag([fRelayActive, fHttpReadArmed]) then
+        exit;
+      if not c.TryLock(false) then
+      begin
+        // UnlockRelay serializes releasing the lock with installing this waiter
+        if not c.IsClosed then
+          c.SetFlag(fHttpResumeOnUnlock);
+        exit;
+      end;
+    finally
+      fRelayWorkSafe.UnLock;
+    end;
+  finally
+    fConnectionLock.ReadOnlyUnLock;
+  end;
+  pc := c;
+  LockedInc32(@fSockets.fProcessingRead);
+  try
+    try
+      if not THttpAsyncServerConnection(c).ProcessHttpResume(Sender) then
+        fSockets.CloseConnection(pc, 'http resume');
+    except
+      fSockets.CloseConnection(pc, 'http resume exception');
+    end;
+  finally
+    c.UnLock(false);
+    LockedDec32(@fSockets.fProcessingRead);
+  end;
+end;
+
+procedure TAsyncConnections.StopRelayWork;
+{$ifndef USE_WINIOCP}
+var
+  writer: THttpAsyncServer;
+{$endif USE_WINIOCP}
+begin
+  fRelayWorkSafe.Lock;
+  fRelayWorkClosed := true;
+  fHttpResumeIndex := 0;
+  fHttpResumeCount := 0; // only handles, no connection or pair references
+  fHttpResumeQueue := nil;
+  fRelayWorkSafe.UnLock;
+  {$ifndef USE_WINIOCP}
+  if InheritsFrom(THttpAsyncConnections) then
+  begin
+    writer := THttpAsyncConnections(self).fAsyncServer;
+    if (writer <> nil) and
+       (not writer.Suspended) and
+       (GetCurrentThreadId <> writer.ThreadID) then
+    begin
+      WakeupRelayWork; // Terminated is visible in both HTTP writer wait paths
+      writer.WaitFor;
+    end;
+  end;
+  {$endif USE_WINIOCP}
+end;
+
 procedure TAsyncConnections.Shutdown;
 var
   i, n: PtrInt;
@@ -2863,6 +4677,8 @@ begin
     exit;             // use this counter to avoid duplicated calls
   inc(fFlag1);
   Terminate; // mark the accept thread as terminating BEFORE waking its IOCP
+  if acoRelayWork in fOptions then
+    StopRelayWork;
   {$ifdef USE_WINIOCP}
   fIocpAccept.Terminate;  // notify the IOCP queue - no Unsubscribe(fIocpAcceptSub)
   {$endif USE_WINIOCP}
@@ -2923,6 +4739,8 @@ begin
   if fSockets <> nil then
     fSockets.ClosePendingRead; // purge fRead.fPending[]
   {$endif USE_WINIOCP}
+  if acoRelayWork in fOptions then
+    ProcessRelayWork(false); // writers joined; retire remaining queue references
   FreeAndNilSafe(fSockets);    // release main TAsyncConnectionsSockets
   // there may be some trailing connection instances to be released
   if not (acoNoConnectionTrack in fOptions) then // we own them
@@ -2986,6 +4804,23 @@ begin
     client.ShutdownAndClose({rdwr=}false)
   else if not fSockets.Start(result) then
     ConnectionAbortAndNil(result);
+end;
+
+function TAsyncConnections.GC2Ready(EndTix: cardinal): boolean;
+begin
+  repeat
+    fGC2.Safe.Lock;
+    try
+      result := fGC2.Count > 0;
+    finally
+      fGC2.Safe.UnLock;
+    end;
+    if result or
+       (EndTix = 0) then
+      exit;
+    SleepHiRes(10);
+  until Terminated or
+        (GetTickSec > EndTix);
 end;
 
 procedure TAsyncConnections.DoLog(Level: TSynLogLevel; TextFmt: PUtf8Char;
@@ -3052,10 +4887,11 @@ begin
   end;
   if acoNoConnectionTrack in fOptions then
   begin
-    include(aConnection.fFlags, fRegistered); // owned by TAsyncConnections
-    LockedInc32(@fConnectionCount);
+    if not aConnection.SetFlag(fRegistered) then // owned by TAsyncConnections
+      LockedInc32(@fConnectionCount);
   end
   else if {$ifndef USE_WINIOCP} (fThreadReadPoll = nil) or {$endif}
+          (acoEnableTls in fOptions) or // ensures TLS connections are registered
           aAddAndSubscribe then
     // ProcessClientStart() won't delay SuscribeConnection + RegisterConnection
     ConnectionAdd(aConnection);
@@ -3063,9 +4899,214 @@ begin
   if acoVerboseLog in fOptions then
     DoLog(sllTrace, 'ConnectionNew % sock=% count=% gc=%',
       [aConnection, pointer(aSocket), fConnectionCount,
-       ifFromGC in aConnection.fInternalFlags], self);
+       aConnection.HasFlagFast(fFromGC)], self);
   result := true;
   // aConnection owns aSocket; caller must call Start or ConnectionAbortAndNil
+end;
+
+function TAsyncConnections.StartTcpRelay(var aFront, aBack: TNetSocket;
+  aFrontData: pointer; aFrontLen: PtrInt): TNetResult;
+var
+  front, back: TAsyncConnection;
+  frontSocket, backSocket: TNetSocket;
+  frontAddr, backAddr: TNetAddr;
+
+  function RegisterEndpoint(var sock: TNetSocket; const addr: TNetAddr;
+    out conn: TAsyncConnection): boolean;
+  begin
+    conn := fConnectionClass.Create(self, addr);
+    // transfer ownership even if ConnectionNew fails before publication
+    conn.fSocket := sock;
+    sock := nil;
+    result := ConnectionNew(conn.fSocket, conn);
+  end;
+
+begin
+  result := nrNotImplemented;
+  if (acoNoConnectionTrack in fOptions) or
+     not (acoRelayWork in fOptions) then
+    exit;
+  result := nrNoSocket;
+  if Terminated then
+    exit;
+  result := nrInvalidParameter;
+  if (aFront = nil) or
+     (aBack = nil) or
+     (aFront = aBack) or
+     (PtrUInt(aFrontLen) > PtrUInt(ASYNC_RELAY_SLOT_SIZE)) or
+     ((aFrontLen <> 0) and
+      (aFrontData = nil)) then
+    exit;
+  result := aFront.GetTcpPeer(frontAddr);
+  if result <> nrOk then
+    exit;
+  result := aBack.GetTcpPeer(backAddr);
+  if result <> nrOk then
+    exit;
+  front := nil;
+  back := nil;
+  frontSocket := aFront;
+  backSocket := aBack;
+  aFront := nil;
+  aBack := nil;
+  try
+    result := frontSocket.MakeAsync;
+    if result <> nrOk then
+      exit;
+    result := backSocket.MakeAsync;
+    if result <> nrOk then
+      exit;
+    result := nrNoSocket;
+    if not RegisterEndpoint(frontSocket, frontAddr, front) or
+       not RegisterEndpoint(backSocket, backAddr, back) or
+       not front.TryLock(false) then
+      exit;
+    try
+      if not back.TryLock(false) then
+        exit;
+      try
+        if aFrontLen <> 0 then
+          front.fRd.Append(aFrontData, aFrontLen);
+        if front.StartRelay(back) then
+          result := nrOk;
+      finally
+        back.UnLock(false);
+      end;
+    finally
+      front.UnLock(false);
+    end;
+  finally
+    if result <> nrOk then
+    begin
+      ConnectionAbortAndNil(back);
+      ConnectionAbortAndNil(front);
+      if backSocket <> nil then
+        backSocket.Close;
+      if frontSocket <> nil then
+        frontSocket.Close;
+    end;
+  end;
+end;
+
+function TAsyncRelayConnection.OnRead: TPollAsyncSocketOnReadWrite;
+begin
+  result := soClose; // reads are enabled only by the relay
+end;
+
+function TAsyncRelayDialConnection.TakeFrontend: TNetSocket;
+begin
+  fOwner.fRelayWorkSafe.Lock;
+  result := fFrontSocket;
+  fFrontSocket := nil;
+  fOwner.fRelayWorkSafe.UnLock;
+end;
+
+procedure TAsyncRelayDialConnection.CloseFrontend;
+var
+  sock: TNetSocket;
+begin
+  sock := TakeFrontend;
+  if sock <> nil then
+    sock.Close;
+end;
+
+procedure TAsyncRelayDialConnection.OnClose;
+begin
+  inherited OnClose;
+  CloseFrontend;
+end;
+
+function TAsyncRelayDialConnection.AfterWrite: TPollAsyncSocketOnReadWrite;
+var
+  front: TAsyncConnection;
+  sock: TNetSocket;
+begin
+  result := soClose;
+  if not fOwner.fSockets.FinishConnect(self) then
+    exit;
+  sock := TakeFrontend;
+  if sock = nil then
+    exit; // stopped while connect was completing
+  front := nil;
+  try
+    front := fOwner.fConnectionClass.Create(fOwner, fFrontAddr);
+    front.fSocket := sock;
+    sock := nil;
+    if not fOwner.ConnectionNew(front.fSocket, front) or
+       not front.TryLock(false) then
+      exit;
+    try
+      // POSIX: ProcessWrite retires the connect write subscription as it returns
+      // IOCP: existing association is reused for recv/send
+      if front.StartRelay(self, {aPeerDialed=}true) then
+        result := soContinue;
+    finally
+      front.UnLock(false);
+    end;
+  finally
+    if result = soClose then
+    begin
+      fOwner.ConnectionAbortAndNil(front);
+      if sock <> nil then
+        sock.Close;
+    end;
+  end;
+end;
+
+function TAsyncConnections.DialTcpRelay(var aFront: TNetSocket;
+  const aUpstream: TNetAddr): TNetResult;
+var
+  dial: TAsyncRelayDialConnection;
+  frontAddr, upstream: TNetAddr;
+  sock: TNetSocket;
+begin
+  result := nrNotImplemented;
+  if (not (acoRelayWork in fOptions)) or
+     (acoNoConnectionTrack in fOptions) then
+    exit;
+  result := nrNoSocket;
+  if Terminated then
+    exit;
+  result := nrInvalidParameter;
+  if (not (aUpstream.Family in [nfIP4, nfIP6])) or
+     (aUpstream.Port = 0) then
+    exit;
+  result := aFront.GetTcpPeer(frontAddr);
+  if result <> nrOk then
+    exit;
+  upstream := aUpstream;
+  sock := upstream.NewSocket(nlTcp);
+  result := nrNoSocket;
+  if sock = nil then
+    exit;
+  dial := nil;
+  try
+    dial := TAsyncRelayDialConnection.Create(self, upstream);
+    dial.fSocket := sock;
+    sock := nil;
+    dial.fFrontAddr := frontAddr;
+    dial.fFrontSocket := aFront;
+    dial.SetFlag(fRelayDial);
+    aFront := nil;
+    result := dial.fFrontSocket.MakeAsync;
+    if result <> nrOk then
+      exit;
+    result := dial.fSocket.MakeAsync;
+    if result <> nrOk then
+      exit;
+    result := nrNoSocket;
+    if not ConnectionNew(dial.fSocket, dial) then
+      exit;
+    // completion may run immediately: all state is published before posting
+    result := fSockets.StartConnect(dial, upstream);
+  finally
+    if result <> nrOk then
+    begin
+      ConnectionAbortAndNil(TAsyncConnection(dial));
+      if sock <> nil then
+        sock.Close;
+    end;
+  end;
 end;
 
 function TAsyncConnections.LockedConnectionDelete(aConnection: TAsyncConnection;
@@ -3086,7 +5127,7 @@ begin
     if acoVerboseLog in fOptions then
       DoLog(sllTrace, 'ConnectionDelete % ndx=% count=% %',
         [aConnection, aIndex, n, MicroSecFrom(start)], self);
-    exclude(aConnection.fFlags, fRegistered); // only after actual registry removal
+    aConnection.ClearFlag(fRegistered); // only after actual registry removal
     AddGC(aConnection, 'LockedConnectionDelete'); // delayed released
     result := true;
   except
@@ -3099,7 +5140,8 @@ var
   c: ^TPollAsyncConnection;
   i, n: PtrInt;
 begin
-  include(conn.fFlags, fRegistered); // owned by TAsyncConnections from now on
+  if conn.SetFlag(fRegistered) then // already registered or being added
+    exit; // don't insert the same instance twice
   fConnectionLock.WriteLock;
   try
     n := fConnectionCount;
@@ -3138,7 +5180,7 @@ begin
   if (aConnection = nil) or // Terminated not here to avoid leaks
      (aConnection.Handle <= 0) then
     exit;
-  if not (fRegistered in aConnection.fFlags) then // not yet owned
+  if not aConnection.HasFlag(fRegistered) then // not yet owned
   begin
     // this connection was not part of fConnection[] list nor subscribed
     // e.g. HTTP/1.0 short request
@@ -3330,6 +5372,8 @@ begin
     end;
     // impossible to lock this connection: retry ASAP (same algo than WaitLock)
     result := nil;
+    if WaitTimeoutMS = 0 then
+      exit;
     tix := mormot.core.os.GetTickCount64;
     if endtix = 0 then
       endtix := tix + WaitTimeoutMS // never wait forever
@@ -3354,6 +5398,12 @@ begin
   conn := ConnectionFindAndLock(Handle, cWrite, @i);
   if conn <> nil then
     try
+      if conn.HasFlagFast(fRelayActive) then
+      begin
+        // closing on the relay owner keeps pending socket I/O serialized
+        result := conn.QueueRelayClose;
+        exit;
+      end;
       if not fSockets.Stop(conn, 'ConnectionRemove') then
         DoLog(sllDebug, 'ConnectionRemove: Stop=false for %', [conn], self);
       result := LockedConnectionDelete(conn, i);
@@ -3372,11 +5422,11 @@ begin
   c := aConnection;
   aConnection := nil;
   if (c = nil) or
-     (ifInGC in c.fInternalFlags) then
+     c.HasFlag(fInGC) then
     exit;
   if c.fSocket = aCallerSocket then
     c.fSocket := nil; // the accept caller will close its rejected socket
-  if fRegistered in c.fFlags then // owned connection
+  if c.HasFlag(fRegistered) then // owned connection
     fSockets.CloseConnection(TPollAsyncConnection(c), 'ConnectionAbortAndNil')
   else
     c.Free; // ConnectionNew never registered this instance
@@ -3385,13 +5435,7 @@ end;
 procedure TAsyncConnections.EndConnection(connection: TAsyncConnection);
 begin
   if acoNoConnectionTrack in fOptions then
-  begin
-    if ifInGC in connection.fInternalFlags then
-      exit;
-    exclude(connection.fFlags, fRegistered); // not owned any more
-    LockedDec32(@fConnectionCount);          // before publication to GC
-    AddGC(connection, 'EndConnection');      // also accepts close at shutdown
-  end
+    AddGC(connection, 'EndConnection', {aUnregister=}true) // also at shutdown
   else
     ConnectionDelete(connection);
 end;
@@ -3482,7 +5526,9 @@ var
   idle: array of TAsyncConnection;
   idles: integer;
   sec, allowed, gc: cardinal;
+  pair: TAsyncConnectionRelay;
   c: TAsyncConnection;
+  memclean: boolean;
   start: Int64;
 begin
   if Terminated or
@@ -3514,18 +5560,27 @@ begin
     for i := 0 to fConnectionCount - 1 do
     begin
       c := fConnection[i];
-      if fWasActive in c.fFlags then
+      if c.HasFlagFast(fHttpExchange) then
       begin
+        pair := c.AcquireRelay;
+        if pair <> nil then
+          try
+            if (pair is THttpAsyncExchange) and
+               (pair.fEndpoint[ardForward] = c.Handle) then
+              THttpAsyncExchange(pair).CheckIdle(sec);
+          finally
+            pair.Release;
+          end;
+      end;
+      if c.ConsumeActivity(memclean) then
         // update activity flags once per second on each connection
-        c.fFlags := c.fFlags - [fWasActive, fMemClean];
-        c.fLastOperation := sec;
-      end
+        c.fLastOperation := sec
       else // inactive connection
       begin
         // check if some working memory could be released
         if (gc <> 0) and
            (c.fLastOperation < gc) and
-           not (fMemClean in c.fFlags) then
+           not memclean then
           inc(gced, c.ReleaseMemoryOnIdle);
         // check if OnLastOperationIdle events should be triggerred
         if (allowed <> 0) and
@@ -3637,7 +5692,7 @@ begin
     // initial accept() will be directly redirected to atpReadPending threads
     // with no initial fRead.SubScribe() to speed up e.g. HTTP/1.0
     fSockets.fRead.AddOnePending(TPollSocketTag(Sender), [pseRead],
-      {aSearchExisting=} false{ifFromGC in Sender.fInternalFlags});
+      {aSearchExisting=} false{Sender.HasFlagFast(fFromGC)});
     ThreadPollingWakeupOne;
     result := true; // no Subscribe() -> delayed in atpReadPending if needed
   end
@@ -3774,7 +5829,27 @@ begin
   fProcessName := Join(['=AW:', ProcessName]); // for DoExecute main thread
   inherited Create(OnStart, OnStop, aConnectionClass, ProcessName, aLog,
     aOptions, aThreadPoolCount);
+  fTlsHandshakeLimit := fThreadPoolCount;
+  {$ifndef USE_WINIOCP}
+  if fThreadReadPoll <> nil then
+    dec(fTlsHandshakeLimit); // polling thread is not a processing thread
+  {$endif USE_WINIOCP}
+  fTlsHandshakeLimit := fTlsHandshakeLimit shr 1;
+  if fTlsHandshakeLimit = 0 then
+    fTlsHandshakeLimit := 1;
   // binding will be done in Execute
+end;
+
+constructor TAsyncServer.CreateRelay(const aPort: RawUtf8;
+  const aUpstream: TNetAddr; const aProcessName: RawUtf8; aLog: TSynLogClass;
+  aThreadPoolCount: integer);
+begin
+  if not (aUpstream.Family in [nfIP4, nfIP6]) or
+     (aUpstream.Port = 0) then
+    EAsyncConnections.RaiseUtf8('%.CreateRelay: invalid upstream address', [self]);
+  fRelayUpstream := aUpstream;
+  Create(aPort, nil, nil, TAsyncRelayConnection, aProcessName, aLog,
+    [acoRelayWork], aThreadPoolCount);
 end;
 
 procedure TAsyncServer.WaitStarted(seconds: integer);
@@ -3845,7 +5920,7 @@ begin
     begin
       if host = '0.0.0.0' then
         host := '127.0.0.1';
-      port := fSockPort;
+      port := fServer.Port;
     end;
     DoLog(sllDebug, 'Shutdown %:% accept release request', [host, port], self);
     if NewSocket(host, port{%H-}, nl, false, 10, 0, 0, 0, touchandgo) = nrOk then
@@ -3891,27 +5966,45 @@ end;
 
 procedure TAsyncServer.OnFirstReadDoTls(Sender: TPollAsyncConnection);
 begin
-  // slow TLS processs is done from ProcessRead in a sub-thread
-  if (fServer = nil) or
-     (Sender.fSecure <> nil) then // paranoid
-    EAsyncConnections.RaiseUtf8('Unexpected %.OnFirstReadDoTls', [self]);
-  if not fServer.TLS.Enabled then  // if not already done in WaitStarted()
+  // limit the number of concurrent TLS handshakes
+  if InterlockedIncrement(fTlsHandshakeCount) > fTlsHandshakeLimit then
   begin
-    fGC1.Safe.Lock; // load certificates once from first connected thread
-    try
-      if not fServer.TLS.Enabled then
-        fServer.DoTlsAfter(cstaBind);  // validate certificates now
-    finally
-      fGC1.Safe.UnLock;
-    end;
+    InterlockedDecrement(fTlsHandshakeCount);
+    Sender.fSocket.SetLinger(-1); // don't block in close()
+    EAsyncConnections.RaiseUtf8('%.Too many TLS handshakes', [self]);
   end;
-  // TAsyncServer.Execute made Accept(async=false) if acoEnableTls was set
-  Sender.fSecure := NewNetTls;  // should work since DoTlsAfter() was fine
-  Sender.fSecure.AfterAccept(Sender.fSocket, fServer.TLS, nil, nil);
-  Sender.fSocket.MakeAsync;     // as expected by our asynchronous code
-  if acoVerboseLog in fOptions then
-    DoLog(sllTrace, 'AfterAccept % %',
-      [Sender.fSocket, Sender.fSecure.GetCipherName], Sender);
+  try
+    // slow TLS processs is done from ProcessRead in a sub-thread
+    if (fServer = nil) or
+       (Sender.fSecure <> nil) then // paranoid
+      EAsyncConnections.RaiseUtf8('Unexpected %.OnFirstReadDoTls', [self]);
+    if not fServer.TLS.Enabled then // if not already done in WaitStarted()
+    begin
+      fGC1.Safe.Lock; // load certificates once from first connected thread
+      try
+        if not fServer.TLS.Enabled then
+          fServer.DoTlsAfter(cstaBind);
+      finally
+        fGC1.Safe.UnLock;
+      end;
+    end;
+    // note: both OpenSSL and SChannel can retry on this non-blocking socket
+    Sender.fSecure := NewNetTls;
+    try
+      Sender.fSecure.AfterAccept(Sender.fSocket, fServer.TLS, nil, nil);
+    except
+      // ProcessRead will close the socket: don't attempt TLS close_notify
+      if Sender.fSecure <> nil then
+        Sender.fSecure.SocketClosed;
+      Sender.fSocket.SetLinger(-1);
+      raise;
+    end;
+    if acoVerboseLog in fOptions then
+      DoLog(sllTrace, 'AfterAccept % %',
+        [Sender.fSocket, Sender.fSecure.GetCipherName], Sender);
+  finally
+    InterlockedDecrement(fTlsHandshakeCount);
+  end;
 end;
 
 procedure TAsyncServer.SetExecuteState(State: THttpServerExecuteState);
@@ -3928,9 +6021,11 @@ end;
 procedure TAsyncServer.DoExecute;
 var
   {$ifdef USE_WINIOCP}
+  waitms: cardinal;
   sub: PWinIocpSubscription;
   s: TNetSocket;
   e: TWinIocpEvent;
+  wakeup: boolean;
   {$ifdef IOCP_ACCEPT_PREALLOCATE_SOCKETS}
   sockets: TNetSocketDynArray;
   socketsalloc: PtrInt;
@@ -3948,7 +6043,14 @@ var
   bytes: cardinal;
   len: integer; // should be integer
   sin: TNetAddr;
+  relay: boolean;
 begin
+  relay := fRelayUpstream.Family <> nfUnknown;
+  {$ifdef USE_WINIOCP}
+  waitms := INFINITE;
+  if relay then
+    waitms := 500; // raw relay listeners have no separate HTTP idle thread
+  {$endif USE_WINIOCP}
   // Accept() incoming connections
   // and Send() output packets in the background if fExecuteAcceptOnly=false
   try
@@ -3963,6 +6065,11 @@ begin
     fServer.BindPort(fSockPort, nlTcp, acoReusePort in fOptions);
     if not fServer.SockIsDefined then // paranoid check
       EAsyncConnections.RaiseUtf8('%.Execute: bind % failed', [self, fSockPort]);
+    // the SO_LINGER=5 of BindPort() is inherited by accepted sockets on Linux:
+    // close() could block its caller (e.g. AsyncResponseEnd) up to 5 seconds
+    // with unacknowledged data - ask for a normal asynchronous close instead
+    // (a client completing its handshake before this line still inherits it)
+    fServer.Sock.SetLinger(-1);
     {$ifdef USE_WINIOCP}
     fIocpAcceptSub := fIocpAccept.Subscribe(fServer.Sock, 0);
     if not fIocpAccept.PrepareNext('first', fIocpAcceptSub, wieAccept) then
@@ -3972,13 +6079,19 @@ begin
     socketsalloc := 0; // we have pre-allocated 10000 sockets
     {$endif IOCP_ACCEPT_PREALLOCATE_SOCKETS}
     {$else}
-    async := false; // at least first Accept() will be blocking
+    async := (acoRelayWork in fOptions) and
+             not fExecuteAcceptOnly;
     if not fExecuteAcceptOnly then
-      // setup the main bound connection to be polling together with the writes
+    begin
+      // the owner must be wakeable even before the first incoming connection
+      if async and
+         (fServer.Sock.MakeAsync <> nrOk) then
+        EAsyncConnections.RaiseUtf8('%.Execute: accept nonblocking', [self]);
       if fSockets.fWrite.Subscribe(fServer.Sock, [pseRead], {tag=}0) then
-        fSockets.fWrite.PollForPendingEvents(0) // actually subscribe
+        fSockets.fWrite.PollForPendingEvents(0)
       else
         EAsyncConnections.RaiseUtf8('%.Execute: accept subscribe', [self]);
+    end;
     {$endif USE_WINIOCP}
     // main socket accept/send processing loop
     SetExecuteState(esRunning);
@@ -3987,9 +6100,19 @@ begin
     begin
       PQWord(@notif)^ := 0; // direct blocking accept() by default
       {$ifdef USE_WINIOCP}
-      sub := fIocpAccept.GetNext(INFINITE, e, bytes);
+      ProcessRelayWork;
+      if relay then
+        ProcessIdleTix(self, mormot.core.os.GetTickCount64);
+      wakeup := false;
+      sub := fIocpAccept.GetNext(waitms, e, bytes, @wakeup);
       if sub = nil then
-        break; // terminated
+        if wakeup or
+           (relay and
+            (not Terminated) and
+            (not fIocpAccept.Terminated)) then
+          continue // owner work or relay idle timeout
+        else
+          break; // terminated
       try
       res := nrFatalError;
       case e of
@@ -4042,9 +6165,7 @@ begin
               end;
             end;
             // prepare the accepted client only if initialization succeeded
-            // (TLS connections remain blocking until TLS setup is finished)
-            if (res = nrOk) and
-               not (acoEnableTls in fOptions) then
+            if res = nrOk then
             begin
               res := client.MakeAsync;
               if res <> nrOk then
@@ -4065,15 +6186,18 @@ begin
       begin
       {$else}
       bytes := 0; // only set with IOCP (wieSend)
-      if async and
-         not fSockets.fWrite.GetOne(1000, 'AW', notif) then
-        continue;
+      if async then
+      begin
+        ProcessRelayWork;
+        if not fSockets.fWrite.GetOne(1000, 'AW', notif) then
+          continue;
+      end;
       if ResToTag(notif) = 0 then // no tag = main accept()
       begin
         // could we Accept one or several incoming connection(s)?
         {DoLog(sllCustom1, 'Execute: before accepted=%', [fAccepted], self);}
-        res := fServer.Sock.Accept(client, sin, // = accept4() on Linux
-          {async=}not (acoEnableTls in fOptions), @err); // see OnFirstReadDoTls
+        res := fServer.Sock.Accept(client, sin, {async=}true, @err);
+        // = accept4() on Linux
       {$endif USE_WINIOCP}
         {DoLog(sllTrace, 'Execute: Accept(%)=% sock=% #% hi=%', [fServer.Port,
           _NR[res], pointer(client), fAccepted, fConnectionHigh], self);}
@@ -4101,14 +6225,17 @@ begin
             continue;
           end
           // ensure we don't have too many connections on this server instance
-          {$ifdef USE_WINIOCP}
-          else if fSockets.fIocpRecvSend.Count > fMaxConnections then
-          {$else}
-          else if (fSockets.fRead.Count > fMaxConnections) or
+          else if ((relay or
+                   (acoEnableTls in fOptions)) and
+                  (fConnectionCount >= fMaxConnections)) or
+                  {$ifdef USE_WINIOCP}
+                  (fSockets.fIocpRecvSend.Count > fMaxConnections) then
+                  {$else}
+                  (fSockets.fRead.Count > fMaxConnections) or
                   (fSockets.fRead.Pending > fMaxPending) then
-             // map THttpAsyncServer.HttpQueueLength property value
-             // (compare Pending, not PendingCount which includes consumed events)
-          {$endif USE_WINIOCP}
+                  // map THttpAsyncServer.HttpQueueLength property value (compare
+                  // Pending, not PendingCount which includes consumed events)
+                  {$endif USE_WINIOCP}
           begin
             client.ShutdownAndClose({rdwr=}false); // e.g. for load balancing
             if Terminated then
@@ -4129,6 +6256,17 @@ begin
         // if we reached here, we have accepted a connection -> process
         inc(fAccepted);
         start := 0; // reset sleep pace if no error
+        if relay then
+        begin
+          try
+            res := DialTcpRelay(client, fRelayUpstream);
+            if res <> nrOk then
+              DoLog(sllDebug, 'Execute: relay dial failed as %', [_NR[res]], self);
+          finally
+            client.Close; // still owned here if dial rejected it before transfer
+          end;
+          continue;
+        end;
         if ConnectionCreate(client, sin, connection) then
         begin
           // no log here, because already done in ConnectionNew and Start()
@@ -4198,6 +6336,7 @@ var
   {$ifdef USE_WINIOCP}
   e: TWinIocpEvent;
   sub: PWinIocpSubscription;
+  wakeup: boolean;
   {$endif USE_WINIOCP}
 begin
   try
@@ -4207,10 +6346,15 @@ begin
         ThreadClientsConnect;
     while not Terminated do
     begin
+      ProcessRelayWork;
       {$ifdef USE_WINIOCP}
-      sub := fIocpAccept.GetNext(INFINITE, e, bytes);
+      wakeup := false;
+      sub := fIocpAccept.GetNext(INFINITE, e, bytes, @wakeup);
       if sub = nil then
-        break; // terminated
+        if wakeup then
+          continue
+        else
+          break; // terminated
       try
         if e <> wieSend then
           continue;
@@ -4273,6 +6417,12 @@ begin
   // inherited AfterCreate; // void parent method
 end;
 
+procedure THttpAsyncClientConnection.OnClose;
+begin
+  inherited OnClose;
+  NotifyStateChange(hcsFailed); // ignored after any terminal state
+end;
+
 procedure THttpAsyncClientConnection.BeforeDestroy;
 begin
   fHttp.ProcessDone; // ContentStream.Free
@@ -4285,6 +6435,11 @@ var
   previous: THttpRequestState;
 begin
   // cut-down version of THttpAsyncServerConnection.OnRead
+  if fTerminal then
+  begin
+    result := soClose; // no further HTTP response expected on this socket
+    exit;
+  end;
   if (acoVerboseLog in fOwner.Options) and
      not (acoNoLogRead in fOwner.Options) then
    fOwner.fLogClass.Add.LogEscape(sllTrace,
@@ -4328,27 +6483,41 @@ begin
     end;
   until (fHttp.State = hrsWaitProcessing) or
         (fHttp.State >= hrsErrorPayloadTooLarge);
-  if (fHttp.State = hrsWaitProcessing) and
-     (result = soContinue) then
-    result := NotifyStateChange(hcsFinished);
+  fRd.Remove(fRd.Len - st.Len); // retain only the unconsumed suffix
   if result = soContinue then
-    exit;
+    if fHttp.State = hrsWaitProcessing then
+    begin
+      result := NotifyStateChange(hcsFinished);
+      if result <> soContinue then
+        result := soClose;
+      exit; // the consumer may close a successfully completed request
+    end
+    else if fHttp.State < hrsErrorPayloadTooLarge then
+      exit
+    else
+      result := soClose;
   fOwner.DoLog(sllWarning, 'OnRead=%: state=%',
     [ToText(result)^, HTTP_STATE[fHttp.State]], self);
   NotifyStateChange(hcsFailed);
+  result := soClose;
 end;
 
 function THttpAsyncClientConnection.AfterWrite: TPollAsyncSocketOnReadWrite;
 var
   data: PByte;
   datalen: integer; // warning: datalen should be defined as integer, not PtrInt
+  exchange: THttpAsyncExchange;
 begin
+  exchange := nil;
+  if HasFlagFast(fHttpExchange) then
+    exchange := THttpAsyncExchange(fRelay); // endpoint lock owns attachment
   repeat // just to avoid a goto
     result := soClose; // e.g. unexpected state
     case fHttp.State of
       hrsConnect:
         begin
-          exclude(fInternalFlags, ifWriteWait);
+          if not fOwner.fSockets.FinishConnect(self) then
+            break; // report a refused connection before sending any HTTP header
           // setup any TLS communication once connected (if needed)
           if Assigned(fSecure) then
             try
@@ -4368,12 +6537,40 @@ begin
           fHttp.Head.Reset;
           fHttp.Head.Append([
             fHttp.CommandMethod, ' /', fHttp.CommandUri, ' HTTP/1.1'#13#10 +
-            'Host: ', fHttp.Host, #13#10 +
-            'Connection: Keep-Alive'#13#10]);
-          if fHttp.Headers <> '' then // after PurgeHeaders(trim=true)
+            'Host: ', fHttp.Host, #13#10]);
+          if exchange = nil then
+            fHttp.Head.AppendShort('Connection: Keep-Alive'#13#10)
+          else if exchange.fUpgrade <> '' then
+            fHttp.Head.Append(['Connection: Upgrade'#13#10'Upgrade: ',
+              exchange.fUpgrade, #13#10])
+          else
+            fHttp.Head.AppendShort('Connection: close'#13#10);
+          if fHttp.Headers <> '' then
             fHttp.Head.Append([fHttp.Headers, #13#10]);
-          fHttp.Head.Append(['User-Agent: ', fHttp.UserAgent, #13#10]);
-          // no Content-Encoding Content-Length Content-Type support yet
+          if exchange <> nil then
+          begin
+            if exchange.fRequestLength >= 0 then
+            begin
+              fHttp.Head.AppendShort('Content-Length: ');
+              fHttp.Head.Append(exchange.fRequestLength);
+              fHttp.Head.AppendCRLF;
+            end;
+          end
+          else if not fProxyHeaders then
+            fHttp.Head.Append(['User-Agent: ', fHttp.UserAgent, #13#10]);
+          if (exchange = nil) and
+             ((fRequestBody <> '') or
+              (fHttp.ContentType <> '')) then
+          begin
+            fHttp.Head.AppendShort('Content-Length: ');
+            fHttp.Head.Append(length(fRequestBody));
+            fHttp.Head.AppendCRLF;
+          end;
+          if fHttp.ContentType <> '' then
+          begin
+            fHttp.Head.Append(['Content-Type: ', fHttp.ContentType, #13#10]);
+            fHttp.ContentType := ''; // next use belongs to the upstream response
+          end;
           fHttp.Head.AppendCRLF; // end of header
           // allow customization
           fHttp.State := hrsSendHeaders;
@@ -4384,24 +6581,59 @@ begin
           data := fHttp.Head.Buffer;
           datalen := fHttp.Head.Len;
           fHttp.Head.Reset;
-          if fOwner.fSockets.RawWrite(self, data, datalen) and
-             (datalen = 0) then
+          if not fOwner.fSockets.RawWrite(self, data, datalen) then
+            break;
+          if datalen <> 0 then
           begin
-            // prepare for incoming response
-            fHttp.Headers := '';
-            fHttp.Options := [hroHeadersUnfiltered]; // useful as proxy
-            fHttp.State := hrsGetCommand;
-            result := NotifyStateChange(hcsAfterSendHeaders);
-            if (result = soContinue) and
-               fOwner.fSockets.SubscribeConnection('connect', self, pseRead) then
-              result := soDone; // register read + caller will unregister write
+            fWr.Append(data, datalen); // ProcessWrite owns the remaining bytes
+            result := soContinue;
+            exit;
           end;
         end;
+      hrsSendHeaders:
+        ; // ProcessWrite drained the pending request header
+    else
+      break;
+    end;
+    if exchange <> nil then
+    begin
+      fHttp.Headers := '';
+      fHttp.Options := [hroHeadersUnfiltered, hroStrictFramingHeaders];
+      fHttp.State := hrsGetCommand;
+      if exchange.ClientHeadersSent(self) then
+        result := soContinue
+      else
+        result := soClose;
+      exit;
+    end;
+    if fRequestBody <> '' then
+    begin
+      // only after every header byte was accepted, including short IOCP sends
+      data := pointer(fRequestBody);
+      datalen := length(fRequestBody);
+      if not fOwner.fSockets.RawWrite(self, data, datalen) then
+        break;
+      if datalen <> 0 then
+        fWr.Append(data, datalen);
+      fRequestBody := '';
+      if datalen <> 0 then
+      begin
+        result := soContinue; // ProcessWrite will drain the unsent suffix
+        exit;
+      end;
+    end;
+    fHttp.Headers := '';
+    fHttp.Options := [hroHeadersUnfiltered];
+    fHttp.State := hrsGetCommand;
+    result := NotifyStateChange(hcsAfterSendHeaders);
+    if (result = soContinue) and
+       fOwner.fSockets.SubscribeClientRead(self) then
+    begin
+      result := soDone;
+      exit;
     end;
     break;
   until true;
-  if result = soDone then
-    exit;
   fOwner.DoLog(sllWarning, 'AfterWrite=%: state=%',
     [ToText(result)^, HTTP_STATE[fHttp.State]], self);
   NotifyStateChange(hcsFailed);
@@ -4409,9 +6641,16 @@ begin
 end;
 
 function THttpAsyncClientConnection.NotifyStateChange(
-  state: TOnHttpClientState): TPollAsyncSocketOnReadWrite;
+  state: TOnHttpClientState; aStartFailed: boolean): TPollAsyncSocketOnReadWrite;
 begin
   result := soContinue;
+  if fTerminal then
+    exit;
+  if state in [hcsFinished, hcsFailed] then
+  begin
+    fTerminal := true; // before calling user code, even if not subscribed
+    fStartFailed := aStartFailed;
+  end;
   if Assigned(fOnStateChanged) and
      (state in fOnStateChange) then
     try
@@ -4437,30 +6676,23 @@ function THttpAsyncClientConnections.StartRequest(aSender: TObject;
   const aDestFileName: TFileName; aTls: PNetTlsContext;
   const aOnStateChanged: TOnHttpClientAsync;
   aConnection: PHttpAsyncClientConnection;
-  aOnStateChange: TOnHttpClientStates): TNetResult;
+  aOnStateChange: TOnHttpClientStates; const aBody: RawByteString;
+  const aContentType: RawUtf8; aExchange: THttpAsyncExchange;
+  aAddress: PNetAddr; aProxyHeaders: boolean; const aHost: RawUtf8): TNetResult;
 var
   addr: TNetAddr;
   sock: TNetSocket;
   h: THandle;
   c: THttpAsyncClientConnection;
   tls: boolean;
-  tag: TPollSocketTag absolute c;
 
   procedure HandleCleanup; // sub-function for FPC Win64-aarch64 compilation
   begin
     try
-      c.NotifyStateChange(hcsFailed);
+      c.NotifyStateChange(hcsFailed, {aStartFailed=}true);
       fOwner.DoLog(sllDebug, 'StartRequest(% %/%)=%',
         [aMethod, aUrl.Server, aUrl.Address, ToText(result)^], self);
     finally
-      {$ifdef USE_WINIOCP}
-      // ConnectEx was prepared on the accept queue, not the recv/send queue
-      if c.fIocpSub <> nil then
-      begin
-        fOwner.fIocpAccept.Unsubscribe(c.fIocpSub);
-        c.fIocpSub := nil; // a terminated queue keeps its entry until Destroy
-      end;
-      {$endif USE_WINIOCP}
       fOwner.ConnectionAbortAndNil(TAsyncConnection(c), sock);
       sock.ShutdownAndClose({rdwr=}false); // not transferred by ConnectionNew
       if (aDestFileName <> '') and
@@ -4473,6 +6705,14 @@ var
 begin
   if aConnection <> nil then
     aConnection^ := nil;
+  if (length(aBody) > MaxHttpInMemSize) or
+     HasControlChars(pointer(aContentType), length(aContentType)) or
+     HasControlChars(pointer(aHost), length(aHost)) or
+     (PosExChar(' ', aHost) <> 0) then
+  begin
+    result := nrInvalidParameter;
+    exit;
+  end;
   // validate the input parameters
   if (fOwner = nil) or
      ((aOnStateChange <> []) and
@@ -4481,6 +6721,17 @@ begin
   else if (aMethod = '') or
           (aUrl.Server = '') then
     result := nrNotFound
+  else if aExchange <> nil then
+    if (aAddress = nil) or
+       aUrl.Https or
+       (aTls <> nil) or
+       not (aUrl.Layer in [nlTcp, nlUnix]) then
+      result := nrInvalidParameter
+    else
+    begin
+      addr := aAddress^; // immutable, resolved during proxy configuration
+      result := nrOk;
+    end
   else
     result := addr.SetFrom(aUrl.Server, aUrl.Port, nlTcp);
   if result <> nrOk then
@@ -4492,11 +6743,19 @@ begin
   // create a new HttpAsyncClientConnection instance (and its socket)
   c := THttpAsyncClientConnection.Create(fOwner, addr){%H-};
   try
+    c.fSender := aSender;
+    c.fOnStateChange := aOnStateChange;
+    c.fOnStateChanged := aOnStateChanged;
     result := nrNoSocket;
-    sock := addr.NewSocket(nlTcp);
+    if aExchange <> nil then
+      sock := addr.NewSocket(aUrl.Layer)
+    else
+      sock := addr.NewSocket(nlTcp);
     if sock = nil then
       exit;
-    sock.MakeAsync;
+    result := sock.MakeAsync;
+    if result <> nrOk then
+      exit;
     result := nrRefused;
     if not fOwner.ConnectionNew(sock, c) then
       exit;
@@ -4515,24 +6774,28 @@ begin
         TFileStreamEx.CreateFromHandle(h, aDestFileName);
       include(c.fHttp.ResponseFlags, rfContentStreamNeedFree);
     end;
+    c.fRequestBody := aBody;
+    c.fHttp.ContentType := aContentType;
     c.fHttp.CommandMethod := aMethod;
     c.fHttp.CommandUri := aUrl.Address;
     c.fHttp.UserAgent := fUserAgent;
-    if aHeaders <> '' then
+    c.fProxyHeaders := aProxyHeaders or
+                       (aExchange <> nil);
+    if c.fProxyHeaders then
+      c.fHttp.Headers := aHeaders // already filtered by the proxy, no lossy purge
+    else if aHeaders <> '' then
       c.fHttp.Headers := PurgeHeaders(aHeaders, {trim=}true);
     c.fHttp.Head.Reserve(2048); // prepare for 2KB headers
     tls := (aTls <> nil) or aUrl.Https;
-    if aUrl.Port = DEFAULT_PORT[tls] then
+    if aHost <> '' then
+      c.fHttp.Host := aHost // already parsed and validated by the caller
+    else if (aExchange <> nil) and
+            (aUrl.Layer = nlUnix) then
+      c.fHttp.Host := 'localhost'
+    else if aUrl.Port = DEFAULT_PORT[tls] then
       c.fHttp.Host := aUrl.Server
     else
       Join([aUrl.Server, ':', aUrl.Port], c.fHttp.Host);
-    if Assigned(aOnStateChanged) and
-       (aOnStateChange <> []) then
-    begin
-      c.fSender := aSender;
-      c.fOnStateChange := aOnStateChange;
-      c.fOnStateChanged := aOnStateChanged;
-    end;
     // optionally prepare for TLS
     result := nrNotImplemented;
     if tls then
@@ -4544,21 +6807,14 @@ begin
         exit;
       c.fSecureHost := aUrl.Server; // no port involved in SNI
     end;
-    // start async events subscription and connection
-    include(c.fInternalFlags, ifWriteWait); // until AfterWrite is connected
-    {$ifdef USE_WINIOCP}
-    if c.fIocpSub = nil then
-      c.fIocpSub := fOwner.fIocpAccept.Subscribe(c.fSocket, tag);
-    if fOwner.fIocpAccept.PrepareNext('client', c.fIocpSub, wieConnect) then
-      result := nrOk;
-    {$else}
-    result := addr.SocketConnect(c.fSocket, -1); // ms=-1 for non-blocking
-    if result <> nrOk then
-      exit;
-    result := nrNoSocket;
-    if fOwner.fSockets.SubscribeConnection('client', c, pseWrite) then
-      result := nrOk;
-    {$endif USE_WINIOCP}
+    if aExchange <> nil then
+    begin
+      result := nrInvalidParameter;
+      if not aExchange.BindEndpoint(c, ardReverse) then
+        exit;
+    end;
+    // publish only after the request and its callbacks are initialized
+    result := fOwner.fSockets.StartConnect(c, addr);
   finally
     if result <> nrOk then
       HandleCleanup
@@ -4581,6 +6837,11 @@ begin
   // fHttp.Reset did clear the options of the previous request on this
   // kept-alive connection, e.g. hroHeadersUnfiltered from hsoHeadersUnfiltered
   fHttp.Options := fServer.fDefaultRequestOptions;
+  if Assigned(fServer.fOnEarlyRequest) then
+  begin
+    SetFlag(fHttpProbe);
+    fHttp.Options := fHttp.Options + [hroHeadersUnfiltered, hroStrictFramingHeaders];
+  end;
   fHeadersSec := 0;
   fBytesRecv := 0; // reset stats
   fBytesSend := 0;
@@ -4612,6 +6873,14 @@ begin
                           fServer.fServerKeepAliveTimeOutSec;
     fPipelineState := fPipelineState * [pEnabled];
   end;
+end;
+
+function THttpAsyncServerConnection.VerifiedClientCertificate: RawByteString;
+begin
+  if fSecure = nil then
+    result := ''
+  else
+    result := fSecure.VerifiedClientCertificate;
 end;
 
 function THttpAsyncServerConnection.GetConnectionOpaque: PHttpServerConnectionOpaque;
@@ -4656,12 +6925,9 @@ end;
 procedure THttpAsyncServerConnection.OnClose;
 begin
   inherited OnClose; // set fClosed flag
-  if ifProcessing in fInternalFlags then
-  begin
-    exclude(fInternalFlags, ifProcessing); // if not properly done in AfterWrite
+  if ClearFlag(fProcessing) then // if not properly done in AfterWrite
     if Assigned(fServer) then
       LockedDec32(@fServer.fCurrentProcess);
-  end;
 end;
 
 procedure THttpAsyncServerConnection.BeforeProcessRead;
@@ -4684,6 +6950,125 @@ end;
 
 function THttpAsyncServerConnection.OnRead: TPollAsyncSocketOnReadWrite;
 var
+  before: PtrInt;
+begin
+  if not HasFlagFast(fHttpReadOnce) then
+  begin
+    result := ProcessHttpInput;
+    exit;
+  end;
+  SetFlag(fHttpParsing);
+  try
+    repeat
+      before := fRd.Len;
+      result := ProcessHttpInput;
+    until (result <> soContinue) or HasFlagFast(fHttpExchange) or
+          (fHttp.State <> hrsGetCommand) or
+          (fRd.Len = 0) or
+          (fRd.Len >= before);
+  finally
+    ClearFlag(fHttpParsing);
+  end;
+end;
+
+function THttpAsyncServerConnection.ResumeHttpRead(Buffered, CheckTls: boolean): boolean;
+var
+  mode: TPollSocketsSubscribeMode;
+begin
+  result := true;
+  if HasAnyFlag([fRelayActive, fHttpReadArmed]) or
+     (fHttp.State in [hrsWaitAsyncProcessing .. hrsResponseDone]) then
+    exit; // response completion (or the next pair) owns continuation
+  if (Buffered and
+      (fRd.Len <> 0)) or
+     HasFlagFast(fHttpResumeRead) or
+     (CheckTls and
+      (fSecure <> nil) and
+      (fSecure.ReceivePending > 0)) then
+  begin
+    // the outermost UnlockRelay publishes a handle on the existing reader pool:
+    // never run an unrelated ordinary handler recursively on the writer
+    SetFlag(fHttpResumeOnUnlock);
+    exit;
+  end;
+  ClearFlag(fHttpResumeOnUnlock);
+  mode := psmReadOnce;
+  {$ifdef USE_WINIOCP}
+  if fIocpSub <> nil then
+  {$else}
+  if HasFlagFast(fSubRead) then
+  {$endif USE_WINIOCP}
+    mode := psmReadRearm;
+  SetFlag(fHttpReadArmed); // publish ownership before an immediate completion
+  result := fOwner.fSockets.SetReadInterest('http resume', self, mode);
+  if not result then
+    ClearFlag(fHttpReadArmed);
+end;
+
+function ReadHttpInput(c: TAsyncConnection; ReadReady: boolean): TNetResult;
+var
+  temp: array[0..ASYNC_RELAY_SLOT_SIZE - 1] of byte;
+  n: integer;
+begin
+  n := SizeOf(temp);
+  if not ReadReady then
+  begin
+    result := nrRetry;
+    if c.fSecure = nil then
+      exit;
+    n := c.fSecure.ReceivePending;
+    if n <= 0 then
+    begin
+      if n < 0 then
+        result := nrClosed;
+      exit;
+    end;
+    if n > SizeOf(temp) then
+      n := SizeOf(temp);
+  end;
+  result := c.Recv(@temp, n);
+  if result <> nrOk then
+    exit;
+  if n <= 0 then
+    result := nrClosed
+  else
+  begin
+    c.fRd.Append(@temp, n);
+    inc(c.fOwner.fSockets.fReadCount);
+    inc(c.fOwner.fSockets.fReadBytes, n);
+  end;
+end;
+
+function THttpAsyncServerConnection.ProcessHttpResume(Sender: TSynThread): boolean;
+begin
+  result := true;
+  if HasFlagFast(fRelayActive) or
+     (fHttp.State in [hrsWaitAsyncProcessing .. hrsResponseDone]) then
+    exit;
+  fReadThread := Sender;
+  if fRd.Len <> 0 then
+  begin
+    result := OnRead = soContinue;
+    if not result or HasFlagFast(fRelayActive) or
+       (fHttp.State in [hrsWaitAsyncProcessing .. hrsResponseDone]) then
+      exit;
+  end;
+  case ReadHttpInput(self, ClearFlag(fHttpResumeRead)) of
+    nrOk:
+      begin
+        result := OnRead = soContinue;
+        if result then
+          result := ResumeHttpRead(false);
+      end;
+    nrRetry:
+      result := ResumeHttpRead(false, false);
+  else
+    result := false;
+  end;
+end;
+
+function THttpAsyncServerConnection.ProcessHttpInput: TPollAsyncSocketOnReadWrite;
+var
   st: TProcessParseLine;
   previous: THttpRequestState;
 begin
@@ -4697,6 +7082,13 @@ begin
     fHttp.State := hrsErrorMisuse
   else if fServer.fShutdownInProgress then
     fHttp.State := hrsErrorShutdownInProgress
+  else if (hroDiscardBody in fHttp.Options) and
+          (fServer.Async.fLastOperationSec > fHeadersSec) then
+  begin
+    // do not let an unauthenticated peer slowly trickle an unwanted body
+    fServer.IncStat(grTimeout);
+    result := DoReject(HTTP_TIMEOUT);
+  end
   else
   begin
     previous := fHttp.State;
@@ -4722,6 +7114,7 @@ begin
             // detect pipelined GET input
             if st.Len <> 0 then // there are still data in the input read buffer
               if (fPipelineState = [pEnabled]) and // no pWrite yet
+                 not HasFlagFast(fHttpReadOnce) and // serialize resumed requests
                  (fKeepAliveMaxSec > 0) and
                  not (hfConnectionClose in fHttp.HeaderFlags) then
                 // DoRequest should gather output in fWr
@@ -4734,16 +7127,30 @@ begin
         begin
           fOwner.DoLog(sllWarning, 'OnRead: close connection after % (before=%)',
             [HTTP_STATE[fHttp.State], HTTP_STATE[previous]], self);
-          case fHttp.State of
-            hrsErrorPayloadTooLarge:
-              result := DoReject(HTTP_PAYLOADTOOLARGE);
-            hrsErrorContentStreamWrite: // e.g. ENOSPC on spool file
-              result := DoReject(HTTP_INSUFFICIENTSTORAGE);
+          if (rfAsynchronous in fHttp.ResponseFlags) and
+             (previous in [hrsSendChunked, hrsSendChunkedEnd, hrsResponseDone]) then
+            result := soClose // don't send another HTTP response within the stream
           else
-            result := DoReject(HTTP_BADREQUEST);
-          end;
+            case fHttp.State of
+              hrsErrorPayloadTooLarge:
+                if (hroDiscardBody in fHttp.Options) and
+                   (fHttp.ContentMaxSize <> fServer.MaximumAllowedContentLength) then
+                  // internal drain budget exhausted: close, but don't ban
+                  result := DoReject(HTTP_UNAUTHORIZED, fHttp.BearerToken)
+                else
+                  result := DoReject(HTTP_PAYLOADTOOLARGE);
+              hrsErrorContentStreamWrite: // e.g. ENOSPC on spool file
+                result := DoReject(HTTP_INSUFFICIENTSTORAGE);
+            else
+              result := DoReject(HTTP_BADREQUEST);
+            end;
         end;
       end;
+      if HasFlagFast(fHttpExchange) then
+        break; // the paired-work owner consumes the remaining parser tail
+      if HasFlagFast(fHttpReadOnce) and
+         (fHttp.State in [hrsWaitAsyncProcessing .. hrsResponseDone]) then
+        break; // retained input is not part of this outstanding response
       if pWrite in fPipelineState then
       begin
         if fWr.Len > 128 shl 10 then
@@ -4764,7 +7171,10 @@ begin
        if FlushPipelinedWrite <> soContinue then
          result := soClose;
     if fHttp.State = hrsGetHeaders then
-      if (fHeadersSec = 0) and
+      if HasFlagFast(fHttpProbe) and
+         (fHttp.Head.Len + st.Len > fServer.HeadersMaximumSize) then
+        result := DoReject(HTTP_PAYLOADTOOLARGE)
+      else if (fHeadersSec = 0) and
          (fServer.HeaderRetrieveAbortDelay >= 1000) then
         // start measuring time for receiving the headers
         fHeadersSec := fServer.Async.fLastOperationSec +
@@ -4800,14 +7210,21 @@ begin
   result := soClose; // on error, shutdown and clear the connection
   if fOwner.fSockets = nil then
     fHttp.State := hrsErrorMisuse;
-  if fHttp.State in [hrsGetBodyChunkedHexFirst .. hrsWaitAsyncProcessing] then
+  if fHttp.State in [hrsGetBodyChunkedHexFirst .. hrsSendChunkedEnd] then
   begin
-    // the request is still being received or processed, so this write can
-    // only be the end of the "100 Continue" interim response, when DoHeaders
-    // could not send it at once: nothing to release yet - the final response
-    // will trigger its own AfterWrite()
+    // interim "100 Continue", delayed response or an open chunked response
     result := soContinue;
-    exit;
+    if fHttp.State <> hrsSendChunkedEnd then
+      exit; // more data may be supplied by the producer
+    // end was requested while a frame was pending: the output is now drained
+    fHttp.State := hrsResponseDone;
+    if not (rfHttp10 in fHttp.ResponseFlags) and
+       (PCardinal(fHttp.CommandMethod)^ <> HEAD_32) then
+    begin
+      fWr.Append(@LAST_CHUNK, SizeOf(LAST_CHUNK));
+      exit; // send the terminator, then AfterWrite will finalize the response
+    end;
+    result := soClose; // HTTP/1.0 or HEAD: no terminating chunk
   end;
   // compute next step
   if fHttp.State = hrsSendBody then
@@ -4837,11 +7254,8 @@ begin
     fServer.DoProgressiveRequestFree(fHttp);
   fHttp.ProcessDone;   // ContentStream.Free
   fHttp.Process.Clear; // CompressContentAndFinalizeHead may have allocated it
-  if ifProcessing in fInternalFlags then
-  begin
-    exclude(fInternalFlags, ifProcessing);
+  if ClearFlag(fProcessing) then
     LockedDec32(@fServer.fCurrentProcess);
-  end;
   if Assigned(fServer.fOnAfterResponse) then
     DoAfterResponse;
   if fHttp.State <> hrsResponseDone then
@@ -4860,6 +7274,10 @@ begin
   fHttp.Reset;
   HttpInit;
   result := soContinue;
+  if HasFlagFast(fHttpReadOnce) and
+     not HasFlagFast(fHttpParsing) then
+    if not ResumeHttpRead(true) then
+      result := soClose;
 end;
 
 function THttpAsyncServerConnection.DecodeHeaders: integer;
@@ -4906,24 +7324,56 @@ end;
 function THttpAsyncServerConnection.DoReject(status: integer;
   const ExtraHeader: RawUtf8; E: Exception): TPollAsyncSocketOnReadWrite;
 var
-  len: integer; // should not be PtrInt
+  len, sent: integer; // should not be PtrInt
+  www, keepalive: boolean;
+  headers: RawUtf8;
 begin
   result := soClose;
   if status = HTTP_TEAPOT then // from hsoRejectBotUserAgent
   begin
     len := ord(HTTP_BANIP_RESPONSE[0]);
-    Send(@HTTP_BANIP_RESPONSE[1], len); // 418 I'm a teapot
+    if pWrite in fPipelineState then
+      fWr.Append(@HTTP_BANIP_RESPONSE[1], len)
+    else
+      Send(@HTTP_BANIP_RESPONSE[1], len); // 418 I'm a teapot
   end
   else
   begin
-    if fServer.ComputeRejectBody(
-         fHttp.Content, fConnectionID, status, ExtraHeader, E) then
-      result := soContinue; // for grWwwAuthenticate
+    // an authentication challenge does not imply a complete HTTP request
+    keepalive := (fHttp.State = hrsWaitProcessing) and
+                 not (hfConnectionClose in fHttp.HeaderFlags) and
+                 (fKeepAliveMaxSec <> 0) and
+                 (fServer.Async.fLastOperationSec <= fKeepAliveMaxSec);
+    headers := ExtraHeader;
+    if (status = HTTP_UNAUTHORIZED) and
+       not keepalive then
+      headers := headers + 'Connection: close'#13#10;
+    www := fServer.ComputeRejectBody(fHttp.Content, fConnectionID, status, headers, E);
     len := length(fHttp.Content);
-    Send(pointer(fHttp.Content), len); // no polling nor ProcessWrite
-    if result = soContinue then
+    if www and // www=true for grWwwAuthenticate / 401
+       (fHttp.CommandMethod = 'HEAD') then
+    begin
+      // HEAD has no response body, even for an authentication challenge
+      sent := PosEx(#13#10#13#10, RawUtf8(fHttp.Content), 1);
+      if sent <> 0 then
+        len := sent + 3
+      else
+        keepalive := false;
+    end;
+    if pWrite in fPipelineState then
+      fWr.Append(pointer(fHttp.Content), len) // preserve response order
+    else
+    begin
+      sent := len;
+      if (Send(pointer(fHttp.Content), sent) <> nrOK) or
+         (sent <> len) then
+        keepalive := false; // never reuse after a truncated response
+    end;
+    if www then
     begin
       fServer.IncStat(grWwwAuthenticate);
+      if not keepalive then
+        include(fHttp.HeaderFlags, hfConnectionClose);
       fHttp.State := hrsResponseDone;
       result := AfterWrite;
       exit;
@@ -4980,6 +7430,36 @@ end;
 
 const
   HTTP_CONTINUE_RESPONSE: TShort31 = 'HTTP/1.1 100 Continue'#13#10#13#10;
+  // keep authentication handshakes, but never drain an arbitrarily large body
+  HTTP_AUTH_DRAIN_MAX = 1 shl 20;
+  HTTP_AUTH_DRAIN_SECONDS = 5;
+
+function THttpAsyncServerConnection.PrepareExchange: boolean;
+begin
+  if pWrite in fPipelineState then
+    result := FlushPipelinedWrite = soContinue
+  else
+    result := fWr.Len = 0; // never overwrite an outstanding IOCP write
+end;
+
+function THttpAsyncServerConnection.DoEarlyRequest: integer;
+var
+  op: PHttpServerConnectionOpaque;
+begin
+  // Keep the normal body/Prepare path intact for a declined route. fixme
+  op := GetConnectionOpaque;
+  if fRequest = nil then
+  begin
+    fRequest := fServer.fRequestClass.Create(fServer,
+      fConnectionID, fReadThread, fHandle, fRequestFlags, op);
+    fRequest.Connection := self;
+  end
+  else
+    fRequest.Recycle(fConnectionID, fReadThread, fHandle, fRequestFlags, op);
+  fRequest.PrepareDirect(fHttp.CommandUri, fHttp.CommandMethod, fHttp.Headers,
+    '', fHttp.ContentType, fRemoteIP);
+  result := fServer.fOnEarlyRequest(fRequest);
+end;
 
 function THttpAsyncServerConnection.DoHeaders: TPollAsyncSocketOnReadWrite;
 var
@@ -4992,6 +7472,12 @@ begin
   if (nfHeadersParsed in fHttp.HeaderFlags) or
      not fHttp.ParseCommand then
     exit;
+  if HasFlagFast(fHttpProbe) and
+     (fHttp.Head.Len > fServer.HeadersMaximumSize) then
+  begin
+    result := DoReject(HTTP_PAYLOADTOOLARGE);
+    exit; // reject before any route callback or upstream connect
+  end;
   fHttp.ParseHeaderFinalize;
   fConnectionID := fHandle; // ID is local socket handle by default
   fServer.ParseRemoteIPConnID(fHttp.Headers, fRemoteIP, fConnectionID);
@@ -4999,18 +7485,57 @@ begin
   status := DecodeHeaders; // may handle hfConnectionUpgrade when overriden
   if status <> HTTP_SUCCESS then
   begin
-    // on fatal error (e.g. OnBeforeBody) direct reject and close the connection
-    result := DoReject(status);
-    exit;
+    fHttp.SetBearerTokenAsHeaderOnReject(status);
+    if (status <> HTTP_UNAUTHORIZED) or
+       ((fHttp.BearerToken = '') and
+        (fServer.Authorize = hraNone)) or
+       not (fHttp.State in [hrsGetBodyChunkedHexFirst, hrsGetBodyContentLengthFirst]) or
+       (hfConnectionClose in fHttp.HeaderFlags) or
+       (hfExpect100 in fHttp.HeaderFlags) or
+       (fKeepAliveMaxSec = 0) or
+       (fServer.Async.fLastOperationSec > fKeepAliveMaxSec) or
+       (fHttp.ContentLength > HTTP_AUTH_DRAIN_MAX) then
+    begin
+      // immediate rejection, also for authentication with no safe drain
+      result := DoReject(status, {extraHeader=}fHttp.BearerToken);
+      exit;
+    end;
+    // drain the framed body without allocating, copying or decompressing it
+    fHttp.ContentStream := TFakeWriterStream.Create;
+    include(fHttp.ResponseFlags, rfContentStreamNeedFree);
+    include(fHttp.Options, hroDiscardBody);
+    fHeadersSec := fServer.Async.fLastOperationSec + HTTP_AUTH_DRAIN_SECONDS;
   end;
   // now THttpAsyncServerConnection.OnRead can get the body
   fServer.IncStat(grHeaderReceived);
   result := soContinue;
+  if (status = HTTP_SUCCESS) and
+     Assigned(fServer.fOnEarlyRequest) and
+     (fHttp.State <> hrsUpgraded) then
+  begin
+    ClearFlag(fHttpProbe);
+    status := DoEarlyRequest;
+    if status <> 0 then
+    begin
+      if status <> HTTP_ASYNCRESPONSE then
+        result := DoReject(status)
+      else if not HasFlagFast(fHttpExchange) then
+        result := soClose; // callback must have installed a real owner
+      exit;
+    end;
+    status := HTTP_SUCCESS; // no early route: unchanged normal body path
+  end;
   if not (fHttp.State in [hrsGetBodyChunkedHexFirst, hrsGetBodyContentLengthFirst]) then
     exit;
   // implement Expect: 100-Continue for a framed request body
   if hfExpect100 in fHttp.HeaderFlags then
   begin
+    if (pWrite in fPipelineState) and
+       (FlushPipelinedWrite <> soContinue) then
+    begin
+      result := soClose;
+      exit;
+    end;
     // client waits for the server to parse the headers and return 100
     // before sending the request body: send this interim response at once
     // from this thread, as DoResponse() does for the final response, so that
@@ -5035,11 +7560,743 @@ begin
   // and whether OnBodyDownload supplies a stream for it or not: the header
   // check above only applies to an explicit Content-Length
   fHttp.ContentMaxSize := fServer.MaximumAllowedContentLength;
+  if status <> HTTP_SUCCESS then
+  begin
+    if (fHttp.ContentMaxSize <= 0) or
+       (fHttp.ContentMaxSize > HTTP_AUTH_DRAIN_MAX) then
+      fHttp.ContentMaxSize := HTTP_AUTH_DRAIN_MAX;
+    exit; // never call OnBodyDownload for rejected content
+  end;
   // OnBodyDownload callback can supply a stream for the body - even for HEAD
   if not (hfConnectionUpgrade in fHttp.HeaderFlags) and
      Assigned(fServer.fOnBodyDownload) then
     result := DoBodyDownload;
 end;
+
+
+{ THttpAsyncExchange }
+
+function THttpAsyncExchange.BindEndpoint(c: TAsyncConnection;
+  d: TAsyncRelayDirection): boolean;
+var
+  owner: TAsyncConnections;
+begin
+  result := false;
+  owner := c.fOwner;
+  if (owner = nil) or owner.Terminated or
+     not (acoRelayWork in owner.fOptions) or
+     (acoNoConnectionTrack in owner.fOptions) then
+    exit;
+  if not c.HasFlag(fRegistered) then
+    owner.ConnectionAdd(c); // first POSIX read may precede registration
+  owner.fRelayWorkSafe.Lock;
+  try
+    if owner.Terminated or owner.fRelayWorkClosed or
+       (c.fSocket = nil) or c.HasAnyFlag([fClosed, fSeparateWLock]) or
+       (c.fWr.Len <> 0) or
+       (c.fRelay <> nil) or
+       (fEndpoint[d] <> 0) or
+       ((fWorkOwner <> nil) and
+        (fWorkOwner <> owner)) then
+      exit;
+    fWorkOwner := owner;
+    fEndpoint[d] := c.Handle;
+    Retain;
+    c.fRelay := self;
+    c.SetFlag(fRelayUnlock);
+    c.SetFlag(fRelayAttached);
+    c.ClearFlag(fHttpReadArmed);
+    c.ClearFlag(fHttpResumeRead);
+    c.ClearFlag(fHttpResumeOnUnlock);
+    c.SetFlag(fHttpExchange);
+    c.SetFlag(fRelayActive); // readiness dispatch only, not raw relay I/O
+    result := true;
+  finally
+    owner.fRelayWorkSafe.UnLock;
+  end;
+end;
+
+function THttpAsyncExchange.Start(Front: THttpAsyncServerConnection;
+  var Url: TUri; const Addr: TNetAddr; const Headers, Upgrade, Host: RawUtf8): cardinal;
+var
+  res: TNetResult;
+begin
+  result := HTTP_BADGATEWAY;
+  try
+    if (Front = nil) or
+       not (Front.fHttp.State in [hrsGetBodyContentLengthFirst, hrsWaitProcessing]) or
+       (hfTransferChunked in Front.fHttp.HeaderFlags) or
+       ((Upgrade = '') and (hfConnectionUpgrade in Front.fHttp.HeaderFlags)) or
+       ((Upgrade <> '') and
+        (not HttpTokenValid(pointer(Upgrade), length(Upgrade)) or
+         (Front.fHttp.ContentLength > 0) or
+         (rfHttp10 in Front.fHttp.ResponseFlags) or
+         (hfExpect100 in Front.fHttp.HeaderFlags))) or
+       not (nfHeadersParsed in Front.fHttp.HeaderFlags) or
+       not (hroStrictFramingHeaders in Front.fHttp.Options) then
+    begin
+      result := HTTP_BADREQUEST;
+      exit;
+    end;
+    fTimeoutSec := Front.fServer.fServerKeepAliveTimeOutSec;
+    if fTimeoutSec = 0 then
+      fTimeoutSec := 30;
+    fProgressSec := Front.fOwner.fLastOperationSec;
+    fUpgrade := Upgrade;
+    fRequestLength := Front.fHttp.ContentLength;
+    fFlags := []; // initialize before publishing the exchange
+    if fRequestLength <= 0 then
+      include(fFlags, fRequestDone);
+    if rfHttp10 in Front.fHttp.ResponseFlags then
+      fFlags := fFlags + [fHttp10, fCloseFront]
+    else if (Upgrade <> '') or
+            (hfConnectionClose in Front.fHttp.HeaderFlags) or
+            (Front.fKeepAliveMaxSec = 0) or
+            (Front.fOwner.fLastOperationSec > Front.fKeepAliveMaxSec) then
+      include(fFlags, fCloseFront);
+    if (hfExpect100 in Front.fHttp.HeaderFlags) and
+       not (fRequestDone in fFlags) then
+      fHead := HTTP_CONTINUE_RESPONSE;
+    // any earlier response must precede the claimed request
+    if not Front.PrepareExchange then
+    begin
+      result := HTTP_ASYNCRESPONSE; // DoHeaders will close, not send a new status
+      exit;
+    end;
+    if not BindEndpoint(Front, ardForward) then
+      exit;
+    result := HTTP_ASYNCRESPONSE;
+    Front.SetFlag(fHttpReadOnce);
+    {$ifndef USE_WINIOCP}
+    if Front.HasFlagFast(fSubRead) and
+       not Front.fOwner.fSockets.SetReadInterest('http exchange', Front, psmReadPause) then
+    begin
+      Abort;
+      Front.fOwner.QueueRelayWork(self, [arwClose]);
+      exit;
+    end;
+    {$endif USE_WINIOCP}
+    // IOCP: the current read notification has already been consumed - normal
+    // ProcessRead exit skips its rearm when the endpoint has been claimed
+    if not Front.SetFlag(fProcessing) then
+      LockedInc32(@Front.fServer.fCurrentProcess);
+    if Assigned(Front.fServer.OnAfterResponse) then
+      QueryPerformanceMicroSeconds(Front.fAfterResponseStart);
+    res := Front.fServer.Clients.StartRequest(nil, Url, Front.fHttp.CommandMethod,
+      Headers, '', nil, nil, nil, [], '', '', self, @Addr, {aProxyHeaders=}true, Host);
+    if res <> nrOk then
+    begin
+      fSafe.Lock;
+      include(fSharedFlags, fBackendClosed);
+      fSafe.UnLock;
+      if not Front.fOwner.QueueRelayWork(self, [arwClose]) then
+        Abort;
+    end
+    else if not Front.fOwner.QueueRelayWork(self, [arwForwardArm]) then
+      Abort; // also wake the writer for the newly published connect
+  finally
+    Release; // consume the creator reference; attachments/work retain the pair
+  end;
+end;
+
+procedure THttpAsyncExchange.Progress;
+begin
+  fSafe.Lock;
+  fProgressSec := fWorkOwner.fLastOperationSec;
+  fSafe.UnLock;
+end;
+
+procedure THttpAsyncExchange.CheckIdle(nowsec: cardinal);
+var
+  expired: boolean;
+begin
+  fSafe.Lock;
+  expired := (not fAborted) and
+             (not (fTimedOut in fSharedFlags)) and
+             (integer(nowsec - fProgressSec) >= integer(fTimeoutSec));
+  if expired then
+    include(fSharedFlags, fTimedOut); // writer decides whether a final HTTP status is still safe
+  fSafe.UnLock;
+  if expired and
+     not fWorkOwner.QueueRelayWork(self, [arwClose]) then
+    Abort;
+end;
+
+function THttpAsyncExchange.EndpointClosed(aConnection: TAsyncConnection): boolean;
+begin
+  if aConnection.Handle = fEndpoint[ardForward] then
+    Abort
+  else
+  begin
+    fSafe.Lock;
+    include(fSharedFlags, fBackendClosed);
+    fSafe.UnLock;
+  end;
+  result := aConnection.fOwner.QueueRelayWork(self, [arwClose]);
+  if not result then
+    Abort;
+end;
+
+function THttpAsyncExchange.ClientHeadersSent(c: THttpAsyncClientConnection): boolean;
+begin
+  fSafe.Lock;
+  include(fSharedFlags, fConnected);
+  fProgressSec := fWorkOwner.fLastOperationSec;
+  fSafe.UnLock;
+  result := c.fOwner.QueueRelayWork(self, [arwForwardArm, arwReverseArm]);
+  if not result then
+    Abort;
+end;
+
+function THttpAsyncExchange.SlotEmpty(d: TAsyncRelayDirection): boolean;
+begin
+  fSafe.Lock;
+  result := fSlot[d].State = arsEmpty;
+  fSafe.UnLock;
+end;
+
+function THttpAsyncExchange.Arm(c: TAsyncConnection;
+  d: TAsyncRelayDirection): boolean;
+var
+  mode: TPollSocketsSubscribeMode;
+begin
+  result := true;
+  if d in fArmed then
+    exit;
+  mode := psmReadOnce;
+  {$ifdef USE_WINIOCP}
+  if c.fIocpSub <> nil then
+  {$else}
+  if c.HasFlagFast(fSubRead) then
+  {$endif USE_WINIOCP}
+    mode := psmReadRearm;
+  include(fArmed, d);
+  result := c.fOwner.fSockets.SetReadInterest('http exchange', c, mode);
+  if not result then
+  begin
+    exclude(fArmed, d);
+    EndpointClosed(c);
+  end;
+end;
+
+procedure THttpAsyncExchange.MakeHead(Status: integer; Length: Int64;
+  const Headers: RawUtf8; Interim: boolean);
+var
+  head: TRawByteStringBuffer;
+begin
+  head.Reset;
+  if fHttp10 in fFlags then
+    head.AppendShort('HTTP/1.0 ')
+  else
+    head.AppendShort('HTTP/1.1 ');
+  head.Append999(Status);
+  head.Append(' ');
+  if Status = 101 then
+    head.AppendShort('Switching Protocols')
+  else
+    head.Append(mormot.core.text.StatusCodeToText(Status)^);
+  head.AppendCRLF;
+  if Headers <> '' then
+  begin
+    head.Append(Headers);
+    head.AppendCRLF;
+  end;
+  if not Interim then
+  begin
+    fStatus := Status;
+    if fFlags * [fChunkedResponse, fHttp10] = [fChunkedResponse] then
+      head.AppendShort('Transfer-Encoding: chunked'#13#10)
+    else if (Length >= 0) and
+            not (fChunkedResponse in fFlags) then
+    begin
+      head.AppendShort('Content-Length: ');
+      head.Append(Length);
+      head.AppendCRLF;
+    end;
+    if fUpgraded in fFlags then
+      head.Append(['Connection: Upgrade'#13#10'Upgrade: ', fUpgrade, #13#10])
+    else if fCloseFront in fFlags then
+      head.AppendShort('Connection: close'#13#10);
+    include(fFlags, fFinalStarted); // do not emit a second final status after queuing this
+  end;
+  head.AppendCRLF;
+  head.AsText(fHead);
+  fHeadOffset := 0;
+end;
+
+procedure THttpAsyncExchange.GatewayError(Status: integer);
+begin
+  if (fFinalStarted in fFlags) or
+     (fHeadOffset <> 0) then
+  begin
+    Abort; // never insert a new status within a final or partial interim header
+    exit;
+  end;
+  fFlags := fFlags + [fStopUpload, fCloseFront, fResponseDone];
+  MakeHead(Status, 0, '');
+end;
+
+function THttpAsyncExchange.ReadHeaders(c: THttpAsyncClientConnection;
+  out Yielded: boolean): boolean;
+var
+  st: TProcessParseLine;
+  status: integer;
+  len: Int64;
+  headers, method: RawUtf8;
+  noBody: boolean;
+begin
+  Yielded := false;
+  result := false;
+  st.P := c.fRd.Buffer;
+  st.Len := c.fRd.Len;
+  if st.Len = 0 then
+  begin
+    result := true;
+    exit;
+  end;
+  // the shared HTTP state machine stops at the body boundary; no second parser
+  c.fHttp.ProcessRead(st, false);
+  c.fRd.Remove(c.fRd.Len - st.Len);
+  if (c.fHttp.State >= hrsErrorPayloadTooLarge) or
+     (c.fHttp.Head.Len > c.fServer.HeadersMaximumSize) or
+     ((c.fHttp.State in [hrsGetCommand, hrsGetHeaders]) and
+      (c.fRd.Len + c.fHttp.Head.Len > c.fServer.HeadersMaximumSize)) then
+    exit;
+  if c.fHttp.State in [hrsGetCommand, hrsGetHeaders] then
+  begin
+    result := true; // need more header input
+    exit;
+  end;
+  if not (c.fHttp.State in [hrsGetBodyContentLengthFirst,
+       hrsGetBodyChunkedHexFirst, hrsWaitProcessing]) then
+    exit;
+  // the proxy class owns status/Upgrade/header policy. ParseResponse is generic
+  if not ResponseHeaders(c.fHttp, status, headers) then
+    exit;
+  c.fResponseStatus := status;
+  if status = 101 then
+  begin
+    if (fUpgrade = '') or
+       (c.fHttp.ContentLength >= 0) or
+       (hfTransferChunked in c.fHttp.HeaderFlags) then
+      exit;
+    include(fFlags, fUpgraded);
+    MakeHead(status, -1, headers);
+    Yielded := true;
+    result := fWorkOwner.QueueRelayWork(self, [arwForwardArm, arwReverseArm]);
+    exit;
+  end;
+  if status < HTTP_SUCCESS then
+  begin
+    // 100 is handled locally; 103 may be forwarded without a body
+    if not (status in [100, 103]) or
+       (c.fHttp.ContentLength >= 0) or
+       (hfTransferChunked in c.fHttp.HeaderFlags) then
+      exit;
+    if status = 103 then
+      MakeHead(status, -1, headers, true);
+    method := c.fHttp.CommandMethod;
+    c.fHttp.Reset;
+    c.fHttp.CommandMethod := method;
+    c.fHttp.Options := [hroHeadersUnfiltered, hroStrictFramingHeaders];
+    c.fHttp.State := hrsGetCommand;
+    Yielded := true;
+    result := fWorkOwner.QueueRelayWork(self, [arwReverseArm]);
+    exit;
+  end;
+  len := c.fHttp.ContentLength;
+  noBody := IsHead(c.fHttp.CommandMethod) or
+    (status = HTTP_NOCONTENT) or
+    (status = HTTP_NOTMODIFIED) or
+    (status = HTTP_RESETCONTENT);
+  if noBody and
+     (hfTransferChunked in c.fHttp.HeaderFlags) then
+    len := -1; // the parser uses zero while decoding chunks; no length was declared
+  if (status = HTTP_NOCONTENT) or
+     (status = HTTP_RESETCONTENT) then
+  begin
+    if (len > 0) or
+       (hfTransferChunked in c.fHttp.HeaderFlags) then
+      exit;
+    if status = HTTP_NOCONTENT then
+      len := -1 // 204 must not carry a length
+    else
+      len := 0; // 205 has no payload
+  end;
+  if (not noBody) and
+     (hfTransferChunked in c.fHttp.HeaderFlags) then
+  begin
+    include(fFlags, fChunkedResponse);
+    if fHttp10 in fFlags then
+      include(fFlags, fCloseFront); // decoded payload is delimited by close
+  end
+  else
+  begin
+    exclude(fFlags, fChunkedResponse);
+    if (not noBody) and
+       (len < 0) then
+      exit;
+  end;
+  if not (fRequestDone in fFlags) or
+     not SlotEmpty(ardForward) then
+  begin
+    // - upstream may finish before the upload. Stop granting source credit
+    // - closing this frontend prevents any unsent entity bytes becoming a request
+    fFlags := fFlags + [fStopUpload, fCloseFront];
+  end;
+  if noBody or
+     ((len = 0) and
+      not (fChunkedResponse in fFlags)) then
+    include(fFlags, fResponseDone)
+  else
+    exclude(fFlags, fResponseDone);
+  MakeHead(status, len, headers);
+  result := fWorkOwner.QueueRelayWork(self, [arwReverseArm]);
+end;
+
+function THttpAsyncExchange.ReadBody(c: THttpAsyncConnection;
+  d: TAsyncRelayDirection): boolean;
+var
+  st: TProcessParseLine;
+  data: pointer;
+  credit, n: PtrInt;
+  p: PAnsiChar;
+  progress: THttpBodyReadResult;
+begin
+  result := false;
+  credit := ReadBegin(d, data);
+  if credit = 0 then
+  begin
+    result := not Aborted;
+    exit;
+  end;
+  st.P := c.fRd.Buffer;
+  st.Len := c.fRd.Len;
+  if (d = ardReverse) and
+     (fFlags * [fChunkedResponse, fHttp10] = [fChunkedResponse]) then
+    dec(credit, 8); // four hex digits and two CRLFs
+  progress := c.fHttp.ProcessReadBodySpan(st, credit);
+  n := st.LineLen;
+  if progress = hbrInvalid then
+    n := 0
+  else if (d = ardReverse) and
+          (fFlags * [fChunkedResponse, fHttp10] = [fChunkedResponse]) then
+  begin
+    p := data;
+    if n > 0 then
+    begin
+      PWord(p)^ := TwoDigitsHexLower[n shr 8]; // encode n as four hex digits
+      PWord(p + 2)^ := TwoDigitsHexLower[byte(n and 255)];
+      p[4] := #13;
+      p[5] := #10;
+      MoveFast(st.Line^, p[6], n);
+      p[n + 6] := #13;
+      p[n + 7] := #10;
+      inc(n, 8);
+    end
+    else if progress = hbrComplete then
+    begin
+      p[0] := '0';
+      PCardinal(p + 1)^ := EOLW + EOLW shl 16;
+      n := 5;
+    end;
+  end
+  else if n > 0 then
+    MoveFast(st.Line^, data^, n);
+  c.fRd.Remove(c.fRd.Len - st.Len);
+  if n > 0 then
+    ReadEnd(d, nrOk, n)
+  else
+    ReadEnd(d, nrRetry, 0);
+  if progress = hbrInvalid then
+    exit;
+  if progress = hbrComplete then
+    if d = ardForward then
+      include(fFlags, fRequestDone)
+    else
+      include(fFlags, fResponseDone);
+  result := true;
+  if n > 0 then
+    result := fWorkOwner.QueueRelayWork(self, RELAY_WRITE_WORK[d]);
+end;
+
+procedure THttpAsyncExchange.PumpHead;
+var
+  n: integer;
+begin
+  if fHead = '' then
+    exit;
+  n := ReadBuffered(ardReverse, @PByteArray(pointer(fHead))[fHeadOffset],
+    length(fHead) - fHeadOffset);
+  if n = 0 then
+    exit;
+  inc(fHeadOffset, n);
+  if fHeadOffset = length(fHead) then
+  begin
+    fHead := '';
+    fHeadOffset := 0;
+  end;
+  if not fWorkOwner.QueueRelayWork(self, [arwReverseWrite]) then
+    Abort;
+end;
+
+procedure THttpAsyncExchange.PumpRead(d: TAsyncRelayDirection; ReadReady: boolean);
+var
+  c: TAsyncConnection;
+  h: THttpAsyncConnection;
+  deferred, connected, yielded: boolean;
+  received: TNetResult;
+  work: TAsyncRelayWork;
+
+  function Parse: boolean;
+  var
+    n: PtrInt;
+  begin
+    yielded := false;
+    if fUpgraded in fFlags then
+    begin
+      n := ReadBuffered(d, h.fRd.Buffer, h.fRd.Len);
+      result := not Aborted;
+      if n <> 0 then
+      begin
+        h.fRd.Remove(n);
+        result := fWorkOwner.QueueRelayWork(self, RELAY_WRITE_WORK[d]);
+      end;
+      exit;
+    end;
+    if (d = ardReverse) and
+       not (nfHeadersParsed in h.fHttp.HeaderFlags) then
+      result := ReadHeaders(THttpAsyncClientConnection(h), yielded)
+    else
+      result := ReadBody(h, d);
+  end;
+
+  function NeedInput: boolean;
+  begin
+    result := not Aborted and SlotEmpty(d) and
+      (((d = ardForward) and
+        ((fUpgraded in fFlags) or (fFlags * [fRequestDone, fStopUpload] = []))) or
+       ((d = ardReverse) and
+        not (fResponseDone in fFlags) and
+        (fHead = '')));
+  end;
+
+begin
+  if ReadReady then
+    exclude(fArmed, d); // consume the actual one-shot readiness
+  if not NeedInput then
+    exit;
+  fSafe.Lock;
+  connected := fSharedFlags * [fConnected, fBackendClosed] = [fConnected];
+  fSafe.UnLock;
+  if not connected then
+    exit;
+  work := RELAY_ARM_WORK[d];
+  if ReadReady then
+    work := RELAY_READ_WORK[d];
+  c := fWorkOwner.TryLockRelayEndpoint(self, d, work, deferred);
+  if c = nil then
+  begin
+    if not deferred then
+      if d = ardForward then
+        Abort
+      else
+        GatewayError;
+    exit;
+  end;
+  try
+    h := THttpAsyncConnection(c);
+    if not Parse then
+    begin
+      if d = ardReverse then
+        GatewayError
+      else
+        Abort;
+      exit;
+    end;
+    if yielded or
+       not NeedInput then
+      exit;
+    if (not ReadReady) and
+       (d in fArmed) then
+      exit; // the outstanding notification owns the next read
+    received := ReadHttpInput(c, ReadReady);
+    case received of
+      nrOk:
+        Progress;
+      nrRetry:
+        ;
+    else
+      EndpointClosed(c);
+      exit;
+    end;
+    if (received = nrOk) and
+       not Parse then
+    begin
+      if d = ardReverse then
+        GatewayError
+      else
+        Abort;
+      exit;
+    end;
+    if not yielded and NeedInput then
+      Arm(c, d);
+  finally
+    c.UnLock(false);
+  end;
+end;
+
+procedure THttpAsyncExchange.CloseBackend;
+var
+  c: TAsyncConnection;
+  pc: TPollAsyncConnection;
+  deferred: boolean;
+begin
+  if fBackFinished in fFlags then
+    exit;
+  c := fWorkOwner.TryLockRelayEndpoint(self, ardReverse, [arwClose], deferred);
+  if c = nil then
+  begin
+    if not deferred then
+      include(fFlags, fBackFinished);
+    exit;
+  end;
+  try
+    include(fFlags, fBackFinished);
+    c.DetachRelay(false); // successful finite HTTP exchange is not TCP FIN
+    pc := c;
+    fWorkOwner.fSockets.CloseConnection(pc, 'http upstream complete');
+  finally
+    c.UnLock(false);
+  end;
+end;
+
+procedure THttpAsyncExchange.FinishFront;
+var
+  c: TAsyncConnection;
+  front: THttpAsyncServerConnection absolute c;
+  pc: TPollAsyncConnection;
+  deferred: boolean;
+begin
+  if fFrontFinished in fFlags then
+    exit;
+  c := fWorkOwner.TryLockRelayEndpoint(self, ardForward, [arwReverseArm], deferred);
+  if c = nil then
+  begin
+    if not deferred then
+      include(fFlags, fFrontFinished);
+    exit;
+  end;
+  try
+    include(fFlags, fFrontFinished);
+    front.fRespStatus := fStatus;
+    front.fHttp.State := hrsResponseDone;
+    if front.ClearFlag(fProcessing) then
+      LockedDec32(@front.fServer.fCurrentProcess);
+    if Assigned(front.fServer.OnAfterResponse) then
+      front.DoAfterResponse;
+    c.DetachRelay(false);
+    if not (fCloseFront in fFlags) and
+       not c.IsClosed then
+    begin
+      front.fHttp.Reset;
+      front.HttpInit;
+      // retained requests belong on the existing reader pool, after the final
+      // write subscription/endpoint lock is retired, not inside paired work
+      if front.ResumeHttpRead(true) then
+        exit;
+    end;
+    pc := front;
+    fWorkOwner.fSockets.CloseConnection(pc, 'http exchange complete');
+  finally
+    c.UnLock(false);
+  end;
+end;
+
+procedure THttpAsyncExchange.ProcessWork(aOwner: TAsyncConnections;
+  aWork: TAsyncRelayWork);
+var
+  connected, backendClosed, timedOut: boolean;
+begin
+  try
+    if not Aborted then
+    begin
+      if fFrontFinished in fFlags then
+      begin
+        CloseBackend;
+        exit;
+      end;
+      fSafe.Lock;
+      connected := fConnected in fSharedFlags;
+      backendClosed := fBackendClosed in fSharedFlags;
+      timedOut := (fTimedOut in fSharedFlags) and
+        (integer(aOwner.fLastOperationSec - fProgressSec) >= integer(fTimeoutSec));
+      exclude(fSharedFlags, fTimedOut);
+      if timedOut then
+        // give a generated 504 its own bounded write-drain interval
+        fProgressSec := aOwner.fLastOperationSec;
+      fSafe.UnLock;
+      if timedOut then
+        if not (fFinalStarted in fFlags) and
+           (fHeadOffset = 0) and
+           (not connected or
+            (fRequestDone in fFlags) or
+            not SlotEmpty(ardForward)) then
+        begin
+          // upstream connect/header/write inactivity before final commitment
+          GatewayError(HTTP_GATEWAYTIMEOUT);
+          backendClosed := true;
+          fSafe.Lock;
+          include(fSharedFlags, fBackendClosed);
+          fSafe.UnLock;
+          CloseBackend;
+        end
+        else
+          Abort; // downstream/upload inactivity, or a committed final response
+      if backendClosed and
+         not (fResponseDone in fFlags) and
+         (fHeadOffset = 0) then
+        GatewayError;
+      if (not Aborted) and
+         (connected or backendClosed) then
+      begin
+        // read response before granting more upload credit (early final reply)
+        if arwReverseRead in aWork then
+          exclude(fArmed, ardReverse);
+        if fHead <> '' then
+          PumpHead
+        else if not (fResponseDone in fFlags) and
+           (aWork * [arwReverseRead, arwReverseArm] <> []) then
+          PumpRead(ardReverse, arwReverseRead in aWork);
+        if fHead <> '' then
+          PumpHead;
+        if not (fStopUpload in fFlags) and
+           (aWork * [arwForwardRead, arwForwardArm] <> []) then
+          PumpRead(ardForward, arwForwardRead in aWork);
+        if not Aborted then
+        begin
+          if arwReverseWrite in aWork then
+            SendPending(aOwner, ardReverse);
+          if not (fStopUpload in fFlags) and
+             (arwForwardWrite in aWork) then
+            SendPending(aOwner, ardForward);
+          if (fResponseDone in fFlags) and
+             (fHead = '') and
+             SlotEmpty(ardReverse) then
+          begin
+            CloseBackend;
+            FinishFront;
+          end;
+        end;
+      end;
+    end;
+  except
+    Abort;
+  end;
+  if Aborted then
+    CloseEndpoints(aOwner);
+end;
+
 
 function THttpAsyncServerConnection.DoRequest: TPollAsyncSocketOnReadWrite;
 var
@@ -5053,6 +8310,7 @@ begin
       // content-length was 0, so hrsGetBody* and DoHeaders() were not called
       result := DoHeaders;
       if (result <> soContinue) or
+         HasFlagFast(fHttpExchange) or
          (fHttp.State in [hrsGetCommand, hrsUpgraded]) then
         exit; // rejected or upgraded to WebSockets
     end;
@@ -5060,7 +8318,21 @@ begin
   // process could reuse the ContentStream field - it remains available to the
   // request as InContentStream, and is released by ProcessDone afterwards
   if fHttp.ContentStream <> nil then
-    fHttp.ContentInputDone;
+    if hroDiscardBody in fHttp.Options then
+    begin
+      // the parser reached hrsWaitProcessing: the entire body is consumed
+      fHttp.ProcessDone; // release the server-owned TFakeWriterStream
+      if fServer.Async.fLastOperationSec > fHeadersSec then
+      begin
+        fServer.IncStat(grTimeout);
+        result := DoReject(HTTP_TIMEOUT);
+      end
+      else
+        result := DoReject(HTTP_UNAUTHORIZED, {extraHeader=}fHttp.BearerToken);
+      exit; // never decompress or dispatch a rejected request
+    end
+    else
+      fHttp.ContentInputDone;
   // optionaly uncompress content
   if fHttp.ContentEncoding <> nil then
     try
@@ -5078,12 +8350,15 @@ begin
   op := GetConnectionOpaque;
   if fRequest = nil then
     // created once, if not rejected by OnBeforeBody
+  begin
     fRequest := fServer.fRequestClass.Create(fServer,
-      fConnectionID, fReadThread, fHandle, fRequestFlags, op)
+      fConnectionID, fReadThread, fHandle, fRequestFlags, op);
+    fRequest.Connection := self;
+  end
   else
     fRequest.Recycle(fConnectionID, fReadThread, fHandle, fRequestFlags, op);
-  include(fInternalFlags, ifProcessing);
-  LockedInc32(@fServer.fCurrentProcess);
+  if not SetFlag(fProcessing) then // one outstanding request per connection
+    LockedInc32(@fServer.fCurrentProcess);
   fRequest.Prepare(fHttp, fRemoteIP, fServer.fAuthorize);
   // let the associated THttpAsyncServer execute the request
   result := soClose;
@@ -5183,6 +8458,28 @@ begin
       // see THttpServer.Process() for the blocking equivalency of this async code
 end;
 
+function THttpAsyncServerConnection.WriteChunk(Data: pointer; Len: integer): boolean;
+var
+  tmp: PRawByteStringBuffer;
+  hex: TShort15;
+begin // caller acquired the lock and checked Data, Len, HEAD and fWr.Len
+  if not (rfHttp10 in fHttp.ResponseFlags) then
+  begin
+    // same reusable buffer and framing as THttpServerRequest.SendChunk()
+    tmp := @fHttp.Process;
+    tmp^.Reserve(Len + 64);
+    hex[0] := #0;
+    AppendShortIntHex(Len, hex);
+    tmp^.AppendShort(hex);
+    tmp^.AppendCRLF;
+    tmp^.Append(Data, Len);
+    tmp^.AppendCRLF;
+    Data := tmp^.Buffer;
+    Len := tmp^.Len;
+  end;
+  result := fOwner.fSockets.WriteNoClose(self, Data, Len, 0);
+end;
+
 procedure THttpAsyncServerConnection.DoAfterResponse;
 var
   ctx: TOnHttpServerAfterResponseContext;
@@ -5247,7 +8544,7 @@ begin
     aConnection.Free; // was not registered
     exit;
   end;
-  if fSockets.SubscribeConnection('client', aConnection, pseRead) then
+  if fSockets.SubscribeClientRead(aConnection) then
     result := fSockets.Write(aConnection, aRequest, aRequestLen); // closes on error
   if not result then
     ConnectionAbortAndNil(aConnection); // calls OnClose, unless already closed
@@ -5302,6 +8599,8 @@ begin
     aco := ASYNC_OPTION_VERBOSE // for server debugging
   else
     aco := ASYNC_OPTION_PROD;   // default is to log only errors/warnings
+  if hsoRelayWork in ProcessOptions then
+    include(aco, acoRelayWork);
   if hsoHeadersInterning in ProcessOptions then
   begin
     fInterning := AllocMem(SizeOf(fInterning^));
@@ -5314,7 +8613,7 @@ begin
   if hsoThreadSmooting in ProcessOptions then
     include(aco, acoThreadSmooting)
   else // our thread smooting algorithm excludes CPU affinity
-  begin 
+  begin
     if hsoThreadCpuAffinity in ProcessOptions then
       include(aco, acoThreadCpuAffinity);
     if hsoThreadSocketAffinity in ProcessOptions then
@@ -5428,6 +8727,212 @@ begin
   end;
 end;
 
+procedure THttpAsyncServer.AsyncHandleRetrieved(Request: THttpServerRequest);
+var
+  c: THttpAsyncServerConnection;
+begin
+  // AsyncResponse*() may be called from another thread before Request()
+  // returned HTTP_ASYNCRESPONSE, so the connection must be found by its Handle,
+  // but ProcessClientStart() delays its registration until the subscription
+  // after Request() (with several threads): register it now - other requests,
+  // e.g. HTTP/1.0 fast requests, are still not registered
+  c := Request.Connection as THttpAsyncServerConnection;
+  if (c <> nil) and
+     not c.HasAnyFlag([fRegistered, fClosed, fInGC]) then // never a closed one
+    fAsync.ConnectionAdd(c);
+end;
+
+function THttpAsyncServer.LockChunkConnection(Handle: TConnectionAsyncHandle;
+  State: THttpRequestState; out Conn: THttpAsyncServerConnection): THttpAsyncChunkResult;
+begin
+  result := acrClosed;
+  Conn := nil;
+  if (fAsync = nil) or
+     fShutdownInProgress then
+    exit;
+  // same read lock as AsyncResponse(): serializes HTTP processing and writes
+  Conn := fAsync.ConnectionFindAndWaitLock(Handle);
+  if Conn = nil then
+  begin
+    if fAsync.ConnectionFind(Handle) <> nil then
+      result := acrBackpressure; // busy, not necessarily closed
+    exit;
+  end;
+  // outbound HTTP connections may also be tracked by fAsync
+  if not Conn.InheritsFrom(THttpAsyncServerConnection) or
+     Conn.IsClosed or
+     Conn.HasFlagFast(fSeparateWLock) or
+     (Conn.fHttp.State <> State) or
+     not (rfAsynchronous in Conn.fHttp.ResponseFlags) then
+  begin
+    Conn.UnLock(false);
+    Conn := nil;
+    exit;
+  end;
+  result := acrAccepted;
+end;
+
+function THttpAsyncServer.AsyncResponseStart(Handle: TConnectionAsyncHandle;
+  Status: cardinal; const ContentType, CustomHeaders: RawUtf8): THttpAsyncChunkResult;
+var
+  c: THttpAsyncServerConnection;
+  pc: TPollAsyncConnection absolute c;
+  output: PRawByteStringBuffer;
+begin
+  result := acrInvalid;
+  if (Status < HTTP_SUCCESS) or
+     (Status > 599) or
+     (Status = HTTP_NOCONTENT) or
+     (Status = HTTP_RESETCONTENT) or
+     (Status = HTTP_PARTIALCONTENT) or
+     (Status = HTTP_NOTMODIFIED) or
+     ((ContentType <> '') and
+      (ContentType[1] = '!')) then
+    exit;
+  result := LockChunkConnection(Handle, hrsWaitAsyncProcessing, c);
+  if result = acrAccepted then
+  try
+    result := acrInvalid;
+    if c.fHttp.CommandMethod = 'CONNECT' then
+      exit;
+    result := acrBackpressure;
+    if c.fWr.Len <> 0 then
+      exit; // interim output may still be owned by IOCP
+    try
+      c.fRequest.RespStatus := Status;
+      c.fRequest.OutContentStreamDiscard;
+      c.fRequest.OutContent := '';
+      c.fRequest.ErrorMessage := '';
+      c.fRequest.OutContentType := ContentType;
+      if CustomHeaders <> '' then
+        c.fRequest.OutCustomHeaders := CustomHeaders;
+      c.fHttp.ResponseFlags := c.fHttp.ResponseFlags -
+        [rfAcceptRange, rfWantRange, rfRange];
+      // one stream per TCP connection: no stale producer can address a new stream
+      include(c.fHttp.HeaderFlags, hfConnectionClose);
+      c.fRd.Reset; // discard any already received pipelined input
+      output := c.fRequest.SetupResponse(c.fHttp, {compressgz=}-1,
+        fAsync.fSockets.fSendBufferSize, {chunked=}true);
+      c.fRespStatus := Status;
+      // WriteNoClose may call AfterWrite immediately: don't finalize yet
+      c.fHttp.State := hrsSendChunked;
+      result := acrAccepted;
+      if (output^.Len > ASYNC_CHUNK_MAXPENDING) or
+         not fAsync.fSockets.WriteNoClose(pc, output^.Buffer, output^.Len, 0) then
+        result := acrClosed;
+    except
+      fAsync.fSockets.CloseConnection(pc, 'AsyncResponseStart raised');
+      raise;
+    end;
+    if result = acrClosed then
+      fAsync.fSockets.CloseConnection(pc, 'AsyncResponseStart failed');
+  finally
+    c.UnLock(false); // CloseConnection may have set c := nil
+  end;
+end;
+
+function THttpAsyncServer.AsyncResponseChunk(Handle: TConnectionAsyncHandle;
+  Data: pointer; Len: PtrInt): THttpAsyncChunkResult;
+var
+  c: THttpAsyncServerConnection;
+  pc: TPollAsyncConnection absolute c;
+begin
+  result := acrInvalid;
+  if (Len < 0) or
+     (Len > ASYNC_CHUNK_MAXPENDING - 16) or
+     ((Len <> 0) and
+      (Data = nil)) then
+    exit;
+  result := LockChunkConnection(Handle, hrsSendChunked, c);
+  if result <> acrAccepted then
+    exit;
+  try
+    if (Len = 0) or
+       (PCardinal(c.fHttp.CommandMethod)^ = HEAD_32) then
+      exit;
+    // IOCP may still own fWr.Buffer: don't append/reallocate pending output
+    if c.fWr.Len <> 0 then
+      result := acrBackpressure
+    else
+      try
+        if not c.WriteChunk(Data, Len) then
+        begin
+          result := acrClosed;
+          fAsync.fSockets.CloseConnection(pc, 'AsyncResponseChunk failed');
+        end;
+      except
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseChunk raised');
+        raise;
+      end;
+  finally
+    c.UnLock(false);
+  end;
+end;
+
+function THttpAsyncServer.AsyncResponseEnd(Handle: TConnectionAsyncHandle;
+  Aborted: boolean): THttpAsyncChunkResult;
+var
+  c: THttpAsyncServerConnection;
+  pc: TPollAsyncConnection absolute c;
+begin
+  result := LockChunkConnection(Handle, hrsSendChunked, c);
+  if result = acrAccepted then
+  try
+    try
+      if Aborted then
+      begin
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd aborted');
+        exit;
+      end;
+      if c.fWr.Len <> 0 then
+      begin
+        // AfterWrite will send the terminator once the current frame drains
+        c.fHttp.State := hrsSendChunkedEnd;
+        exit;
+      end;
+      // send the last chunk while AfterWrite still sees an open stream
+      if not (rfHttp10 in c.fHttp.ResponseFlags) and
+         (PCardinal(c.fHttp.CommandMethod)^ <> HEAD_32) then
+        if not fAsync.fSockets.WriteNoClose(c, @LAST_CHUNK, SizeOf(LAST_CHUNK), 0) then
+        begin
+          result := acrClosed;
+          fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd failed');
+          exit;
+        end;
+      c.fHttp.State := hrsResponseDone;
+      if c.fWr.Len = 0 then
+      begin
+        // direct send already drained: perform the usual completion once
+        fAsync.fSockets.DoAfterWrite('AsyncResponseEnd', c);
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd ended');
+      end; // otherwise ProcessWrite will finalize and close after draining fWr
+    except
+      if c <> nil then
+        fAsync.fSockets.CloseConnection(pc, 'AsyncResponseEnd raised');
+      raise;
+    end;
+  finally
+    c.UnLock(false);
+  end;
+end;
+
+function THttpAsyncServer.AsyncResponsePending(Handle: TConnectionAsyncHandle): PtrInt;
+var
+  c: THttpAsyncServerConnection;
+begin
+  result := -1;
+  case LockChunkConnection(Handle, hrsSendChunked, c) of
+    acrBackpressure:
+      result := -2;
+    acrAccepted:
+      try
+        result := c.fWr.Len;
+      finally
+        c.UnLock(false);
+      end;
+  end;
+end;
+
 function THttpAsyncServer.Clients: THttpAsyncClientConnections;
 begin
   result := fClientSockets;
@@ -5536,7 +9041,7 @@ begin
     pname := fAsync.ProcessName;
     fAsync.DoLog(sllTrace, 'Execute: main % loop over %', [pname, fSock], self);
     IdleEverySecond; // initialize idle process (e.g. fHttpDateNowUtc)
-    tix := GetTickSec shr 6; // delay=500 after 64s idle
+    tix := GetTickSec shr 6; // delay=500 after 64 seconds idle
     lasttix := tix;
     lastidle := 0;
     mscallbacks := 0;
@@ -5551,7 +9056,11 @@ begin
     while not (fShutdownInProgress or
                Terminated or
                fAsync.Terminated) do
+    begin
       {$ifndef USE_WINIOCP}
+      fAsync.ProcessRelayWork;
+      if fAsync.Terminated or fShutdownInProgress then
+        break;
       if fAsync.fSockets.fWrite.SubscribeCount +
          fAsync.fSockets.fWrite.Count = 0  then
       {$endif USE_WINIOCP}
@@ -5597,6 +9106,7 @@ begin
         end;
       {$endif USE_WINIOCP}
       end;
+    end;
   except
     on E: Exception do
       // callback exceptions should all be catched: so we assume that any

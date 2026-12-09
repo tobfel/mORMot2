@@ -132,6 +132,7 @@ type
   TTestCoreProcess = class(TSynTestCase)
   protected
     procedure Setup; override;
+    procedure TDocVariantDepth;
     procedure MustacheTranslate(var English: string);
     procedure MustacheHelper(const Value: variant; out Result: variant);
     procedure XmlWalk(var p: TXmlParser; kind: TXmlToken;
@@ -1562,6 +1563,24 @@ procedure TTestCoreProcess.TestJopProcess;
       '$$'#10 +
       '{data:{$(obj)}}',
       '{data:{url:"https://example.org/api"}}');
+    // an unquoted value may end a template
+    TestJop(
+      '$$'#10 +
+      'obj = {a:1, b:hello}'#10 +
+      '$$'#10 +
+      '{data:{$(obj)}}',
+      '{data:{a:1,b:"hello"}}');
+    TestJop(
+      '$$'#10 +
+      'arr = [one, two]'#10 +
+      '$$'#10 +
+      '[$(arr)]',
+      '["one","two"]');
+    CheckEqual(JsonPreprocess(
+      '$$'#10 +
+      'bad = {a:1, b}'#10 +
+      '$$'#10 +
+      '{$(bad)}', jsonCompact), '', 'malformed template');
     TestJop(
       '$$'#10 +
       'url = https://example.org/api#section'#10 +
@@ -1580,6 +1599,40 @@ procedure TTestCoreProcess.TestJopProcess;
       '$$'#10 +
       '{data:{$(obj)}}',
       '{data:{a:123}}');
+    // comments must not affect template boundaries or merge adjacent tokens
+    TestJop(
+      '$$'#10 +
+      'name = hello'#10 +
+      'obj = {a:$(name) # comment with } and "'#10 +
+      'b:2}'#10 +
+      '$$'#10 +
+      '{data:{$(obj)}}',
+      '{data:{a:"hello",b:2}}');
+    // nested templates are not substituted into strings, as in ExpandTo()
+    TestJop(
+      '$$'#10 +
+      'inner = {x:"hello"}'#10 +
+      'obj = {text:"a$(inner)b", empty:'''', single:''$(inner)''}'#10 +
+      '$$'#10 +
+      '{direct:$"a$(inner)b",data:{$(obj)}}',
+      '{direct:"ab",data:{text:"ab",empty:"",single:""}}');
+    // within template strings, # and // are no comments, plain values are
+    // JSON-escaped, and $".." is expanded as an ordinary ".." string
+    TestJop(
+      '$$'#10 +
+      'obj = {a:"room #1 // b", b:''c #2''}'#10 +
+      '$$'#10 +
+      '{data:{$(obj)}}',
+      '{data:{a:"room #1 // b",b:"c #2"}}');
+    TestJop(
+      '$$'#10 +
+      'path = C:\work\test'#10 +
+      'name = say "hi"'#10 +
+      'obj = {d:''C:\'', a:"$(path)", b:"$(name)", c:$"in $(path)"}'#10 +
+      '$$'#10 +
+      '{data:{$(obj)}}',
+      '{data:{d:"C:\\",a:"C:\\work\\test",b:"say \"hi\"",' +
+        'c:"in C:\\work\\test"}}');
     TestJop(
       '$$'#10'empty=""'#10'$$'#10 +
       '[ $if empty$ 1 $else$ 2 $endif$ ]',
@@ -3262,9 +3315,9 @@ var
          '[Url-Debian]'#13#10 +
          'Methods = get,head'#13#10 +
          'Source = http://ftp.debian.org'#13#10 +
-         'HttpHeadCacheSec = 60'#13#10 +
-         'HttpKeepAlive = 30'#13#10 +
-         'HttpDirectGetKB = 16'#13#10 +
+         'HttpHeadCacheSec = 61'#13#10 +
+         'HttpKeepAlive = 31'#13#10 +
+         'HttpDirectGetKB = 17'#13#10 +
          'MemCache.ForceCsv = csv'#13#10 +
          #13#10 +
          '[Url-Ubuntu]'#13#10 +
@@ -3327,6 +3380,7 @@ var
         Check(ps.Server.Log.DestErrorFile = 'error1.log');
         CheckEqual(ps.Server.Log.DefaultRotateFiles, 5);
         CheckEqual(ps.MemCache.MaxSizeKB, 2);
+        CheckEqual(ps.MemCache.TimeoutSec, 300);
         Check(ps.DiskCache.Path = '/home/proxycache');
         CheckEqual(length(ps.Lines), 2);
         CheckEqual(RawUtf8ArrayToCsv(ps.Lines), 'one=1,two=2');
@@ -3334,9 +3388,9 @@ var
         begin
           Check(ps.Url[0].Methods = [urmGet, urmHead]);
           CheckEqual(ps.Url[0].Source, 'http://ftp.debian.org');
-          CheckEqual(ps.Url[0].HttpHeadCacheSec, 60);
-          CheckEqual(ps.Url[0].HttpKeepAlive, 30);
-          CheckEqual(ps.Url[0].HttpDirectGetKB, 16);
+          CheckEqual(ps.Url[0].HttpHeadCacheSec, 61);
+          CheckEqual(ps.Url[0].HttpKeepAlive, 31);
+          CheckEqual(ps.Url[0].HttpDirectGetKB, 17);
           CheckEqual(ps.Url[0].MemCache.ForceCsv, 'csv');
           Check(ps.Url[1].Methods = [urmGet, urmHead, urmPost]);
           CheckEqual(ps.Url[1].Source, 'http://ftp.ubuntu.org');
@@ -3520,6 +3574,15 @@ var
     check(CompareBuf(v, info.Value, info.ValueLen) = 0);
   end;
 
+  procedure TestGetJsonCodePoint(const s: RawUtf8; cp: cardinal);
+  var
+    v: RawUtf8;
+    buf: array[0..7] of AnsiChar;
+  begin
+    FastSetString(v, @buf, Ucs4ToUtf8(cp, @buf));
+    TestGetJsonField(s, v, true, false, ',', 'x');
+  end;
+
   procedure TestJsonArrayAsCsv(const json, expected: RawUtf8);
   var
     tmp: RawUtf8;
@@ -3602,6 +3665,86 @@ begin
   TestGetJsonField('"\"3"},false', '"3', true, false, '}', ',');
   TestGetJsonField('"\u00013"},false', #1'3', true, false, '}', ',');
   TestGetJsonField('"\u0020"},false', ' ', true, false, '}', ',');
+  // preserve existing \u0000 substitution
+  TestGetJsonField('"\u0000",x', '?', true, false, ',', 'x');
+  // UTF-8 encoding boundaries
+  TestGetJsonCodePoint('"\u0001",x', $0001);
+  TestGetJsonCodePoint('"\u0041",x', $0041);
+  TestGetJsonCodePoint('"\u007f",x', $007f);
+  TestGetJsonCodePoint('"\u0080",x', $0080);
+  TestGetJsonCodePoint('"\u00e9",x', $00e9);
+  TestGetJsonCodePoint('"\u00E9",x', $00e9);
+  TestGetJsonCodePoint('"\u07ff",x', $07ff);
+  TestGetJsonCodePoint('"\u0800",x', $0800);
+  TestGetJsonCodePoint('"\u20ac",x', $20ac);
+  TestGetJsonCodePoint('"\ud7ff",x', $d7ff);
+  TestGetJsonCodePoint('"\ue000",x', $e000);
+  TestGetJsonCodePoint('"\uffff",x', $ffff);
+  // UTF-16 surrogate pairs
+  TestGetJsonCodePoint('"\ud800\udc00",x', $10000);
+  TestGetJsonCodePoint('"\ud83d\ude00",x', $1f600);
+  TestGetJsonCodePoint('"\uDBFF\uDFFF",x', $10ffff);
+  // preserve existing reversed surrogate pair support
+  TestGetJsonCodePoint('"\ude00\ud83d",x', $1f600);
+  // unpaired UTF-16 surrogates - regression for #861
+  TestGetJsonField('"\ud800x",x', '?x', true, false, ',', 'x');
+  TestGetJsonField('"\udc00x",x', '?x', true, false, ',', 'x');
+  TestGetJsonField('"\ud800",x', '?', true, false, ',', 'x');
+  TestGetJsonField('"\udc00",x', '?', true, false, ',', 'x');
+  TestGetJsonField('"\ud800"}', '?', true, false, '}', #0);
+  TestGetJsonField('"\ud800\n",x', '?'#10, true, false, ',', 'x');
+  TestGetJsonField('"\ud800\"x",x', '?"x', true, false, ',', 'x');
+  // invalid surrogate pairs should be decoded independently
+  TestGetJsonField('"\ud800\u0041",x', '?A', true, false, ',', 'x');
+  TestGetJsonField('"\udc00\u0041",x', '?A', true, false, ',', 'x');
+  TestGetJsonField('"\ud800\ud800x",x', '??x', true, false, ',', 'x');
+  TestGetJsonField('"\udc00\udc00",x', '??', true, false, ',', 'x');
+  TestGetJsonField('"\ud800\u0000",x', '??', true, false, ',', 'x');
+  // resume normal parsing after an escape
+  TestGetJsonField('"a\u0042c\u0044e",x', 'aBcDe', true, false, ',', 'x');
+  // invalid or truncated UTF-16 escape sequences
+  TestGetJsonField('"\u', '', true, true, #0, #0);
+  TestGetJsonField('"\u0', '', true, true, #0, #0);
+  TestGetJsonField('"\u00', '', true, true, #0, #0);
+  TestGetJsonField('"\u000', '', true, true, #0, #0);
+  TestGetJsonField('"\ug000"', '', true, true, #0, #0);
+  TestGetJsonField('"\u0g00"', '', true, true, #0, #0);
+  TestGetJsonField('"\u00g0"', '', true, true, #0, #0);
+  TestGetJsonField('"\u000g"', '', true, true, #0, #0);
+  TestGetJsonField('"\u123"', '', true, true, #0, #0);
+  // truncated or invalid surrogate pair
+  TestGetJsonField('"\ud800', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\u', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\ud', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udc', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udc0', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\ugc00"', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udg00"', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udcg0"', '', true, true, #0, #0);
+  TestGetJsonField('"\ud800\udc0g"', '', true, true, #0, #0);
+  // decoded JSON structural characters
+  TestGetJsonField('"\u0022",x', '"', true, false, ',', 'x');
+  TestGetJsonField('"\u005c",x', '\', true, false, ',', 'x');
+  TestGetJsonField('"\u002c",x', ',', true, false, ',', 'x');
+  TestGetJsonField('"\u007d",x', '}', true, false, ',', 'x');
+  TestGetJsonField('"\u005d",x', ']', true, false, ',', 'x');
+  TestGetJsonField('"\u003a",x', ':', true, false, ',', 'x');
+  // no recursive unescaping
+  TestGetJsonField('"\u005cu0041",x', '\u0041', true, false, ',', 'x');
+  TestGetJsonField('"\\u0041",x', '\u0041', true, false, ',', 'x');
+  // exactly four hexadecimal digits consumed
+  TestGetJsonField('"\u0041abcdef",x', 'Aabcdef', true, false, ',', 'x');
+  TestGetJsonField('"\u00411234",x', 'A1234', true, false, ',', 'x');
+  // mixed regular and Unicode escapes
+  TestGetJsonField('"a\n\u0042\t\u0043\\d",x', 'a'#10'B'#9'C\d', true, false, ',', 'x');
+  TestGetJsonField('"\u0022\u005c\u000a",x', '"\'#10, true, false, ',', 'x');
+  // mixed-case hexadecimal digits within a single escape
+  TestGetJsonField('"\uAbCd\uaBcD",x',
+    mormot.core.text.HexToBin('eaaf8deaaf8d'), true, false, ',', 'x');
+  // Unicode zero surrounded by regular characters
+  TestGetJsonField('"a\u0000b\u0000c",x', 'a?b?c', true, false, ',', 'x');
+  // Validate high-level JSON functions
   Check(GotoEndOfJsonString(PUtf8Char(PAnsiChar('"toto"'))) = '"');
   Check(GotoEndOfJsonString(PUtf8Char(PAnsiChar('"toto",'))) = '",');
   Check(GotoEndOfJsonString(PUtf8Char(PAnsiChar('"to'#0'to",')))^ = #0);
@@ -4057,6 +4200,17 @@ begin
   TestReformat(
     'one:{a:1,b:2}'#10'two:2',
     '{one:{a:1,b:2},two:2}');
+  // an unquoted value may end the input, e.g. with no final line feed
+  TestReformat(
+    'one:{a:1,b:2}'#10'two:two',
+    '{one:{a:1,b:2},two:"two"}');
+  U2 := 'one:1'#10'two';
+  Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'no value');
+  U2 := '{a:hello';
+  Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'open object');
+  U2 := '[hello';
+  Check(not JsonBufferReformat(pointer(U2), J2, jsonCompact), 'open array');
+  TestReformat('[hello]', '["hello"]', jsonCompact);
   // content bigger than the TTextWriterStackBuffer (was a stack overflow)
   U2 := RawUtf8OfChar('1', 70000);
   TestReformat('[' + U2 + ']', '[' + U2 + ']', jsonCompact);
@@ -6343,6 +6497,33 @@ begin
     {$endif FPC}
   end;
   {$endif HASIMPLICITOPERATOR}
+  // regression test for PR #838: limit matches, not scanned items
+  l := DocList('[{id:1,name:"John"},' +
+    '{id:2,name:"Jane"},' +
+    '{id:3,name:"Bob"},' +
+    '{id:4,name:"Jane"},' +
+    '{id:5,name:"Jane"}]');
+  // first match is not the first item
+  one := l.First('name=', 'Jane');
+  CheckEqual(VariantSaveJson(one), '{"id":2,"name":"Jane"}');
+  // same with an inline expression
+  one := l.First('id=4');
+  CheckEqual(VariantSaveJson(one), '{"id":4,"name":"Jane"}');
+  // first matching item only
+  l3 := l.Filter('name=', 'Jane', 1);
+  CheckEqual(l3.Json, '[{"id":2,"name":"Jane"}]');
+  // two matches, skipping non-matching items
+  l3 := l.Filter('name=', 'Jane', 2);
+  CheckEqual(l3.Json,
+    '[{"id":2,"name":"Jane"},{"id":4,"name":"Jane"}]');
+  // limit greater than the number of matches
+  l3 := l.Filter('name=', 'Jane', 4);
+  CheckEqual(l3.Len, 3);
+  // unlimited filtering
+  CheckEqual(l.Filter('name=', 'Jane', 0).Len, 3);
+  // no matching item
+  Check(VarIsEmpty(l.First('name=', 'Alice')));
+  CheckEqual(l.Filter('name=', 'Alice', 2).Json, '[]');
 end;
 
 {$ifdef TEST_DBRAD}
@@ -7088,6 +7269,168 @@ begin
   o2 := dec.ToVariant;
   u := VariantSaveJson(o2);
   CheckEqual(u, '{"$numberDecimal":"123.5600"}');
+end;
+
+procedure TTestCoreProcess.TDocVariantDepth;
+const
+  MAX_DEPTH = 501;
+  NO_GUESS = JSON_FAST + [dvoJsonParseDoNotGuessCount];
+  EMBEDDED = NO_GUESS + [dvoJsonObjectParseWithinString];
+var
+  a, o, m, e, prefix, deep: RawUtf8;
+  depth, i, mode: integer;
+  opt: TDocVariantOptions;
+  v: variant;
+
+  procedure CheckTree(Value: PVariant; Levels, RootIndex: integer;
+    EmptyLeaf: boolean);
+  var
+    d: PDocVariantData;
+    i: integer;
+  begin
+    // inspect the parsed tree without invoking the recursive JSON serializer
+    for i := 1 to Levels do
+    begin
+      d := pointer(Value);
+      if CheckFailed(d^.VarType = DocVariantVType, 'nested document') then
+        exit;
+      if EmptyLeaf and (i = Levels) then
+      begin
+        CheckEqual(d^.Count, 0, 'empty leaf');
+        exit;
+      end;
+      if CheckFailed(d^.Count > RootIndex, 'nested value') then
+        exit;
+      if i <> 1 then
+        CheckEqual(d^.Count, 1);
+      Value := pointer(d^.Values);
+      inc(Value, RootIndex);
+      RootIndex := 0;
+    end;
+    Check(Value^ = 1, 'scalar leaf');
+  end;
+
+  procedure CheckDepth(const Json: RawUtf8; Levels: integer;
+    Options: TDocVariantOptions; RootCapacity: integer = 0;
+    RootIndex: integer = 0; EmptyLeaf: boolean = false);
+  var
+    doc: TDocVariantData;
+    tmp: TSynTempBuffer;
+    info: TGetJsonField;
+    value: variant;
+    ok, parsed: boolean;
+    context: string;
+  begin
+    context := Format('depth=%d cap=%d index=%d no-guess=%d embedded=%d',
+      [Levels, RootCapacity, RootIndex, ord(dvoJsonParseDoNotGuessCount in Options),
+       ord(dvoJsonObjectParseWithinString in Options)]);
+    ok := Levels <= MAX_DEPTH;
+    if RootCapacity = 0 then
+      parsed := doc.InitJson(Json, Options)
+    else
+    begin
+      tmp.Init(Json);
+      try
+        parsed := doc.InitJsonInPlace(tmp.buf, Options, nil, RootCapacity) <> nil;
+      finally
+        tmp.Done;
+      end;
+    end;
+    try
+      Check(parsed = ok, 'InitJson / InitJsonInPlace: ' + context);
+      if parsed and ok then
+      begin
+        CheckTree(pointer(@doc), Levels, RootIndex, EmptyLeaf);
+        if RootIndex <> 0 then // large first property aborted the root guess
+          Check(dvoJsonParseDoNotGuessCount in doc.Options, 'prefetch aborted');
+      end
+      else if not parsed then
+      begin
+        CheckEqual(doc.Count, 0, 'failed parse count');
+        CheckEqual(doc.Capacity, 0, 'failed parse capacity');
+        Check(doc.Names = nil, 'failed parse names');
+      end;
+    finally
+      doc.Clear;
+    end;
+    // other public entry point: verify the caller's cursor and delimiter, too
+    tmp.Init(Json + ',42');
+    try
+      info.Json := tmp.buf;
+      info.EndOfObject := '}'; // stale object delimiter must not hide an error
+      JsonToAnyVariant(value, info, @Options);
+      Check((info.Json <> nil) = ok, 'JsonToAnyVariant: ' + context);
+      if info.Json <> nil then
+      begin
+        Check(info.EndOfObject = ',', 'outer delimiter');
+        Check(info.Json^ = '4', 'outer cursor');
+        if ok then
+          CheckTree(@value, Levels, RootIndex, EmptyLeaf);
+      end
+      else
+      begin
+        Check(info.EndOfObject = ' ', 'failed parse delimiter');
+        Check(TVarData(value).VType = varEmpty, 'failed parse variant');
+      end;
+    finally
+      VarClear(value);
+      tmp.Done;
+    end;
+  end;
+
+begin
+  Join(['{"a":"', RawUtf8OfChar('x', 70000), '","b":'], prefix);
+  for depth := MAX_DEPTH - 1 to MAX_DEPTH + 1 do
+  begin
+    Join([RawUtf8OfChar('[', depth), '1',  RawUtf8OfChar(']', depth)], a);
+    Join([RawUtf8OfChar('[', depth), RawUtf8OfChar(']', depth)], e);
+    o := '1';
+    m := '1';
+    for i := 1 to depth do
+    begin
+      o := Join(['{"a":', o, '}']);
+      if odd(i) then
+        m := Join(['[', m, ']'])
+      else
+        m := Join(['{"a":', m, '}']);
+    end;
+    for mode := 0 to 1 do
+    begin
+      opt := JSON_FAST;
+      if mode <> 0 then
+        include(opt, dvoJsonParseDoNotGuessCount);
+      CheckDepth(a, depth, opt);
+      CheckDepth(o, depth, opt);
+      CheckDepth(m, depth, opt);
+      CheckDepth(e, depth, opt, 0, 0, true);
+    end;
+    // an explicit root capacity skips the first capacity guess
+    CheckDepth(a, depth, JSON_FAST, 1);
+    CheckDepth(o, depth, JSON_FAST, 1);
+    // issue #841: the 64KB prefetch abort must not disable the depth limit
+    deep := RawUtf8OfChar('[', depth - 1) + '1' + RawUtf8OfChar(']', depth - 1);
+    CheckDepth(prefix + deep + '}', depth, JSON_FAST, 0, 1);
+    // a JSON document decoded from a string shares the outer depth budget
+    CheckDepth('{"a":"' + deep + '"}', depth, EMBEDDED);
+    CheckDepth('["' + deep + '"]', depth, EMBEDDED);
+    // top-level quoted JSON starts its own budget
+    opt := EMBEDDED;
+    Check(VariantLoadJson(v, '"' + a + '"', @opt) = (depth <= MAX_DEPTH),
+      'quoted root depth');
+    if depth <= MAX_DEPTH then
+      CheckTree(@v, depth, 0, false)
+    else
+      Check(TVarData(v).VType = varEmpty);
+    VarClear(v);
+  end;
+  // the exact reported reproducer (including the outer object = 601 levels)
+  CheckDepth(prefix + RawUtf8OfChar('[', 600) + RawUtf8OfChar(']', 600) + '}',
+    601, JSON_FAST, 0, 1, true);
+  // depth counts open containers, not the total number of containers visited
+  deep := RawUtf8OfChar('[', 500) + '1' + RawUtf8OfChar(']', 500);
+  CheckDepth('[' + deep + ',' + deep + ']', MAX_DEPTH, NO_GUESS);
+  // restore the enclosing cursor after parsing a deeply nested quoted document
+  CheckDepth('{"a":"' + deep + '","b":2}', MAX_DEPTH, EMBEDDED);
 end;
 
 procedure TTestCoreProcess._TDocVariant;
@@ -8291,6 +8634,8 @@ begin
   CheckOle('[1,[2,3],4]', varOleStr);
   CheckOle('{"a":[1,2,3]}', varOleStr);
   CheckOle('{"a":{"b":1}}', varOleStr);
+  // validate some other TDocVariant features
+  TDocVariantDepth;
 end;
 
 // wrapper used to test GetPublishedMethods()
@@ -9441,7 +9786,7 @@ end;
 
 procedure TTestCoreProcess.Folders;
 var
-  folder, subfolder: TFileName;
+  folder, subfolder, basefolder: TFileName;
 
   procedure DoOne(opt: TFindFilesOptions; const mask: TFileName);
   var
@@ -9523,13 +9868,24 @@ var
 
 begin
   // create at least two sub-folder levels to validate proper recursive process
+  {$ifdef OSANDROID}
+  basefolder := WorkDir; // the APK native library directory is read-only
+  {$else}
+  basefolder := Executable.ProgramFilePath;
+  {$endif OSANDROID}
   subfolder := EnsureDirectoryExists([
-    Executable.ProgramFilePath, 'data', 'synecc', 'level2']);
+    basefolder, 'data', 'synecc', 'level2']);
   Check(subfolder <> '', 'subfolder');
   Check(FileFromString('non void folder', subfolder + 'test.txt'));
+  // exercise SQLite shard discovery on all platforms
+  Check(FileFromString('shard', subfolder + 'test0000.dbs'));
+  folder := subfolder;
+  DoOne([ffoSortByName], 'test0*.dbs'); // actual InitShards mask
+  CheckEqual(length(FindFiles(folder, 'test0*.dbs')), 1, 'shard scan');
+  Check(DeleteFile(subfolder + 'test0000.dbs'));
   // we can't use Executable.ProgramFilePath because of its live mormot*.log
-  DoFolder(Executable.ProgramFilePath + 'data');
-  DoFolder(Executable.ProgramFilePath + 'log');
+  DoFolder(basefolder + 'data');
+  DoFolder(basefolder + 'log');
   Check(DirectoryDelete(subfolder), subfolder);
 end;
 
@@ -10619,6 +10975,16 @@ begin
     '<a>&#x110000;</a>');
   XmlExpectRaise(xpeUnexpectedEndTag, 'lone end tag',
     '</a>');
+  XmlExpectRaise(xpeWrongEndTag, 'shorter end tag',
+    '<ab></a>');
+  XmlExpectRaise(xpeWrongEndTag, 'longer end tag',
+    '<a></ab>');
+  XmlExpectRaise(xpeWrongEndTag, 'end tag with namespace',
+    '<a></ns:a>');
+  XmlExpectRaise(xpeEofEndTag, 'end tag with attribute',
+    '<a></a b>');
+  XmlExpectRaise(xpeEofEndTag, 'truncated end tag',
+    '<a></a');
   XmlExpectRaise(xpeEofInComment, 'eof in comment',
     '<a><!-- x</a>');
   XmlExpectRaise(xpeEofInCdata, 'eof in cdata',
@@ -10653,6 +11019,7 @@ var
   i, n: PtrInt;
   maxcp: RawUtf8;
   buf: array[0..7] of AnsiChar;
+  raw: PUtf8Char;
 
   procedure Scan(var x: TXmlParser; len: PtrInt; const Context: string);
   // consume all tokens of an already Init-ed parser, checking that no
@@ -10926,11 +11293,37 @@ begin
   NoTerm('<a b="c"/>', 'attribute');
   NoTerm('<a>&amp;</a>', 'entity');
   NoTerm(XML1, 'xml1');
+  // 6. end tags are compared in place with the name of the current element
+  ExpectOk('end tag blank', '<a></a >');
+  ExpectOk('end tag lf', '<a></a'#10'>');
+  ExpectOk('end tag namespace', '<ns:a></ns:a>');
+  ExpectOk('end tag stripped', '<ns:a></a>', [xpoStripNamespacePrefix]);
+  ExpectOk('end tag stripped 2', '<a></ns:a>', [xpoStripNamespacePrefix]);
+  NoTerm('<a><bc></bc ></a>', 'end tags');
+  // a truncated end tag shorter than the current element name should not be
+  // compared past the end of the input
+  raw := GetmemDualAccessPagesLock('<abc></a');
+  if Check(raw <> nil, 'GetmemDualAccessPagesLock') then
+  try
+    // also exercise ByteScanIndex() at the protected-page boundary
+    CheckEqual(ByteScanIndex(pointer(raw), 8, ord('a')), 1);
+    CheckEqual(ByteScanIndex(pointer(raw), 8, ord('/')), 6);
+    CheckEqual(ByteScanIndex(pointer(raw), 8, ord('z')), -1);
+    CheckEqual(ByteScanIndex(pointer(raw + 7), 1, ord('a')), 0);
+    p.Init(raw, 8, [xpoNoException]);
+    repeat
+    until p.ParseNext in [xtEof, xtError];
+    Check(p.LastError = xpeEofEndTag, 'truncated end tag');
+  finally
+    GetmemDualAccessPagesUnLock;
+  end;
 end;
 
 procedure TTestCoreProcess.XmlToVariant;
 var
   doc: variant;
+  deep, xml: RawUtf8;
+  i: integer;
 begin
   // plain string value for text-only elements
   CheckEqual(XmlToJson('<a>hello</a>'), '{"a":"hello"}');
@@ -10964,6 +11357,11 @@ begin
   // XML declaration and comments are ignored
   CheckEqual(XmlToJson(XMLUTF8_HEADER + '<a><!-- c --><b>1</b></a>'),
     '{"a":{"b":"1"}}');
+  // whitespace after the root element, e.g. a file ending with a line feed
+  CheckEqual(XmlToJson('<a>1</a>'#10), '{"a":"1"}');
+  CheckEqual(XmlToJson('<a>1</a><!-- c -->'#13#10#9' '), '{"a":"1"}');
+  CheckEqual(XmlToJson('<a>1</a>'#10, [xpoKeepWhiteSpace]),
+    '{"a":"1","#text":"\n"}');
   // namespace prefixes kept by default, stripped on request
   CheckEqual(XmlToJson('<s:e><s:b>x</s:b></s:e>'),
     '{"s:e":{"s:b":"x"}}');
@@ -11050,6 +11448,23 @@ begin
   CheckEqual(JsonToXml('{"a":[]}', '', '', JXO_ENABLED), '');
   CheckEqual(VariantToXml(_Json('{}'), ''), '');
   CheckEqual(JsonToXml('{"a":{"b":{}}}', '', '', JXO_ENABLED), '<a><b></b></a>');
+  // independently bound the recursive JSON-to-XML conversion to 501 containers
+  deep := '1';
+  for i := 1 to 501 do
+    deep := Join(['{"a":', deep, '}']);
+  xml := JsonToXml(deep, '');
+  CheckHash(xml, $189D2B97, 'xml deep');
+  CheckEqual(length(xml), 501 * 7 + 1, '501 objects');
+  CheckEqual(JsonToXml('{"a":' + deep + '}', 'header', '<root>'), '',
+    '502 objects'); // no partial XML, not even a header
+  deep := RawUtf8OfChar('[', 501) + '1' + RawUtf8OfChar(']', 501);
+  CheckEqual(length(JsonToXml(deep, '')), 501 * 7 + 1, '501 arrays');
+  CheckEqual(JsonToXml('[' + deep + ']', 'header'), '', '502 arrays');
+  CheckEqual(JsonToXml('{"a":' + deep + '}', 'header'), '', 'mixed depth');
+  CheckEqual(JsonToXml('{"a":{"#text":' + deep + '}}', 'header', '', JXO_ENABLED),
+    '', 'nested text');
+  CheckEqual(JsonToXml('{"a":{"@skip":[' + deep + ']}}', 'header', '', JXO_ENABLED),
+    '', 'invalid skipped attribute');
   // jxoSelfClosed writes '<name/>' for elements with no text nor sub-element
   CheckEqual(JsonToXml('{"a":""}', '', '', JXO_SHORT), '<a/>');
   CheckEqual(JsonToXml('{"a":null}', '', '', JXO_SHORT), '<a/>');
@@ -11791,6 +12206,12 @@ var
     OneCsv('"\x41"', '__rowid,value'#10'1,x41'#10);
     OneCsv('"\u0000"', '__rowid,value'#10'1,?'#10);
     OneCsv('{"":1,"a":2}', '__rowid,a'#10'1,2'#10);
+    // unpaired UTF-16 surrogates follow native decoding (#861)
+    OneCsv('"\ud800"', '__rowid,value'#10'1,?'#10);
+    OneCsv('"\udc00"', '__rowid,value'#10'1,?'#10);
+    OneCsv('"\ud800x"', '__rowid,value'#10'1,?x'#10);
+    OneCsv('"\udc00x"', '__rowid,value'#10'1,?x'#10);
+    OneCsv('{"a":"\ud800","b":1}', '__rowid,a,b'#10'1,?,1'#10);
     // repeated names follow the first occurrence used by native field lookup
     OneCsv('{"a":1,"a":2}', '__rowid,a'#10'1,1'#10);
     OneCsv('{"a":1,"\u0061":2}', '__rowid,a'#10'1,1'#10);
@@ -11875,10 +12296,12 @@ var
     FailJson('NaN');
     FailJson('Infinity');
     FailJson('"\u12"');
-    FailJson('"\ud800"');
-    FailJson('"\udc00"');
     FailJson('"'#0'"');
     FailJson('{}'#0);
+    FailJson('"\ud800');
+    FailJson('"\udc00');
+    FailJson('"\ud800\u12"');
+    FailJson('"\ud800\udc0g"');
     FailJson('"' + RawBytes([$c0, $af]) + '"'); // overlong UTF-8
     FailJson('"' + RawBytes([$ed, $a0, $80]) + '"'); // encoded surrogate
     FailJson('"' + RawBytes([$f4, $90, $80, $80]) + '"'); // beyond U+10FFFF
@@ -12023,7 +12446,7 @@ var
     s, md, info: RawUtf8;
   begin
     // cross the writer buffer, then reuse it for a much shorter child table
-    s := RawUtf8(StringOfChar('x', 20000));
+    s := RawUtf8OfChar('x', 20000);
     doc := _ObjFast(['text', s + ',"' + s,
       'child', _ArrFast(['tiny'])]);
     Check(VariantToCsv(doc, csv, info) = tbrSuccess);
@@ -12124,7 +12547,7 @@ var
     vd.VInt64 := -1;
     OneScalar(v, '18446744073709551615');
     // plain RawUtf8 cells keep their source reference through the callback
-    s := RawUtf8(StringOfChar('a', 128)) + RawBytes([$c3, $a9, $e4, $b8, $ad]);
+    s := RawUtf8OfChar('a', 128) + RawBytes([$c3, $a9, $e4, $b8, $ad]);
     RawUtf8ToVariant(s, v);
     CheckEqual(vd.VType, varString);
     if OneScalar(v, s) then
@@ -12190,8 +12613,8 @@ var
     name, encoded, info: RawUtf8;
   begin
     // long escaped names and bounded schema diagnostics
-    name := RawUtf8(StringOfChar('n', 5000)) + '.x';
-    encoded := RawUtf8(StringOfChar('n', 5000)) + '\.x';
+    name := RawUtf8OfChar('n', 5000) + '.x';
+    encoded := RawUtf8OfChar('n', 5000) + '\.x';
     doc := _ObjFast([name, 1]);
     Check(VariantToCsv(doc, csv, info) = tbrSuccess);
     if Check(length(csv) = 1) then
@@ -13554,9 +13977,15 @@ var
       if CheckFailed(Count = aCount, 'count') then
         exit;
       for i := 0 to Count - 1 do
+      begin
+        if Entry[i].dir64 = nil then
+          CheckEqual(Entry[i].dir^.fileInfo.neededVersion, 20, 'neededVersion')
+        else
+          CheckEqual(Entry[i].dir^.fileInfo.neededVersion, 45, 'neededVersion');
         if Check(RetrieveLocalFileHeader(i, local)) then
           Check(CompareMem(@Entry[i].dir^.fileInfo, @local.fileInfo,
             SizeOf(TFileInfo) - SizeOf(Entry[i].dir^.fileInfo.extraLen)));
+      end;
       i := NameToIndex('REP1\ONE.exe');
       Check(i = 0, '0');
       FillcharFast(info, SizeOf(info), 0);
@@ -13670,6 +14099,7 @@ var
     i: PtrInt;
     p: PAnsiChar;
     tmp: TTemp512;
+    info: TFileInfoFull;
   begin
     p := @tmp;
     for i := 0 to 1 do
@@ -13726,7 +14156,11 @@ var
       try
         CheckEqual(Count, 2, 'datadesc count');
         for i := 0 to Count - 1 do
+        begin
+          Check(RetrieveFileInfo(i, info), 'datadesc info');
+          Check(info.f64.offset = offs[i], 'datadesc offset');
           CheckEqual(UnZip(i), DATA[i], 'datadesc unzip');
+        end;
       finally
         Free;
       end;
@@ -13736,11 +14170,217 @@ var
     end;
   end;
 
+  procedure DataDescriptorConsistency;
+  const
+    PAYLOAD: RawUtf8 = 'descriptor content';
+    // Raw DEFLATE of 4096 ASCII A bytes, independently generated with zlib.
+    DEFLATED_BYTES: array[0..21] of byte = (
+      $ed, $c1, $01, $0d, $00, $00, $00, $c2, $a0, $6c, $ef, $5f,
+      $ca, $1e, $0e, $28, $00, $00, $00, $e0, $dd, $00);
+  var
+    tmp: TTemp512;
+    p, cd: PAnsiChar;
+    crc, sz, zsz, wrongsize, cdoffs, cdsize, archiveSize: cardinal;
+    mode, bad, version, extrasize, method: integer;
+    hassig, zip64, empty, deflated: boolean;
+    fn: TFileName;
+    data: RawUtf8;
+    compressed: RawByteString;
+
+    procedure Verify(z: TZipRead; valid: boolean; disk: boolean);
+    var
+      info: TFileInfoFull;
+      dest: TMemoryStream;
+    begin
+      try
+        CheckEqual(z.Count, 1, 'descriptor count');
+        Check((z.Entry[0].local = nil) = disk, 'descriptor backing');
+        Check(z.RetrieveFileInfo(0, info) = valid, 'descriptor metadata');
+        dest := TMemoryStream.Create;
+        try
+          Check(z.UnZip(0, dest) = valid, 'descriptor stream');
+          if valid then
+          begin
+            Check(info.f64.zzipSize = zsz, 'descriptor compressed');
+            Check(info.f64.zfullSize = sz, 'descriptor uncompressed');
+            CheckEqual(z.UnZip(0), data, 'descriptor data');
+            Check(dest.Size = sz, 'descriptor output');
+          end
+          else
+          begin
+            Check(z.UnZip(0) = '', 'descriptor rejected');
+            CheckEqual(dest.Size, 0, 'descriptor no output');
+          end;
+        finally
+          dest.Free;
+        end;
+        Check(z.TestAll = valid, 'descriptor testall');
+      finally
+        z.Free;
+      end;
+    end;
+
+    procedure PutSize(value: cardinal);
+    begin
+      p := W(p, value, 4);
+      if zip64 then
+        p := W(p, 0, 4);
+    end;
+
+  begin
+    fn := WorkDir + 'datadescriptor-consistency.zip';
+    for mode := 0 to 11 do
+    begin
+      hassig := mode and 1 <> 0;
+      zip64 := mode and 2 <> 0;
+      empty := mode and 4 <> 0;
+      if empty then
+        data := ''
+      else
+        data := PAYLOAD;
+      deflated := mode and 8 <> 0;
+      method := 0;
+      if deflated then
+      begin
+        method := 8;
+        data := RawUtf8OfChar('A', 4096);
+        SetLength(compressed, SizeOf(DEFLATED_BYTES));
+        MoveFast(DEFLATED_BYTES, pointer(compressed)^, SizeOf(DEFLATED_BYTES));
+      end
+      else
+        compressed := data;
+      sz := length(data);
+      zsz := length(compressed);
+      if deflated then
+        wrongsize := 16 // original #844 reproduction
+      else
+        wrongsize := sz + 1;
+      crc := crc32(0, pointer(data), sz);
+      version := 20;
+      extrasize := 0;
+      if zip64 then
+      begin
+        version := 45;
+        extrasize := 20;
+      end;
+      // 0=valid, 1=full size, 2=compressed size, 3=CRC,
+      // 4=misplaced descriptor, 5=truncated descriptor
+      for bad := 0 to 5 do
+      begin
+        p := @tmp;
+        p := W(p, $04034b50, 4);
+        p := W(p, version, 2);
+        p := W(p, 8, 2); // data descriptor
+        p := W(p, method, 2); // stored or deflated
+        p := W(p, 0, 4); // date
+        p := W(p, 0, 4); // crc
+        if zip64 then
+        begin
+          p := W(p, $ffffffff, 4);
+          p := W(p, $ffffffff, 4);
+        end
+        else
+        begin
+          p := W(p, 0, 4);
+          p := W(p, 0, 4);
+        end;
+        p := W(p, 5, 2);
+        p := W(p, extrasize, 2);
+        p := WS(p, 'a.txt');
+        if zip64 then
+        begin
+          p := W(p, 1, 2); // ZIP64 extra
+          p := W(p, 16, 2);
+          p := W(p, 0, 4);
+          p := W(p, 0, 4);
+          p := W(p, 0, 4);
+          p := W(p, 0, 4);
+        end;
+        if zsz <> 0 then
+        begin
+          MoveFast(pointer(compressed)^, p^, zsz);
+          inc(p, zsz);
+        end;
+        if bad = 4 then
+          p := W(p, $deadbeef, 4); // descriptor not immediately after data
+        if hassig then
+          p := W(p, $08074b50, 4);
+        p := W(p, crc, 4);
+        PutSize(zsz);
+        if bad <> 5 then
+          PutSize(sz);
+        cd := p;
+        cdoffs := p - PAnsiChar(@tmp);
+        p := W(p, $02014b50, 4);
+        p := W(p, version, 2);
+        p := W(p, version, 2);
+        p := W(p, 8, 2);
+        p := W(p, method, 2);
+        p := W(p, 0, 4);
+        p := W(p, crc, 4);
+        if zip64 then
+        begin
+          p := W(p, $ffffffff, 4);
+          p := W(p, $ffffffff, 4);
+        end
+        else
+        begin
+          p := W(p, zsz, 4);
+          p := W(p, sz, 4);
+        end;
+        p := W(p, 5, 2);
+        p := W(p, extrasize, 2);
+        p := W(p, 0, 4); // comment + disk
+        p := W(p, 0, 2); // internal attributes
+        p := W(p, 0, 4); // external attributes
+        p := W(p, 0, 4); // local offset
+        p := WS(p, 'a.txt');
+        if zip64 then
+        begin
+          p := W(p, 1, 2);
+          p := W(p, 16, 2);
+          PutSize(sz); // uncompressed
+          PutSize(zsz); // compressed
+        end;
+        // independently corrupt only central directory metadata
+        case bad of
+          1: if zip64 then
+               W(cd + 55, wrongsize, 4)
+             else
+               W(cd + 24, wrongsize, 4);
+          2: if zip64 then
+               W(cd + 63, zsz + 1, 4)
+             else
+               W(cd + 20, zsz + 1, 4);
+          3: W(cd + 16, crc xor 1, 4);
+        end;
+        cdsize := p - cd;
+        p := W(p, $06054b50, 4);
+        p := W(p, 0, 4);
+        p := W(p, 1, 2);
+        p := W(p, 1, 2);
+        p := W(p, cdsize, 4);
+        p := W(p, cdoffs, 4);
+        p := W(p, 0, 2);
+        archiveSize := p - PAnsiChar(@tmp);
+        Verify(TZipRead.Create(@tmp, archiveSize), bad = 0, false);
+        Check(FileFromBuffer(@tmp, archiveSize, fn));
+        try
+          Verify(TZipRead.Create(fn, 0, 0, archiveSize - cdoffs),
+            bad = 0, true);
+        finally
+          Check(DeleteFile(fn));
+        end;
+      end;
+    end;
+  end;
+
 var
   i, m: integer;
   mem: QWord;
   json, deleted: TStringDynArray;
   minim: TLastHeader; // a void .zip file is just a void last header (22 bytes)
+  last64: PLastHeader64;
 begin
   if not IsDebuggerPresent then
   begin
@@ -13768,6 +14408,7 @@ begin
   CheckEqual(FileSize(FN), SizeOf(minim), 'TZipWrite void .zip');
   Check(DeleteFile(FN));
   DataDescriptorLastEntry;
+  DataDescriptorConsistency;
   // AddEmptyFolder() should store crc32=0 for a folder entry (no data)
   S := TRawByteStringStream.Create;
   try
@@ -13811,6 +14452,13 @@ begin
       Check(GetMimeContentTypeFromMemory(pointer(S.DataString), length(S.DataString)) = mtZip);
       //FileFromString(S.DataString, FN + 'mem');
       test(TZipRead.Create(pointer(S.DataString), length(S.DataString)), 4);
+      if zip64 then
+      begin
+        last64 := pointer(PAnsiChar(pointer(S.DataString)) + length(S.DataString) -
+          SizeOf(TLastHeader) - SizeOf(TLocator64) - SizeOf(TLastHeader64));
+        CheckEqual(last64^.signature, $06064b50, 'zip64 signature');
+        CheckEqual(last64^.neededVersion, 45, 'zip64 neededVersion');
+      end;
     finally
       S.Free;
     end;
@@ -14977,6 +15625,7 @@ procedure TTestCoreCompression._TAlgoCompress(Sender: TObject);
       s2 := algo.Compress(s);
       Check(s2 <> '');
       Check(algo.Decompress(s2) = t);
+      Check(algo.Decompress(s2, aclSafeSlow) = t);
     end;
     s2 := algo.Decompress(algo.Compress(Raw10K));
     checkUtf8(s2 = Raw10k, 'uncompressible%', [algo]);
@@ -15000,6 +15649,7 @@ procedure TTestCoreCompression._TAlgoCompress(Sender: TObject);
       s2 := algo.Decompress(t, aclNoCrcFast);
       inc(timedecomp, timer.StopInMicroSec);
       Check(s2 = s, algo.ClassName);
+      Check(algo.Decompress(t) = s, algo.ClassName);
       if (log <> '') and
          (s2 <> s) then
         FileFromString(s2, WorkDir + 'bigTest' + algo.ClassName + '.log');
@@ -15018,7 +15668,22 @@ procedure TTestCoreCompression._TAlgoCompress(Sender: TObject);
 
 var
   i: PtrInt;
+  h: array[0 .. 3] of byte;
 begin
+  // length-aware raw header parsing (never allocate or decode a body)
+  FillChar(h, SizeOf(h), 0);
+  h[0] := 16;
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 0), 0);
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 1), 0);
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 2), 16);
+  h[1] := $80;
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 2), 0);
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 3), 0);
+  h[2] := 1;
+  CheckEqual(AlgoSynLZ.AlgoDecompressDestLen(@h, 4), 32784);
+  CheckEqual(AlgoDeflateFast.AlgoDecompressDestLen(nil, 0), 0);
+  h[0] := $80;
+  CheckEqual(AlgoDeflateFast.AlgoDecompressDestLen(@h, 1), 0);
   CheckEqual(AlgoSynLZ.AlgoID, COMPRESS_SYNLZ);
   CheckEqual(AlgoDeflateFast.AlgoID, COMPRESS_DEFLATEFAST);
   Check(AlgoSynLZ.AlgoName = 'synlz');

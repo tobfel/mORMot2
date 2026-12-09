@@ -1800,6 +1800,36 @@ end;
 
 { ******************** Efficient Multiple Sockets Polling }
 
+{$ifndef FPC}
+function fpSocketPair(domain, kind, protocol: integer; fd: PInteger): integer;
+  cdecl; external clib name 'socketpair' + LIBC_SUFFIX;
+{$endif FPC}
+
+function NewPollWakePair(out rd, wr: TNetSocket): boolean;
+var
+  fd: TFilDes;
+begin
+  result := fpSocketPair(AF_UNIX, SOCK_STREAM {$ifdef OSLINUX} or O_CLOEXEC {$endif},
+    0, @fd[0]) = 0;
+  if not result then
+    exit;
+  rd := TNetSocket(PtrUInt(fd[0]));
+  wr := TNetSocket(PtrUInt(fd[1]));
+  result := (rd <> nil) and (wr <> nil) and
+            {$ifndef OSLINUX}
+            (fpfcntl(fd[0], F_SETFD, 1) = 0) and
+            (fpfcntl(fd[1], F_SETFD, 1) = 0) and
+            {$endif OSLINUX}
+            (rd.MakeAsync = nrOk) and (wr.MakeAsync = nrOk);
+  if not result then
+  begin
+    FileClose(fd[0]);
+    FileClose(fd[1]);
+    rd := nil;
+    wr := nil;
+  end;
+end;
+
 function PseToPollEvent(events: TPollSocketEvents): integer; inline;
 begin
   if pseRead in events then
@@ -1816,10 +1846,12 @@ type
   // - note: Windows WSAPoll() API is actually slower than plain Select()
   TPollSocketPoll = class(TPollSocketAbstract)
   protected
-    fFD: array of TPollFD; // fd=-1 for ignored fields
+    fFD: array of TPollFD; // -1 unused, not fd for consumed one-shot reads
     fTags: array of TPollSocketTag;
     fFDCount: integer;
     procedure FDVacuum;
+    function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+      mode: TPollSocketsSubscribeMode): boolean; override;
   public
     constructor Create(aOwner: TPollSockets); override;
     function Subscribe(socket: TNetSocket; events: TPollSocketEvents;
@@ -1833,6 +1865,8 @@ constructor TPollSocketPoll.Create(aOwner: TPollSockets);
 begin
   inherited Create(aOwner);
   fMaxSockets := 20000;
+  if (aOwner <> nil) and (aOwner.fWakeRead <> nil) then
+    Subscribe(aOwner.fWakeRead, [pseRead], 0); // permanent first slot, included in capacity
 end;
 
 function TPollSocketPoll.Subscribe(socket: TNetSocket; events: TPollSocketEvents;
@@ -1858,8 +1892,9 @@ begin
     begin
       // no void entry
       for i := 1 to fFDCount do
-        if p^.fd = s then
-          // already subscribed
+        if (p^.fd = s) or
+           (p^.fd = not s) then
+          // already subscribed, even if its one-shot was consumed
           exit
         else
           inc(p);
@@ -1868,10 +1903,11 @@ begin
       for i := 0 to fFDCount - 1 do
       begin
         fd := p^.fd;
-        if fd = s then
+        if (fd = s) or
+           (fd = not s) then
           // already subscribed
           exit
-        else if fd < 0 then
+        else if fd = -1 then
           // found a void entry
           new := i;
         inc(p);
@@ -1886,11 +1922,15 @@ begin
         n := fMaxSockets;
       SetLength(fFD, n);
       SetLength(fTags, n);
+      if fReadOnce <> nil then
+        SetLength(fReadOnce, n);
     end;
     new := fFDCount;
     inc(fFDCount);
   end;
   fTags[new] := tag;
+  if fReadOnce <> nil then
+    fReadOnce[new] := 0;
   with fFD[new] do
   begin
     fd := TSocket(socket);
@@ -1901,18 +1941,55 @@ begin
   result := true;
 end;
 
+function TPollSocketPoll.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+  mode: TPollSocketsSubscribeMode): boolean;
+var
+  i: PtrInt;
+  s: integer;
+begin
+  result := false;
+  if (self = nil) or
+     (socket = nil) or
+     fTerminated then
+    exit;
+  if fReadOnce = nil then
+    SetLength(fReadOnce, MaxPtrInt(length(fFD), 1));
+  if (mode = psmReadOnce) and
+     not Subscribe(socket, [pseRead], tag) then
+    exit;
+  s := PtrUInt(socket);
+  for i := 0 to fFDCount - 1 do
+    if (fFD[i].fd = s) or
+       (fFD[i].fd = not s) then
+    begin
+      if (fTags[i] <> tag) or
+         (fFD[i].events <> PseToPollEvent([pseRead])) then
+        exit;
+      fReadOnce[i] := 1;
+      if mode = psmReadPause then
+        fFD[i].fd := not s // poll() ignores negative descriptors
+      else
+        fFD[i].fd := s;
+      fFD[i].revents := 0;
+      result := true;
+      exit;
+    end;
+end;
+
 procedure TPollSocketPoll.FDVacuum;
 var
   n, i: PtrInt;
 begin
   n := 0;
   for i := 0 to fFDCount - 1 do
-    if fFD[i].fd > 0 then
+    if fFD[i].fd <> -1 then
     begin
       if i <> n then
       begin
         fFD[n] := fFD[i];
         fTags[n] := fTags[i];
+        if fReadOnce <> nil then
+          fReadOnce[n] := fReadOnce[i];
       end;
       inc(n);
     end;
@@ -1928,7 +2005,8 @@ begin
   s := PtrUInt(socket);
   p := pointer(fFD);
   for i := 1 to fFDCount do
-    if p^.fd = s then
+    if (p^.fd = s) or
+       (p^.fd = not s) then
     begin
       p^.fd := -1;     // mark entry as void and reusable
       p^.revents := 0; // quickly ignored in WaitForModified()
@@ -1965,10 +2043,13 @@ begin
   end;
 end;
 
-procedure PollConvert(p: PPollFD; d: PPollSocketResult; n: integer; t: PPollSocketTag);
+procedure PollConvert(p: PPollFD; d: PPollSocketResult; n: integer;
+  t: PPollSocketTag; once: PByteArray);
 var
   r: integer;
+  first: PPollFD;
 begin
+  first := p;
   repeat
     r := p^.revents;
     if (r <> 0) and
@@ -1977,6 +2058,9 @@ begin
       SetRes(d^, t^, PollEventToPse(r));
       inc(d);
       p^.revents := 0; // reset result flags for reuse
+      if (once <> nil) and
+         (once^[(PtrUInt(p) - PtrUInt(first)) div SizeOf(TPollFD)] <> 0) then
+        p^.fd := not p^.fd; // poll() ignores negative fd, including HUP/ERR
     end;
     inc(p);
     inc(t);
@@ -1997,6 +2081,19 @@ begin
     exit;
   // here fCount=0 would not permit next async subscription
   n := PollNoEintr(pointer(fFD), fFDCount, timeoutMS, err); // ignoring EINTR
+  if (n > 0) and (fOwner <> nil) and (fOwner.fWakeRead <> nil) and
+     (fFD[0].revents <> 0) then
+  begin
+    fOwner.DrainWake;
+    fFD[0].revents := 0;
+    dec(n);
+    if n = 0 then
+    begin
+      results.Count := 0;
+      result := true; // return to owner, no application notification
+      exit;
+    end;
+  end;
   results.Count := n;
   if n <= 0 then
     exit;
@@ -2007,7 +2104,8 @@ begin
     results.Events := nil;
     SetLength(results.Events, NextGrow(n + 64)); // more generous allocation
   end;
-  PollConvert(pointer(fFD), pointer(results.Events), fFDCount, pointer(fTags));
+  PollConvert(pointer(fFD), pointer(results.Events), fFDCount, pointer(fTags),
+    pointer(fReadOnce));
   result := true;
 end;
 
@@ -2089,6 +2187,11 @@ type
   protected
     fEPFD: integer;
     fWakeFD: integer; // eventfd registered in epoll, to interrupt epoll_wait
+    function WakeUp: boolean; override;
+    function RegisterEvents(socket: TNetSocket; events: TPollSocketEvents;
+      tag: TPollSocketTag; op, mode: integer): boolean;
+    function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+      mode: TPollSocketsSubscribeMode): boolean; override;
   public
     constructor Create(aOwner: TPollSockets); override;
     destructor Destroy; override;
@@ -2124,7 +2227,7 @@ begin
   // keep the wakeup fd readable after termination: all concurrent waiters
   // must be released, not just the first one (level-triggered epoll)
   fWakeFD := LinuxEventFD({nonblocking=}true, {semaphore=}false);
-  if fWakeFD <= 0 then
+  if fWakeFD <= 0 then // e.g. Delphi Android: no wrapper available
     exit; // fallback to the existing bounded epoll_wait timeout
   e.events := EPOLLIN;
   e.data.ptr := @fWakeFD; // private marker, not an application socket tag
@@ -2151,6 +2254,21 @@ begin
     FileClose(fWakeFD);
   fWakeFD := -1;
   inherited;
+end;
+
+function TPollSocketEpoll.WakeUp: boolean;
+var
+  one: QWord;
+  n: integer;
+begin
+  result := (fWakeFD > 0) and not fTerminated;
+  if not result then
+    exit;
+  one := 1;
+  repeat
+    n := fpwrite(fWakeFD, @one, SizeOf(one));
+  until (n >= 0) or (fpgeterrno <> ESysEINTR);
+  result := (n = SizeOf(one)) or ((n < 0) and (fpgeterrno = ESysEAGAIN));
 end;
 
 procedure TPollSocketEpoll.Terminate;
@@ -2191,6 +2309,26 @@ end;
 
 function TPollSocketEpoll.Subscribe(socket: TNetSocket; events: TPollSocketEvents;
   tag: TPollSocketTag): boolean;
+begin
+  result := RegisterEvents(socket, events, tag, EPOLL_CTL_ADD, EPOLLMODE);
+end;
+
+function TPollSocketEpoll.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+  mode: TPollSocketsSubscribeMode): boolean;
+const
+  OP: array[boolean] of integer = (EPOLL_CTL_ADD, EPOLL_CTL_MOD);
+begin
+  if mode = psmReadPause then
+    // epoll can still report ERR/HUP with an empty interest mask: consume
+    // that one-shot notification internally, and restore the tag on rearm
+    result := RegisterEvents(socket, [], TPollSocketTag(@fEPFD),
+      EPOLL_CTL_MOD, EPOLLONESHOT)
+  else
+    result := RegisterEvents(socket, [pseRead], tag, OP[mode <> psmReadOnce], EPOLLONESHOT);
+end;
+
+function TPollSocketEpoll.RegisterEvents(socket: TNetSocket;
+  events: TPollSocketEvents; tag: TPollSocketTag; op, mode: integer): boolean;
 var
   e: TEPoll_Event;
 begin
@@ -2201,24 +2339,26 @@ begin
      (fEPFD <= 0) or
      (PtrUInt(socket) = PtrUInt(fEPFD)) or
      (PtrUInt(socket) = PtrUInt(fWakeFD)) or
-     (byte(events) = 0) then
+     ((events = []) and (mode <> EPOLLONESHOT)) then
     exit;
   e.data.ptr := pointer(tag); // don't use data.u64
   if pseRead in events then
     if pseWrite in events then
-      e.events := EPOLLIN or EPOLLPRI or EPOLLOUT or EPOLLMODE
+      e.events := EPOLLIN or EPOLLPRI or EPOLLOUT or mode
     else
-      e.events := EPOLLIN or EPOLLPRI or EPOLLMODE
+      e.events := EPOLLIN or EPOLLPRI or mode
   else if pseWrite in events then
-    e.events := EPOLLOUT or EPOLLMODE
+    e.events := EPOLLOUT or mode
   else
-    e.events := 0;
+    e.events := mode;
   // EPOLLERR and EPOLLHUP are always implicitly tracked
-  result := EpollCtlNoEIntr(fEPFD, EPOLL_CTL_ADD, socket, e);
-  if not result then
-    exit;
-  LockedInc32(@fCount);
-  fMaxSockets := fCount; // TPollSocketEpoll has no actual limitation
+  result := EpollCtlNoEIntr(fEPFD, op, socket, e);
+  if result and
+     (op = EPOLL_CTL_ADD) then
+  begin
+    LockedInc32(@fCount);
+    fMaxSockets := fCount; // TPollSocketEpoll has no actual limitation
+  end;
 end;
 
 function TPollSocketEpoll.Unsubscribe(socket: TNetSocket): boolean;
@@ -2299,7 +2439,11 @@ begin
   ee := @tmp;
   er := pointer(results.Events);
   repeat
-    if ee^.data.ptr <> @fWakeFD then // never expose internal wakeup as a socket
+    if (fOwner <> nil) and (fOwner.fWakeRead <> nil) and
+       (ee^.data.ptr = @fOwner.fWakeRead) then
+      fOwner.DrainWake
+    else if (ee^.data.ptr <> @fWakeFD) and
+            (ee^.data.ptr <> @fEPFD) then
     begin
       ev := ee^.events;
       {$ifdef FPC}
@@ -2331,6 +2475,12 @@ begin
       {$endif CPU32}
       inc(er);
       inc(results.Count);
+    end
+    else if (ee^.data.ptr = @fWakeFD) and not fTerminated then
+    begin
+      LinuxEventFDRead(fWakeFD); // consume an owner-control wake, not a read
+      if fTerminated then // do not swallow a concurrent Terminate() wake
+        LinuxEventFDWrite(fWakeFD, 1);
     end;
     inc(ee);
     dec(n)

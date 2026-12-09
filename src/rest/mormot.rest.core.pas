@@ -1344,10 +1344,10 @@ type
   TRestUriContext = class
   protected
     fCall: PRestUriParams;
-    fMethod: TUriMethod;                                          // 8-bit
-    fClientKind: TRestClientKind;                                 // 8-bit
-    fCommand: TRestServerUriContextCommand;                       // 8-bit
-    fInputCookiesParsed: (icpNotParsed, icpNone, icpAvailable);   // 8-bit
+    fMethod: TUriMethod;                                              // 8-bit
+    fClientKind: TRestClientKind;                                     // 8-bit
+    fCommand: TRestServerUriContextCommand;                           // 8-bit
+    fInputCookiesParsed: set of (icpParsed, icpAvailable, icpSecure); // 8-bit
     fInputContentType: RawUtf8;
     fInHeaderLastName: RawUtf8;
     fInHeaderLastValue: RawUtf8;
@@ -1366,6 +1366,7 @@ type
     procedure SetOutSetCookie(const aOutSetCookie: RawUtf8); virtual;
     procedure SetOutCookie(const aName, aValue: RawUtf8);
     function StatusCodeToText(Code: cardinal): PRawUtf8; virtual;
+    procedure ExceptionErrorJson(E: Exception; var Json: RawUtf8); virtual;
   public
     /// access to all input/output parameters at TRestServer.Uri() level
     // - process should better call Results() or Success() methods to set the
@@ -1423,7 +1424,6 @@ type
     /// retrieve a cookie name/value pair in the internal storage
     // - cookie name are case-sensitive
     function InCookieSearch(const CookieName: RawUtf8): PHttpCookie;
-      {$ifdef HASINLINE} inline; {$endif}
     /// low-level raw cookie value as set by OutCookie[] to be sent as response
     // - if not void, TRestServer.Uri() will define a new 'set-cookie: ...'
     // header in Call^.OutHead to be stored on the HTTP client
@@ -1540,7 +1540,7 @@ type
       Handle304NotModified: boolean = true;
       const DefaultFileName: TFileName = 'index.html';
       const Error404Redirect: RawUtf8 = '';
-      CacheControlMaxAgeSec: integer = 0); virtual; abstract;
+      CacheControlMaxAgeSec: integer = 0); virtual;
     /// use this method notify the caller that the resource URI has changed
     // - returns a HTTP_TEMPORARYREDIRECT status with the specified location,
     // or HTTP_MOVEDPERMANENTLY if PermanentChange is TRUE
@@ -3837,7 +3837,7 @@ end;
 procedure TRestUriParams.InBodyType(var ContentType: RawUtf8;
   GuessJsonIfNoneSet: boolean);
 begin
-  FindNameValue(InHead, HEADER_CONTENT_TYPE_UPPER, ContentType);
+  FindNameValue(InHead, HEADER_CONTENT_TYPE_NAME_UPPER, ContentType);
   if GuessJsonIfNoneSet and
      (ContentType = '') then
     ContentType := JSON_CONTENT_TYPE_VAR;
@@ -3845,7 +3845,7 @@ end;
 
 function TRestUriParams.OutBodyType(GuessJsonIfNoneSet: boolean): RawUtf8;
 begin
-  FindNameValue(OutHead, HEADER_CONTENT_TYPE_UPPER, result);
+  FindNameValue(OutHead, HEADER_CONTENT_TYPE_NAME_UPPER, result);
   if GuessJsonIfNoneSet and
      (result = '') then
     result := JSON_CONTENT_TYPE_VAR;
@@ -3856,7 +3856,7 @@ var
   ct: PUtf8Char;
   len: PtrInt;
 begin
-  ct := FindNameValuePointer(pointer(OutHead), HEADER_CONTENT_TYPE_UPPER, len);
+  ct := FindNameValuePointer(pointer(OutHead), HEADER_CONTENT_TYPE_NAME_UPPER, len);
   if ct = nil then
     result := GuessJsonIfNoneSet
   else
@@ -3900,12 +3900,27 @@ end;
 
 procedure TRestUriParams.GetUserAgent(var Dest: RawUtf8);
 begin
-  HeaderOnce(LowLevelUserAgent, Dest, 'USER-AGENT: ');
+  HeaderOnce(LowLevelUserAgent, Dest, 'USER-AGENT:');
 end;
 
 procedure TRestUriParams.GetAuthenticationBearerToken(var Dest: RawUtf8);
+var
+  p: PUtf8Char;
 begin
-  HeaderOnce(LowLevelBearerToken, Dest, HEADER_BEARER_UPPER);
+  if (LowLevelBearerToken = '') and
+     (@self <> nil) then
+  begin
+    p := FindNameValuePrefix(pointer(InHead), 'AUTHORIZATION:', 'BEARER ');
+    Dest := GetNextLine(p, p, {andtrim=}true);
+    if Dest = '' then
+      LowLevelBearerToken := NULL_STR_VAR
+    else
+      LowLevelBearerToken := Dest;
+  end
+  else if pointer(LowLevelBearerToken) = pointer(NULL_STR_VAR) then
+    Dest := ''
+  else
+    Dest := LowLevelBearerToken;
 end;
 
 
@@ -3999,36 +4014,47 @@ var
   p: PUtf8Char;
 begin
   result := nil;
-  fInputCookiesParsed := icpNone;
-  p := FindNameValue(pointer(fCall^.InHead), 'COOKIE: ');
+  include(fInputCookiesParsed, icpParsed);
+  p := FindNameValue(pointer(fCall^.InHead), 'COOKIE:');
   if p = nil then
     exit;
-  fInputCookies.ParseServer(p - 8);
+  fInputCookies.ParseServer(p - 7);
   if fInputCookies.Cookies = nil then
     exit;
-  fInputCookiesParsed := icpAvailable;
+  include(fInputCookiesParsed, icpAvailable);
   result := @fInputCookies;
 end;
 
 function TRestUriContext.InputCookies: PHttpCookies;
 begin
   result := nil; // most common case
-  if (self <> nil) and
-     (fInputCookiesParsed <> icpNone) then
-    if fInputCookiesParsed = icpAvailable then
+  if self <> nil then
+    if icpAvailable in fInputCookiesParsed then
       result := @fInputCookies
-    else
+    else if not (icpParsed in fInputCookiesParsed) then
       result := InputCookiesParse;
 end;
 
 function TRestUriContext.GetInCookie(const CookieName: RawUtf8): RawUtf8;
+var
+  c: PHttpCookies;
 begin
-  InputCookies^.RetrieveCookie(CookieName, result);
+  c := InputCookies;
+  if c = nil then
+    FastAssignNew(result)
+  else
+    c^.RetrieveCookie(CookieName, result, icpSecure in fInputCookiesParsed);
 end;
 
 function TRestUriContext.InCookieSearch(const CookieName: RawUtf8): PHttpCookie;
+var
+  c: PHttpCookies;
 begin
-  result := InputCookies^.FindCookie(CookieName);
+  c := InputCookies;
+  if c = nil then
+    result := nil
+  else
+    result := c^.FindCookie(CookieName, icpSecure in fInputCookiesParsed);
 end;
 
 procedure TRestUriContext.SetOutSetCookie(const aOutSetCookie: RawUtf8);
@@ -4051,7 +4077,7 @@ var
   n: RawUtf8;
 begin
   n := StringReplaceChars(aName, '/', '_'); // TOrmModel.Root did allow '/'
-  if not PropNameValid(pointer(n)) then
+  if not CookieNameValid(n) then
      ERestException.RaiseUtf8('%.SetOutCookie(%): invalid name', [self, aName]);
   SetOutSetCookie(Join([n, '=', aValue]));
 end;
@@ -4102,7 +4128,7 @@ procedure Process304NotModified(Call: PRestUriParams; const ServerHash: RawUtf8)
 var
   server, client: RawUtf8;
 begin
-  FindNameValue(Call^.InHead, 'IF-NONE-MATCH: ', client);
+  FindNameValue(Call^.InHead, 'IF-NONE-MATCH:', client);
   server := ServerHash;
   if server = '' then
     server := crc32cUtf8ToHex(Call^.OutBody);
@@ -4175,7 +4201,7 @@ procedure TRestUriContext.ReturnBlob(const Blob: RawByteString;
   Status: integer; Handle304NotModified: boolean; const FileName: TFileName;
   CacheControlMaxAgeSec: integer);
 begin
-  if not ExistsIniName(pointer(fCall^.OutHead), HEADER_CONTENT_TYPE_UPPER) then
+  if not ExistsIniName(pointer(fCall^.OutHead), HEADER_CONTENT_TYPE_NAME_UPPER) then
     AddToCsv(GetMimeContentTypeHeader(Blob, FileName), fCall^.OutHead, #13#10);
   Returns(Blob, Status, fCall^.OutHead, Handle304NotModified, false, CacheControlMaxAgeSec);
 end;
@@ -4206,9 +4232,9 @@ begin
       exit;
     end;
     // Content-Type: appears twice: 1st to notify static file, 2nd for mime type
-    if not ExistsIniName(pointer(fCall^.OutHead), HEADER_CONTENT_TYPE_UPPER) then
+    if not ExistsIniName(pointer(fCall^.OutHead), HEADER_CONTENT_TYPE_NAME_UPPER) then
       if ContentType <> '' then
-        if IdemPChar(pointer(ContentType), HEADER_CONTENT_TYPE_UPPER) then
+        if IdemPChar(pointer(ContentType), HEADER_CONTENT_TYPE_NAME_UPPER) then
           AppendLine(fCall^.OutHead, [ContentType]) // already in header: format
         else
           AppendLine(fCall^.OutHead, [HEADER_CONTENT_TYPE, ContentType])
@@ -4220,6 +4246,14 @@ begin
       AppendLine(fCall^.OutHead,
         ['Content-Disposition: attachment; filename="', AttachmentFileName, '"']);
   end;
+end;
+
+procedure TRestUriContext.ReturnFileFromFolder(
+  const FolderName: TFileName; Handle304NotModified: boolean;
+  const DefaultFileName: TFileName; const Error404Redirect: RawUtf8;
+  CacheControlMaxAgeSec: integer);
+begin
+  ERestException.RaiseUtf8('Unimplemented %.ReturnFileFromFolder', [self]);
 end;
 
 procedure TRestUriContext.Redirect(const NewLocation: RawUtf8;
@@ -4298,6 +4332,11 @@ begin
   Error(msg, Status, CacheControlMaxAgeSec);
 end;
 
+procedure TRestUriContext.ExceptionErrorJson(E: Exception; var Json: RawUtf8);
+begin
+  ObjectToJson(E, Json, TEXTWRITEROPTIONS_DEBUG); // legacy verbose message
+end;
+
 procedure TRestUriContext.Error(E: Exception; const Format: RawUtf8;
   const Args: array of const; Status: integer);
 var
@@ -4308,7 +4347,7 @@ begin
     Error(msg, Status)
   else
   begin
-    exc := ObjectToJsonDebug(E);
+    ExceptionErrorJson(E, exc);
     if msg = '' then
       Error('{"%":%}', [E, exc], Status)
     else

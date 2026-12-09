@@ -906,7 +906,9 @@ begin
       start := 0;
       pa := pointer(a);
       pb := pointer(b);
-      while pa[start] = pb[start] do
+      while (start < length(a)) and
+            (start < length(b)) and
+            (pa[start] = pb[start]) do
         inc(start);
       dec(start, 20);
       if start < 50 then
@@ -1201,11 +1203,9 @@ var
 begin
   if not fBackgroundRun.Waiting then
     exit;
+  timer.Start;
   if NotifyThreadCount then
-  begin
-    timer.Start;
     NotifyProgress(['waiting for ', Plural('thread', fBackgroundRun.Running), ':']);
-  end;
   if not fBackgroundRun.RunWait(TimeoutSec, CallSynchronize) then
     TestFailed(' error: timeout after % sec' + CRLF, [TimeoutSec])
   else if NotifyThreadCount then
@@ -1660,8 +1660,9 @@ begin
                   AddFailed(E.ClassName + ': ' + E.Message);
                   if nfo <> nil then
                     DoTextLn(['! ', nfo^.IdentTestName]);
+                  DoTextLn(['! Raised ', E.ClassName, ': ', E.Message]);
                   {$ifndef NOEXCEPTIONINTERCEPT}
-                  DoTextLn(['! ', GetLastExceptionText]); // with extended info
+                  DoTextLn(['! Last intercepted: ', GetLastExceptionText]);
                   {$endif NOEXCEPTIONINTERCEPT}
                   DoColor(ccDefault);
                 finally

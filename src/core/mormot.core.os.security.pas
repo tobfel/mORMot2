@@ -2219,6 +2219,7 @@ function AsnSafeOct(const Content: array of TAsnObject): TAsnObject;
 procedure AsnAdd(var Data: TAsnObject; const Buffer: TAsnObject; AsnType: integer);
 
 /// decode the len of a ASN.1 binary item from a TAsnObject instance
+// - returns high(cardinal) without changing Start on an invalid length header
 function AsnDecLen(var Start: integer; const Buffer: TAsnObject): cardinal;
   {$ifdef HASINLINE} inline; {$endif}
 
@@ -2286,6 +2287,11 @@ type
 // - returns the ASN.1 value type, and pointers to the ASN.1 raw value itself
 // - this function is the fastest way to parse some ASN.1 content
 function AsnNextBuffer(var Input, Value: TAsnBuffer): integer; overload;
+
+/// like AsnNextBuffer(), but also enforce definite, minimal DER lengths
+// - constructed values are consumed in full: use nested TAsnBuffer instances
+// - BIT STRING unused bits are still skipped, as in AsnNextBuffer()
+function AsnNextDer(var Input, Value: TAsnBuffer): integer;
 
 /// parse the next ASN.1 value using TAsnBuffer as input/output into UTF-8 text
 // - same logic than SetAsnText() but into Value with no memory alloc
@@ -2681,6 +2687,92 @@ var
   /// direct access to the Windows CryptoApi - with late binding
   CryptoApi: TWinCryptoApi;
 
+type
+  /// abstract handle of the Windows CNG primitives API
+  BCRYPT_HANDLE     = pointer;
+  /// handle of a Windows CNG algorithm provider
+  BCRYPT_ALG_HANDLE = type BCRYPT_HANDLE;
+  /// handle of a Windows CNG key
+  BCRYPT_KEY_HANDLE = type BCRYPT_HANDLE;
+
+  /// direct access to the Windows CNG primitives API of bcrypt.dll (Vista+)
+  // - use the global WinBCrypt variable
+  // - only defines the asymmetric keys API, as used by mormot.crypt.win: see
+  // NCrypt in mormot.lib.sspi for the keys of a Key Storage Provider, and
+  // FillSystemRandom() in mormot.core.os which resolves BCryptGenRandom itself
+  // - all functions return STATUS_SUCCESS (0), or a NTSTATUS error code
+  {$ifdef USERECORDWITHMETHODS}
+  TWinBCryptApi = record
+  {$else}
+  TWinBCryptApi = object
+  {$endif USERECORDWITHMETHODS}
+  private
+    /// if the presence of this API has been tested
+    Tested: boolean;
+    /// if this API has been loaded
+    Handle: THandle;
+    /// used when inlining Available method
+    procedure Resolve;
+  public
+    /// load a CNG algorithm provider
+    // - the returned handle should be released by CloseAlgorithmProvider()
+    OpenAlgorithmProvider: function(var phAlgorithm: BCRYPT_ALG_HANDLE;
+      pszAlgId, pszImplementation: PWideChar; dwFlags: DWord): integer; stdcall;
+    /// release a CNG algorithm provider
+    CloseAlgorithmProvider: function(hAlgorithm: BCRYPT_ALG_HANDLE;
+      dwFlags: DWord): integer; stdcall;
+    /// create an empty key pair
+    // - call SetProperty() as needed, then FinalizeKeyPair() before using the key
+    GenerateKeyPair: function(hAlgorithm: BCRYPT_ALG_HANDLE;
+      var phKey: BCRYPT_KEY_HANDLE; dwLength, dwFlags: DWord): integer; stdcall;
+    /// set a property on a CNG algorithm provider or key
+    SetProperty: function(hObject: BCRYPT_HANDLE; pszProperty: PWideChar;
+      pbInput: pointer; cbInput, dwFlags: DWord): integer; stdcall;
+    /// compute the key pair created by GenerateKeyPair()
+    FinalizeKeyPair: function(hKey: BCRYPT_KEY_HANDLE;
+      dwFlags: DWord): integer; stdcall;
+    /// import a public key or a key pair from a key blob
+    // - the returned key should be released by DestroyKey()
+    ImportKeyPair: function(hAlgorithm: BCRYPT_ALG_HANDLE;
+      hImportKey: BCRYPT_KEY_HANDLE; pszBlobType: PWideChar;
+      var phKey: BCRYPT_KEY_HANDLE; pbInput: pointer;
+      cbInput, dwFlags: DWord): integer; stdcall;
+    /// export a key into a key blob
+    // - pbOutput = nil returns the expected size in pcbResult
+    ExportKey: function(hKey, hExportKey: BCRYPT_KEY_HANDLE;
+      pszBlobType: PWideChar; pbOutput: pointer; cbOutput: DWord;
+      var pcbResult: DWord; dwFlags: DWord): integer; stdcall;
+    /// release a CNG key
+    DestroyKey: function(hKey: BCRYPT_KEY_HANDLE): integer; stdcall;
+    /// create a signature of a hash - or of the message itself for ML-DSA
+    SignHash: function(hKey: BCRYPT_KEY_HANDLE; pPaddingInfo, pbInput: pointer;
+      cbInput: DWord; pbOutput: pointer; cbOutput: DWord;
+      var pcbResult: DWord; dwFlags: DWord): integer; stdcall;
+    /// verify a signature of a hash - or of the message itself for ML-DSA
+    VerifySignature: function(hKey: BCRYPT_KEY_HANDLE;
+      pPaddingInfo, pbHash: pointer; cbHash: DWord; pbSignature: pointer;
+      cbSignature, dwFlags: DWord): integer; stdcall;
+    /// generate a shared secret and its encapsulation for a public key
+    // - is nil before Windows 11 24H2
+    Encapsulate: function(hKey: BCRYPT_KEY_HANDLE; pbSecretKey: pointer;
+      cbSecretKey: DWord; var pcbSecretKey: DWord; pbCipherText: pointer;
+      cbCipherText: DWord; var pcbCipherText: DWord;
+      dwFlags: DWord): integer; stdcall;
+    /// retrieve a shared secret from its encapsulation with a private key
+    // - is nil before Windows 11 24H2
+    Decapsulate: function(hKey: BCRYPT_KEY_HANDLE; pbCipherText: pointer;
+      cbCipherText: DWord; pbSecretKey: pointer; cbSecretKey: DWord;
+      var pcbSecretKey: DWord; dwFlags: DWord): integer; stdcall;
+
+    /// try to load the CNG primitives API on this system
+    function Available: boolean;
+      {$ifdef HASINLINE}inline;{$endif}
+  end;
+
+var
+  /// direct access to the Windows CNG primitives API - with late binding
+  WinBCrypt: TWinBCryptApi;
+
 const
   crypt32 = 'crypt32.dll';
 
@@ -2973,6 +3065,12 @@ const
 
   NERR_Success = 0;
 
+  DSROLE_PRIMARY_DS_RUNNING          = $00000001;
+  DSROLE_PRIMARY_DS_MIXED_MODE       = $00000002;
+  DSROLE_UPGRADE_IN_PROGRESS         = $00000004;
+  DSROLE_PRIMARY_DS_READONLY         = $00000008;
+  DSROLE_PRIMARY_DOMAIN_GUID_PRESENT = $01000000;
+
 type
   TNetApiStatus = cardinal;
 
@@ -2983,7 +3081,41 @@ type
     jsWorkgroup,
     jsDomain);
 
-// published since used by mormot.lib.sspi
+type
+  /// the role of a computer in its primary domain or workgroup
+  TWinDomainRole = (
+    wdrStandaloneWorkstation,
+    wdrMemberWorkstation,
+    wdrStandaloneServer,
+    wdrMemberServer,
+    wdrBackupDomainController,
+    wdrPrimaryDomainController);
+
+  /// the local computer domain information as returned by WinPrimaryDomainInfo()
+  // - retrieved from the Windows DsRoleGetPrimaryDomainInformation() API
+  // - could also identify a standalone computer or a workgroup member
+  TWinDomainInfo = record
+    /// the role of the computer within its domain or workgroup
+    Role: TWinDomainRole;
+    /// the raw DSROLE_PRIMARY_* flags returned by the Windows API
+    Flags: cardinal;
+    /// the DNS name of the joined Active Directory domain
+    // - e.g. 'ad.mycompany.com', or '' if no AD domain is available
+    DomainName: RawUtf8;
+    /// the NetBIOS name of the domain or workgroup
+    // - e.g. 'MYCOMPANY' or 'WORKGROUP'
+    NetbiosDomain: RawUtf8;
+    /// the DNS name of the Active Directory forest root domain
+    // - may differ from DomainName if joined to a child domain
+    // - could be used to discover Global Catalog servers
+    ForestName: RawUtf8;
+    /// the unique identifier of the joined Active Directory domain
+    // - is not the computer, domain controller or forest GUID
+    // - equals GUID_NULL if DSROLE_PRIMARY_DOMAIN_GUID_PRESENT is not set
+    DomainGuid: TGuid;
+  end;
+
+/// published raw netapi32.dll function since needed by mormot.lib.sspi
 function NetApiBufferFree(Buffer: pointer): TNetApiStatus;
     stdcall; external netapi32;
 
@@ -2991,6 +3123,15 @@ function NetApiBufferFree(Buffer: pointer): TNetApiStatus;
 // - could return the associated joined workgroup or domain name
 // - the value is cached for the current computer (server = '')
 function WinJoinStatus(const server: RawUtf8 = ''; name: PRawUtf8 = nil): TJoinStatus;
+
+/// retrieve the local computer domain membership information
+// - returns false if the DsRol*() Windows API is unavailable or failed
+// - may return true on a standalone computer with no AD domain
+function WinPrimaryDomainInfo(var Info: TWinDomainInfo): boolean;
+
+/// retrieve the DNS name of the joined Active Directory domain
+// - returns '' if unavailable or not joined to an AD domain
+function WinPrimaryAdDomainName: RawUtf8;
 
 
 { some Windows API redefined here for Delphi and FPC consistency }
@@ -4106,7 +4247,7 @@ const
     '1.2.840.10045.4.3.2',    // Sha256Ecc
     '1.2.840.10045.4.3.3',    // Sha384Ecc
     '1.2.840.10045.4.3.4',    // Sha512Ecc
-    '1.3.101.110');           // Sha512EdDSA
+    '1.3.101.112');           // Sha512EdDSA
   OID_CERT_NAME: array[-1 .. high(OID_CERT)] of RawUtf8 = (
     '',
     'md5RSA',        // Md5Rsa
@@ -6938,15 +7079,27 @@ end;
 function AsnDecLen(var Start: integer; const Buffer: TAsnObject): cardinal;
 var
   p: PByteArray;
+  len, n: integer;
 begin
-  p := @PByteArray(Buffer)[Start - 1];
-  result := p^[0];
-  inc(Start);
-  if result <= $7f then             // most common case
+  result := high(cardinal);
+  len := length(Buffer);
+  if (Start <= 0) or
+     (Start > len) then
     exit;
-  result := result and $7f;         // $8x means x bytes of length
-  inc(Start, result);
-  result := bswapN(@p^[1], result); // efficiently inlined
+  p := @PByteArray(Buffer)[Start - 1];
+  n := p^[0];
+  if n <= $7f then             // most common case
+  begin
+    result := n;
+    inc(Start);
+    exit;
+  end;
+  n := n and $7f;              // $8x means x bytes of length
+  if (n > SizeOf(result)) or
+     (n > len - Start) then
+    exit; // truncated or wider than cardinal
+  result := bswapN(@p^[1], n); // preserve historical BER $80 handling
+  inc(Start, n + 1);
 end;
 
 function AsnEncInt(Value: Int64): TAsnObject;
@@ -7336,17 +7489,22 @@ end;
 function AsnDecHeader(var Pos: integer; const Buffer: TAsnObject;
   out AsnType, AsnSize: integer): boolean;
 var
-  vtype, len: integer;
+  vtype, len, p: integer;
+  size: cardinal;
 begin
   result := false;
   len := length(Buffer);
-  if Pos > len then
+  if (Pos <= 0) or
+     (Pos >= len) then // at least tag and length
     exit;
   vtype := ord(Buffer[Pos]);
-  inc(Pos);
-  AsnSize := AsnDecLen(Pos, Buffer);
-  if (Pos + AsnSize - 1) > len then
-    exit; // avoid overflow
+  p := Pos + 1;
+  size := AsnDecLen(p, Buffer);
+  if (size > cardinal(len - (p - 1))) or
+     ((vtype = ASN1_BITSTR) and (size = 0)) then
+    exit; // no signed overflow or missing BIT STRING unused-bits byte
+  Pos := p;
+  AsnSize := size;
   AsnType := vtype;
   result := true;
 end;
@@ -7415,9 +7573,10 @@ var
 begin // very optimized code
   result := ASN1_NULL;
   ilen := Input.Len;
-  dec(ilen, 2);
-  if ilen < 0 then
+  if (ilen < 2) or
+     (Input.Data = nil) then
     exit;
+  dec(ilen, 2);
   p := Input.Data;   // inlined AsnDecHeader()
   vlen := p[1];
   p := @p[2];
@@ -7426,9 +7585,10 @@ begin // very optimized code
     vlen := vlen and $7f;
     if vlen <> 0 then
     begin
+      if (vlen > SizeOf(n)) or
+         (vlen > ilen) then
+        exit; // truncated or wider than PtrInt
       dec(ilen, vlen);
-      if ilen < 0 then
-        exit;
       n := p[0];     // inlined bswapN()
       repeat
         p := @p[1];
@@ -7441,20 +7601,44 @@ begin // very optimized code
       vlen := n;
     end;
   end;
+  if (PtrUInt(vlen) > PtrUInt(ilen)) or
+     ((PByte(Input.Data)^ = ASN1_BITSTR) and
+      (vlen = 0)) then
+    exit; // avoid overflow or missing BIT STRING unused-bits byte
   dec(ilen, vlen);
-  if ilen < 0 then
-    exit;
   result := PByte(Input.Data)^; // return ASN.1 type on success
   Input.Data := @p[vlen];
   Input.Len := ilen;
-  if (result = ASN1_BITSTR) and
-     (vlen <> 0) then
+  if result = ASN1_BITSTR then
   begin
     p := @p[1];      // ignore bit length
     dec(vlen);
   end;
   Value.Data := p;
   Value.Len := vlen;
+end;
+
+function AsnNextDer(var Input, Value: TAsnBuffer): integer;
+var
+  p: PByteArray;
+  n: PtrInt;
+begin
+  result := ASN1_NULL;
+  if (Input.Len < 2) or
+     (Input.Data = nil) then
+    exit;
+  p := Input.Data;
+  if p[1] > $7f then
+  begin
+    n := p[1] and $7f;
+    if (n = 0) or
+       (n > SizeOf(PtrInt)) or
+       (n > Input.Len - 2) or
+       (p[2] = 0) or
+       ((n = 1) and (p[2] < $80)) then
+      exit; // DER requires a definite length encoded in the fewest bytes
+  end;
+  result := AsnNextBuffer(Input, Value);
 end;
 
 function AsnNextBufferUtf8(var Input, Value: TAsnBuffer;
@@ -7492,7 +7676,8 @@ var
   p: PtrInt;
   input: TAsnBuffer;
 begin
-  if Buffer = '' then
+  if (Pos <= 0) or
+     (Pos > length(Buffer)) then
     result := ASN1_NULL
   else
   begin
@@ -7921,6 +8106,55 @@ begin
       inc(p);
     end;
   end;
+end;
+
+
+{ TWinBCryptApi }
+
+function TWinBCryptApi.Available: boolean;
+begin
+  if not Tested then
+    Resolve;
+  result := Assigned(OpenAlgorithmProvider);
+end;
+
+procedure TWinBCryptApi.Resolve;
+const
+  NAMES: array[0..11] of PAnsiChar = (
+    'BCryptOpenAlgorithmProvider',
+    'BCryptCloseAlgorithmProvider',
+    'BCryptGenerateKeyPair',
+    'BCryptSetProperty',
+    'BCryptFinalizeKeyPair',
+    'BCryptImportKeyPair',
+    'BCryptExportKey',
+    'BCryptDestroyKey',
+    'BCryptSignHash',
+    'BCryptVerifySignature',
+    'BCryptEncapsulate',  // Windows 11 24H2+ APIs
+    'BCryptDecapsulate');
+  OPTIONAL = 10;
+var
+  p: PPointer;
+  i: PtrInt;
+begin
+  Handle := LibraryOpen('bcrypt.dll'); // not available on XP
+  if Handle <> 0 then
+  begin
+    p := @@OpenAlgorithmProvider;
+    for i := 0 to high(NAMES) do
+    begin
+      p^ := LibraryResolve(Handle, NAMES[i]);
+      if (p^ = nil) and
+         (i < OPTIONAL) then
+      begin
+        PPointer(@@OpenAlgorithmProvider)^ := nil;
+        break;
+      end;
+      inc(p);
+    end;
+  end;
+  Tested := true; // should be set last
 end;
 
 const
@@ -9114,6 +9348,68 @@ begin
     win_join := result;
   win_safe.UnLock;
 end;
+
+type
+  PDsRolePrimaryDomainInfoBasic = ^TDsRolePrimaryDomainInfoBasic;
+  TDsRolePrimaryDomainInfoBasic = record
+    MachineRole: DWord;
+    Flags: DWord;
+    DomainNameFlat: PWideChar;
+    DomainNameDns: PWideChar;
+    DomainForestName: PWideChar;
+    DomainGuid: TGuid;
+  end;
+
+const
+  DsRolePrimaryDomainInfoBasic = 1;
+
+var
+  dsrolelib: THandle;
+  DsRoleGetPrimaryDomainInformation: function(Server: PWideChar;
+    InfoLevel: DWord; var Buffer: PDsRolePrimaryDomainInfoBasic): TNetApiStatus; stdcall;
+  DsRoleFreeMemory: procedure(Buffer: pointer); stdcall;
+
+function WinPrimaryDomainInfo(var Info: TWinDomainInfo): boolean;
+var
+  p: PDsRolePrimaryDomainInfoBasic;
+begin
+  result := false;
+  Finalize(Info);
+  FillCharFast(Info, SizeOf(Info), 0);
+  if not DelayedProc(DsRoleFreeMemory, dsrolelib, netapi32,
+       'DsRoleFreeMemory') or
+     not DelayedProc(DsRoleGetPrimaryDomainInformation, dsrolelib, netapi32,
+       'DsRoleGetPrimaryDomainInformation') then
+    exit;
+  p := nil;
+  if (DsRoleGetPrimaryDomainInformation(
+       nil, DsRolePrimaryDomainInfoBasic, p) = ERROR_SUCCESS) and
+     (p <> nil) then
+    try
+      if p^.MachineRole > byte(high(TWinDomainRole)) then
+        exit;
+      Info.Role := TWinDomainRole(p^.MachineRole);
+      Info.Flags := p^.Flags;
+      Win32PWideCharToUtf8(p^.DomainNameDns,    Info.DomainName);
+      Win32PWideCharToUtf8(p^.DomainNameFlat,   Info.NetbiosDomain);
+      Win32PWideCharToUtf8(p^.DomainForestName, Info.ForestName);
+      if Info.Flags and DSROLE_PRIMARY_DOMAIN_GUID_PRESENT <> 0 then
+        Info.DomainGuid := p^.DomainGuid;
+      result := true;
+    finally
+      DsRoleFreeMemory(p);
+    end;
+end;
+
+function WinPrimaryAdDomainName: RawUtf8;
+var
+  info: TWinDomainInfo;
+begin
+  result := '';
+  if WinPrimaryDomainInfo(info) then
+    result := info.DomainName;
+end;
+
 
 function GetNamedSecurityInfoW(pObjectName: PWideChar; ObjectType,
   SecurityInfo: cardinal; ppsidOwner, ppsidGroup, ppDacl, ppSacl: pointer;

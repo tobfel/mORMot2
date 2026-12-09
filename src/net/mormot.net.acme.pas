@@ -470,7 +470,7 @@ begin
     fLog.Add.Log(sllTrace, '% = % %',
        [fUri, fStatus, KBNoSpace(length(fBody))], self);
   // the server includes a Replay-Nonce header field in every response
-  FindNameValue(fHeaders, 'REPLAY-NONCE: ', fNonce);
+  FindNameValue(fHeaders, 'REPLAY-NONCE:', fNonce);
   // validate the response
   if not (fStatus in [HTTP_SUCCESS, HTTP_CREATED, HTTP_NOCONTENT]) then
   begin
@@ -532,7 +532,7 @@ begin
   Request(aUrl, 'POST', '', data, 'application/jose+json');
   result := GetNonceAndBody;
   if fKid = '' then
-    FindNameValue(fHeaders, 'LOCATION: ', fKid);
+    FindNameValue(fHeaders, 'LOCATION:', fKid);
 end;
 
 function TJwsHttpClient.Post(const aUrl: RawUtf8;
@@ -546,14 +546,14 @@ end;
 
 function AcmeTextToStatus(p: PUtf8Char): TAcmeStatus;
 begin
-  if IdemPChar(p, 'VALID') or   // request has been successfully validated
-     IdemPChar(p, 'READY') then // request is ready for the next step
-    result := asValid
-  else if IdemPChar(p, 'PENDING') or      // request is still being processed
-          IdemPChar(p, 'PROCESSING') then
-    result := asPending
+  case IdemPCharSep(p, 'VALID|READY|PENDING|PROCESSING|') of
+    0, 1:
+      result := asValid;
+    2, 3:
+      result := asPending;
   else
     result := asInvalid;
+  end;
 end;
 
 function ToText(status: TAcmeStatus): PShortString;

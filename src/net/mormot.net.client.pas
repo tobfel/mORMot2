@@ -379,6 +379,33 @@ type
   // - default [] keeps an unrestricted behavior for backward compatibility
   THttpRedirectOptions = set of THttpRedirectOption;
 
+  /// optional behaviors of the HTTP client request execution
+  // - hcoNoRetry disables automatic transport retries, even before sending
+  // - hcoNoRetryAfterSend keeps retries before sending, but not after the
+  // request may have been transmitted to the server
+  // - hcoNoRetryNonIdempotent applies the latter restriction only to methods
+  // other than GET, HEAD, PUT, DELETE, OPTIONS and TRACE (RFC 9110 9.2.2)
+  // - hcoExpect100Continue sends Expect: 100-continue for non-empty bodies
+  // and waits briefly before sending them (RFC 9110 10.1.1); a 417 is returned
+  // to the caller, not automatically replayed
+  // - hcoNoAuthRetry returns 401/407 instead of invoking challenge callbacks
+  // (preemptive Basic/Bearer credentials are still sent if configured)
+  // - hcoHeadersUnfiltered keeps all parsed response headers in Http.Headers
+  // - hcoHeadersSanitize rejects embedded #0 in response header lines
+  // - authentication challenges and HTTP redirections are not transport retries
+  THttpClientOption = (
+    hcoNoRetry,
+    hcoNoRetryAfterSend,
+    hcoNoRetryNonIdempotent,
+    hcoExpect100Continue,
+    hcoNoAuthRetry,
+    hcoHeadersUnfiltered,
+    hcoHeadersSanitize);
+
+  /// optional HTTP client request behaviors
+  // - default [] preserves the legacy automatic retry on transport errors
+  THttpClientOptions = set of THttpClientOption;
+
   /// a record to set some extended options for HTTP clients
   // - allow easy propagation e.g. from a TRestHttpClient* wrapper class to
   // the actual mormot.net.http's THttpRequest implementation class
@@ -416,6 +443,13 @@ type
     // - currently implemented by THttpClientSocket
     // - defaults to [] to preserve existing non-restricted/unsafe behavior
     RedirectOptions: THttpRedirectOptions;
+    /// optional request execution policies - currently THttpClientSocket only
+    // - default [] preserves the legacy behavior
+    RequestOptions: THttpClientOptions;
+    /// initial wait for 100 Continue before sending the request body
+    // - 0 or negative means 1000 ms, capped by a positive ReceiveTimeout
+    // - also used for an explicit Expect: 100-continue request header
+    ExpectContinueTimeoutMS: integer;
     /// force THttpClientSocket to close and reopen its socket on idle connection
     RecreateConnectionAfterSecs: cardinal;
     /// allow to customize the User-Agent header
@@ -737,10 +771,13 @@ type
     OutSteps: TWGetSteps;
     /// to optionally log all SetStep() content during process
     LogSteps: TSynLogProc;
+    /// optional context for StreamRedirect instance in the OnProgress call
+    // - if empty, context is set to the UrlFile of the wget
+    Context: RawUtf8;
     /// initialize the default parameters - reset all fields to 0 / nil / ''
     procedure Clear;
     /// method used internally during process to notify Steps and OnStep()
-    procedure SetStep(Step: TWGetStep; const Context: array of const);
+    procedure SetStep(Step: TWGetStep; const ContextArgs: array of const);
     /// after Clear, instantiate and wrap THttpClientSocket.WGet
     // - would return the downloaded file name on success
     function WGet(const url: RawUtf8; const destfile: TFileName;
@@ -849,7 +886,8 @@ type
   // or recreate a new one if the former is outdated or reset by server
   // (will retry only once); this is faster, uses less resources (especialy
   // under Windows), and is the recommended way to implement a HTTP/1.1 server
-  // - on any error (timeout, connection closed) will retry once to get the value
+  // - on transport errors (timeout, connection closed) will retry once by default
+  // - use RequestOptions to restrict retries, e.g. for non-idempotent methods
   // - note that this client is not thread-safe: either use a critical section
   // (as we do in TRestClientUri), or create one instance per thread
   // - don't forget to use the Free method when you are finished, or consider
@@ -931,6 +969,8 @@ type
     // status error otherwise
     // - AsRetry is to be kept as false, because this method already retries by
     // itself - but could be recursively recalled as true on very specific cases
+    // - RequestOptions may restrict automatic transport retries; after sending,
+    // a transport error does not imply the request was not applied by the server
     // - use either Data or InStream for sending its body request (with its MIME
     // content type as DataMimeType e.g. JSON_CONTENT_TYPE)
     // - response body will be either in Content or in OutStream
@@ -1047,6 +1087,14 @@ type
     // - default is 0 - i.e. no redirection
     property RedirectMax: integer
       read fExtendedOptions.RedirectMax write fExtendedOptions.RedirectMax;
+    /// optional behaviors of HTTP client request execution
+    // - can be changed between requests, without reconnecting
+    property RequestOptions: THttpClientOptions
+      read fExtendedOptions.RequestOptions write fExtendedOptions.RequestOptions;
+    /// maximum initial wait for 100 Continue (0 = default 1000 ms)
+    property ExpectContinueTimeoutMS: integer
+      read fExtendedOptions.ExpectContinueTimeoutMS
+      write fExtendedOptions.ExpectContinueTimeoutMS;
     /// the effective 'Location:' URI after 3xx redirection(s) of Request()
     property Redirected: RawUtf8
       read fRedirected;
@@ -3015,60 +3063,65 @@ begin
     // MultiPartFormDataDecode from mormot.core.buffers, as needed for a
     // server-side decoder receiving requests from any client stack
     P := pointer(line);
-    if IdemPChar(P, 'CONTENT-DISPOSITION:') then
-    begin
-      inc(P, 20);
-      // parse name=.. and filename=.. in any order, quoted or as plain token
-      repeat
-        while P^ in [' ', #9, ';'] do
-          inc(P);
-        if P^ = #0 then
-          break;
-        v := nil;
-        if IdemPChar(P, 'FILENAME=') then
+    case IdemPCharSep(P,
+        'CONTENT-DISPOSITION:|CONTENT-TYPE:|CONTENT-TRANSFER-ENCODING:|') of
+      0: // Content-Disposition
         begin
-          inc(P, 9);
-          v := @fCurrent.FileName;
-        end
-        else if IdemPChar(P, 'NAME=') then
-        begin
-          inc(P, 5);
-          v := @fCurrent.Name;
+          inc(P, 20);
+          // parse name=.. and filename=.. in any order, quoted or as plain token
+          repeat
+            while P^ in [' ', #9, ';'] do
+              inc(P);
+            if P^ = #0 then
+              break;
+            v := nil;
+            case IdemPCharSep(P, 'FILENAME=|NAME=|') of
+              0:
+                begin
+                  inc(P, 9);
+                  v := @fCurrent.FileName;
+                end;
+              1:
+                begin
+                  inc(P, 5);
+                  v := @fCurrent.Name;
+                end;
+            end;
+            if v = nil then
+            begin
+              while not (P^ in [';', #0]) do
+                inc(P); // e.g. skip the form-data token itself
+              continue;
+            end;
+            if P^ = '"' then
+            begin
+              inc(P);
+              if not GetQuotedParamValue(P, v^) then
+                break; // unbalanced quote: don't parse this line any further
+            end
+            else
+            begin
+              s := P;
+              while not (P^ in [';', ' ', #9, #0]) do
+                inc(P);
+              FastSetString(v^, s, P - s);
+            end;
+          until false;
         end;
-        if v = nil then
+      1: // Content-Type
         begin
-          while not (P^ in [';', #0]) do
-            inc(P); // e.g. skip the form-data token itself
-          continue;
-        end;
-        if P^ = '"' then
-        begin
-          inc(P);
-          if not GetQuotedParamValue(P, v^) then
-            break; // unbalanced quote: don't parse this line any further
-        end
-        else
-        begin
-          s := P;
-          while not (P^ in [';', ' ', #9, #0]) do
+          inc(P, 13);
+          while P^ in [' ', #9] do
             inc(P);
-          FastSetString(v^, s, P - s);
+          FastSetString(fCurrent.ContentType, P, StrLen(P));
         end;
-      until false;
-    end
-    else if IdemPChar(P, 'CONTENT-TYPE:') then
-    begin
-      inc(P, 13);
-      while P^ in [' ', #9] do
-        inc(P);
-      FastSetString(fCurrent.ContentType, P, StrLen(P));
-    end
-    else if IdemPChar(P, 'CONTENT-TRANSFER-ENCODING:') then
-    begin
-      inc(P, 26);
-      while P^ in [' ', #9] do
-        inc(P);
-      FastSetString(fCurrent.Encoding, P, StrLen(P));
+      2: // Content-Transfer-Encoding
+        begin
+          inc(P, 26);
+          while P^ in [' ', #9] do
+            inc(P);
+          FastSetString(fCurrent.Encoding, P, StrLen(P));
+        end;
     end;
   until false;
   THttpMultiPartDecoderStream(fCurrent.Content).Rewind;
@@ -3709,8 +3762,8 @@ begin
   end;
 end;
 
-procedure THttpClientSocketWGet.SetStep(
-  Step: TWGetStep; const Context: array of const);
+procedure THttpClientSocketWGet.SetStep(Step: TWGetStep;
+  const ContextArgs: array of const);
 var
   txt: RawUtf8;
 begin
@@ -3718,7 +3771,7 @@ begin
   if Assigned(OnStep) or
      Assigned(LogSteps) then
   begin
-    txt := Make(Context);
+    txt := Make(ContextArgs);
     if Assigned(OnStep) then
       OnStep(Step, txt);
     if Assigned(LogSteps) then
@@ -4099,6 +4152,8 @@ begin
             aUri.Same(Server, Port, ServerTls) and
             SameNetTlsContext(TLS, aOptions.TLS) and
             fExtendedOptions.SameAuth(@aOptions) and
+            (fExtendedOptions.RequestOptions = aOptions.RequestOptions) and
+            (fExtendedOptions.ExpectContinueTimeoutMS = aOptions.ExpectContinueTimeoutMS) and
             SameTunnelForUri(aUri, @aOptions);
 end;
 
@@ -4106,7 +4161,7 @@ procedure THttpClientSocket.OpenBind(const aServer, aPort: RawUtf8; doBind,
   aTLS: boolean; aLayer: TNetLayer; aSock: TNetSocket; aReusePort: boolean);
 var
   bak: TUri;
-  port: RawUtf8;
+  server, port: RawUtf8;
 begin
   if doBind then
     EHttpSocket.RaiseUtf8('%.OpenBind with doBind=true', [self]);
@@ -4121,6 +4176,8 @@ begin
   begin
     // plain http:// proxy is implemented in RequestSendHeader not via CONNECT
     bak := Tunnel;
+    server := aServer; // local copy since OpenBind() overwrites fServer/fPort
+    port := aPort;
     try
       Tunnel.Clear; // no CONNECT
       inherited OpenBind(bak.Server, bak.Port, false, bak.Https, bak.Layer);
@@ -4130,11 +4187,11 @@ begin
       fSocketLayer := aLayer;
       include(fFlags, fProxyHttp);
       if Assigned(OnLog) then
-        OnLog(sllTrace, 'Open(%:%) via proxy %', [aServer, aPort, fProxyUrl], self);
+        OnLog(sllTrace, 'Open(%:%) via proxy %', [server, port, fProxyUrl], self);
     finally
       // always restore server and tunnel params for proper retry
-      fServer := aServer;
-      fPort := aPort; // good enough to keep '' for default port 80
+      fServer := server;
+      fPort := port; // good enough to keep '' for default port 80
       exclude(fFlags, fServerTlsEnabled); // any TLS was about the proxy
       Tunnel := bak;
     end;
@@ -4154,9 +4211,13 @@ begin
 end;
 
 procedure THttpClientSocket.RequestInternal(var ctxt: THttpClientRequest);
+var
+  parseropts, savedopts: THttpRequestOptions;
+  mustclose: boolean;
+  informational: integer;
 
   procedure DoRetry(const Fmt: RawUtf8; const Args: array of const;
-    FatalErrorCode: integer = HTTP_CLIENTERROR);
+    FatalErrorCode: integer = HTTP_CLIENTERROR; BeforeSend: boolean = false);
   var
     msg: ShortString;
   begin
@@ -4175,15 +4236,30 @@ procedure THttpClientSocket.RequestInternal(var ctxt: THttpClientRequest);
       Close;
       ctxt.Status := FatalErrorCode;
     end
+    else if (hcoNoRetry in fExtendedOptions.RequestOptions) or
+            (not BeforeSend and
+             ((hcoNoRetryAfterSend in fExtendedOptions.RequestOptions) or
+              ((hcoNoRetryNonIdempotent in fExtendedOptions.RequestOptions) and
+               not IsIdempotent(ctxt.Method)))) then
+    begin
+      // the server may already have applied this request
+      AppendLine(fRequestContext, ['Retry suppressed by RequestOptions']);
+      Close; // never reuse a socket with an outstanding/partial response
+      ctxt.Status := FatalErrorCode;
+    end
     else if rMain in ctxt.Retry then
-      // we should retry once -> return error only if failed twice
-      ctxt.Status := FatalErrorCode
+    begin
+      // the second attempt failed: never reuse an incomplete exchange
+      Close;
+      ctxt.Status := FatalErrorCode;
+    end
     else
       try
         // recreate the connection and try again - like TCrtSocket.ReOpen()
         Close;
         OpenBind(fServer, fPort, {bind=}false, ServerTls, fSocketLayer);
         HttpStateReset;
+        Http.Options := savedopts;
         include(ctxt.Retry, rMain);
         fLastRequestTix := 0;
         RequestInternal(ctxt); // retry once
@@ -4196,16 +4272,125 @@ procedure THttpClientSocket.RequestInternal(var ctxt: THttpClientRequest);
       end;
   end;
 
+  procedure ProtocolError(const msg: RawUtf8;
+    status: integer = HTTP_CLIENTERROR);
+  begin
+    AppendLine(fRequestContext, [msg]);
+    Close;
+    ctxt.Status := status;
+  end;
+
+  // Return 1 for one complete header block, 0 for an allowed idle timeout,
+  // -1 for a transport/protocol failure (DoRetry may already have run).
+  function ReadResponse(waitms: integer; allowtimeout: boolean): integer;
+  var
+    cmd: PUtf8Char;
+    pending: TCrtSocketPending;
+    loerr, status: integer;
+    http10: boolean;
+  begin
+    loerr := 0;
+    result := -1;
+    if SockInPending(-1) > 0 then
+      pending := cspDataAvailable // the next response may be buffered already
+    else
+      pending := SockReceivePending(waitms, @loerr);
+    case pending of
+      cspDataAvailable:
+        ;
+      cspDataAvailableOnClosedSocket:
+        mustclose := true;
+      cspNoData:
+        begin
+          if allowtimeout then
+          begin
+            result := 0;
+            exit;
+          end;
+          DoRetry('NoData waiting %ms for headers', [waitms]);
+          exit;
+        end;
+    else
+      DoRetry('% % waiting %ms for headers',
+        [ToText(pending)^, NetErrorText(loerr), waitms]);
+      exit;
+    end;
+    HttpStateReset;
+    Http.Options := parseropts;
+    Http.CommandResp := '';
+    SockRecvLn(Http.CommandResp);
+    cmd := pointer(Http.CommandResp);
+    if Http.CommandResp = '' then
+    begin
+      DoRetry('Broken Link - timeout=%ms', [waitms]);
+      exit;
+    end;
+    if (length(Http.CommandResp) < 12) or
+       not IdemPChar(cmd, 'HTTP/1.') or
+       not (cmd[7] in ['0', '1']) then
+    begin
+      ProtocolError(Http.CommandResp, HTTP_HTTPVERSIONNONSUPPORTED);
+      exit;
+    end;
+    if (cmd[8] <> ' ') or
+       not (cmd[9] in ['1' .. '5']) or
+       not (cmd[10] in ['0' .. '9']) or
+       not (cmd[11] in ['0' .. '9']) or
+       not (cmd[12] in [#0, ' ']) then
+    begin
+      ProtocolError('Invalid HTTP status line');
+      exit;
+    end;
+    http10 := cmd[7] = '0';
+    status := (ord(cmd[9]) - 48) * 100 + (ord(cmd[10]) - 48) * 10 +
+              ord(cmd[11]) - 48;
+    if not GetHeader((hroHeadersUnfiltered in parseropts) or
+                     IsHead(ctxt.Method), {NoHttpReset=}true) then
+    begin
+      ProtocolError('Invalid HTTP response headers');
+      exit;
+    end;
+    if http10 then
+      include(Http.ResponseFlags, rfHttp10);
+    if (status = 101) then // the WebSocket client has its own upgrade handshake
+    begin
+      ProtocolError('Unexpected HTTP protocol switch');
+      exit;
+    end;
+    if status < 200 then
+    begin
+      inc(informational);
+      if (informational > 32) or (Http.ContentLength >= 0) or
+         (hfTransferChunked in Http.HeaderFlags) then
+      begin
+        ProtocolError('Invalid or excessive informational HTTP response');
+        exit;
+      end;
+    end;
+    if mustclose then
+      include(Http.HeaderFlags, hfConnectionClose);
+    ctxt.Status := status;
+    result := 1;
+  end;
+
 var
-  cmd: PUtf8Char;
-  pending: TCrtSocketPending;
   res: TNetResult;
   bodystream: TStream;
-  loerr, buflen: integer;
+  loerr, buflen, rd, rr, waitms: integer;
   tix, idle: cardinal;
-  dat: RawByteString;
-  start: Int64;
+  dat, chunk: RawByteString;
+  expectvalue: RawUtf8;
+  expectcontinue, hasbody, gotfinal, sent: boolean;
+  start, deadline, remaining: Int64;
 begin
+  savedopts := Http.Options;
+  parseropts := savedopts;
+  if hcoHeadersUnfiltered in fExtendedOptions.RequestOptions then
+    include(parseropts, hroHeadersUnfiltered);
+  if hcoHeadersSanitize in fExtendedOptions.RequestOptions then
+    include(parseropts, hroHeadersSanitize);
+  mustclose := false;
+  informational := 0;
   idle := 0;
   tix := fExtendedOptions.RecreateConnectionAfterSecs;
   if tix <> 0 then
@@ -4226,14 +4411,15 @@ begin
     ctxt.Status := HTTP_CLIENTERROR
   else if (hfConnectionClose in Http.HeaderFlags) or
           not SockIsDefined then
-    DoRetry('connection closed', [])
+    DoRetry('connection closed', [], HTTP_CLIENTERROR, {BeforeSend=}true)
   else if (idle <> 0) and
           (idle > fExtendedOptions.RecreateConnectionAfterSecs) then
-    DoRetry('connection %s idle', [idle])
+    DoRetry('connection %s idle', [idle], HTTP_CLIENTERROR, {BeforeSend=}true)
   else if not fSock.Available(@loerr, {nowait=}false) then // from TCP keepalive
-    DoRetry('connection broken (socketerror=%)', [NetErrorText(loerr)])
+    DoRetry('connection broken (socketerror=%)', [NetErrorText(loerr)],
+      HTTP_CLIENTERROR, {BeforeSend=}true)
   else if not SockConnected then
-    DoRetry('getpeername() failed', []) // paranoid
+    DoRetry('getpeername() failed', [], HTTP_CLIENTERROR, {BeforeSend=}true)
   else
   try
     // send request - we use SockSend because writeln() is calling flush()
@@ -4258,102 +4444,116 @@ begin
          (not IsGet(ctxt.Method) and // no message body len/type for GET/HEAD
           not IsHead(ctxt.Method)) then
         CompressDataAndWriteHeaders(ctxt.DataMimeType, dat, ctxt.InStream);
+      hasbody := dat <> '';
+      if ctxt.InStream <> nil then
+        hasbody := hasbody or (ctxt.InStream.Size > 0);
+      expectcontinue := false;
+      if hasbody then
+        if mormot.net.http.GetHeader(ctxt.Header, 'Expect', expectvalue) then
+          expectcontinue := PropNameEquals(TrimU(expectvalue), '100-continue')
+        else if hcoExpect100Continue in fExtendedOptions.RequestOptions then
+        begin
+          SockSend('Expect: 100-continue');
+          expectcontinue := true;
+        end;
       if ctxt.Header <> '' then
         SockSendHeaders(ctxt.Header); // normalizing CRLF
       if Http.CompressList <> nil then
         SockSendHeaders(Http.CompressList^.AcceptEncodingClient); // advertise
       SockSendCRLF;
-      // flush headers and Data/InStream body
-      SockSendFlush(dat);
+      // preserve the usual single-send fast path without Expect
+      if expectcontinue then
+        SockSendFlush // headers only
+      else
+        SockSendFlush(dat);
       if fExtendedOptions.Auth.Scheme in [wraBasic, wraBearer] then
         FillCharFast(pointer(fSndBuf)^, buflen, 0); // hide SPI bearer
-      if ctxt.InStream <> nil then
+      gotfinal := false;
+      if expectcontinue then
       begin
-        res := SockSendStream(ctxt.InStream, 1 shl 20,
-             {noraise=}false, {checkrecv=}true);
-        AppendLine(fRequestContext, [ctxt.InStream, ' = ', _NR[res]]);
-        if res = nrRetry then
-        begin
-          // the server interrupted the upload by sending something (e.g. 413)
-          if Assigned(OnLog) then
-             OnLog(sllTrace, 'RequestInternal: response during SockSendStream %',
-               [ctxt.InStream], self);
-          include(Http.HeaderFlags, hfConnectionClose); // socket state is wrong
-        end;
-      end;
-      // wait for the HTTP response
-      pending := SockReceivePending(ReceiveTimeout, @loerr); // select/poll
-      case pending of
-        cspDataAvailable:
-          ; // ok
-        cspDataAvailableOnClosedSocket:
+        waitms := fExtendedOptions.ExpectContinueTimeoutMS;
+        if waitms <= 0 then
+          waitms := 1000;
+        if (ReceiveTimeout > 0) and (waitms > ReceiveTimeout) then
+          waitms := ReceiveTimeout;
+        deadline := mormot.core.os.GetTickCount64 + waitms;
+        repeat
+          remaining := deadline - mormot.core.os.GetTickCount64;
+          if remaining <= 0 then
+            break; // an older server/proxy may not send a 100 at all
+          rr := ReadResponse(integer(remaining), {allowtimeout=}true);
+          if rr < 0 then
+            exit;
+          if rr = 0 then
+            break;
+          if ctxt.Status >= HTTP_SUCCESS then
           begin
-            include(Http.HeaderFlags, hfConnectionClose); // socket is closed
-            if (fSecure = nil) and
-               not Sock.Available(@loerr, {nowait=}true) then // e.g. on Windows
-            begin
-              DoRetry('Closed FIN/RST during headers', [NetErrorText(loerr)]);
-              exit;
-            end;
-          end;
-        cspNoData:
-          // timeout may happen not because the server took its time, but
-          // because the network is down: sadly, the socket is still reported
-          // as OK - SockConnected=true - by the OS (on both Windows and POSIX)
-          begin
+            // final rejection/redirect/authentication before the body
+            gotfinal := true;
+            mustclose := true; // no body was sent despite Content-Length
             include(Http.HeaderFlags, hfConnectionClose);
-            DoRetry('NoData waiting %ms for headers with peer=%',
-              [ReceiveTimeout, SockConnected]); // always retry
+            break;
+          end;
+        until ctxt.Status = 100;
+        if not gotfinal then
+          SockSendFlush(dat);
+      end;
+      if not gotfinal and (ctxt.InStream <> nil) then
+      begin
+        // A 100/103 can arrive during an upload, not just before it. Do not
+        // stop sending a stream on an informational response. If sending a
+        // chunk failed, never resume from its (possibly advanced) position.
+        SetLength(chunk, 1 shl 20);
+        repeat
+          rd := ctxt.InStream.Read(pointer(chunk)^, length(chunk));
+          if rd <= 0 then
+            break;
+          sent := TrySndLow(pointer(chunk), rd, @res, @loerr);
+          repeat
+            if (SockInPending(-1) <= 0) and (SockReceiveHasData <= 0) then
+              break;
+            rr := ReadResponse(0, {allowtimeout=}true);
+            if rr < 0 then
+              exit;
+            if rr = 0 then
+              break;
+            if ctxt.Status >= HTTP_SUCCESS then
+            begin
+              gotfinal := true;
+              mustclose := true;
+              include(Http.HeaderFlags, hfConnectionClose);
+              break;
+            end;
+          until false;
+          if gotfinal then
+            break;
+          if not sent then
+          begin
+            DoRetry('Stream send failed: % %', [_NR[res], NetErrorText(loerr)]);
             exit;
           end;
-      else // cspSocketError, cspSocketClosed
-        begin
-          DoRetry('% % waiting %ms for headers',
-            [ToText(pending)^, NetErrorText(loerr), ReceiveTimeout]);
-          exit;
-        end;
+        until Aborted;
       end;
-      // retrieve HTTP command line response
-      SockRecvLn(Http.CommandResp); // will raise ENetSock on any error
-      cmd := pointer(Http.CommandResp);
-      if IdemPChar(cmd, 'HTTP/1.') and
-         (cmd[7] in ['0', '1']) then
-      begin
-        if cmd[7] = '0' then
-          include(Http.ResponseFlags, rfHttp10);
-        // get http numeric status code (200,404...) from 'HTTP/1.x ###'
-        ctxt.Status := GetCardinal(cmd + 9);
-        if (ctxt.Status < 200) or
-           (ctxt.Status > 599) then // the HTTP standard requires three digits
-        begin
-          AppendLine(fRequestContext, ['Invalid ', Http.CommandResp]);
-          exit; // abort but returns the received number (may be 0)
-        end;
-      end
-      else
-      begin
-        // error on reading answer -> 505=wrong format
-        if Http.CommandResp = '' then
-          DoRetry('Broken Link - timeout=%ms', [ReceiveTimeout])
-        else
-          DoRetry('Command=%', [Http.CommandResp], HTTP_HTTPVERSIONNONSUPPORTED);
-        exit;
-      end;
-      // retrieve all HTTP headers
-      GetHeader((hroHeadersUnfiltered in Http.Options) or
-                IsHead(ctxt.Method));
+      // informational responses (including unsolicited 100/103) have no body
+      if not gotfinal then
+        repeat
+          if ReadResponse(ReceiveTimeout, {allowtimeout=}false) <> 1 then
+            exit;
+        until ctxt.Status >= HTTP_SUCCESS;
       if (rfHttp10 in Http.ResponseFlags) and // implicit keepalive in HTTP/1.1
          not (hfConnectionKeepAlive in Http.HeaderFlags) then
         include(Http.HeaderFlags, hfConnectionClose);
-      // retrieve Body content (if any) - see RFC 7230 #3.3.3
-      if (ctxt.Status >= HTTP_SUCCESS) and
-         // status 100..109,204,304 -> no body (RFC 2616 #4.3)
-         (((ctxt.Status <> HTTP_NOCONTENT) and
-           (ctxt.Status <> HTTP_NOTMODIFIED)) or
-          (Http.ContentLength > 0) or // server bug of 204,304 with body
-          (hfTransferChunked in Http.HeaderFlags)) and
-         not IsHead(ctxt.Method) then // HEAD has no body
+      // RFC 9112 6.3: HEAD, 204 and 304 are terminated by their headers
+      if (ctxt.Status = HTTP_NOCONTENT) and
+         ((Http.ContentLength > 0) or (hfTransferChunked in Http.HeaderFlags)) then
+        include(Http.HeaderFlags, hfConnectionClose); // malformed 204
+      if (ctxt.Status <> HTTP_NOCONTENT) and
+         (ctxt.Status <> HTTP_NOTMODIFIED) and
+         not IsHead(ctxt.Method) then
       begin
+        if (Http.ContentLength < 0) and
+           not (hfTransferChunked in Http.HeaderFlags) then
+          include(Http.HeaderFlags, hfConnectionClose); // close-delimited body
         // specific TStreamRedirect expectations
         bodystream := ctxt.OutStream;
         if (bodystream <> nil) and
@@ -4379,11 +4579,11 @@ begin
         fLastRequestTix  := GetTickSec;
     except
       on E: Exception do
-        if E.InheritsFrom(ENetSock) or
-           E.InheritsFrom(EHttpSocket) then
-          // network layer problem - typically EHttpSocket
+        if E.InheritsFrom(ENetSock) then
           DoRetry('% raised after % [%]',
             [E, ToText(ENetSock(E).LastError)^, E.Message])
+        else if E.InheritsFrom(EHttpSocket) then
+          DoRetry('% raised [%]', [E, E.Message])
         else
         begin
           // propagate custom exceptions to the caller (e.g. from progression)
@@ -4395,6 +4595,7 @@ begin
     if Assigned(OnLog) then
        OnLog(sllTrace, 'RequestInternal status=% flags=% in %',
          [ctxt.Status, ToText(Http.HeaderFlags), MicroSecFrom(start)], self);
+    Http.Options := savedopts; // do not leak derived parser flags
     if hfConnectionClose in Http.HeaderFlags then
       Close;
   end;
@@ -4535,6 +4736,7 @@ begin
         break;
       // handle optional (proxy) authentication callbacks
       if (ctxt.Status = HTTP_UNAUTHORIZED) and
+          not (hcoNoAuthRetry in fExtendedOptions.RequestOptions) and
           Assigned(fOnAuthorize) and
           not (apAuthorization in fAuthPurge) then
       begin
@@ -4548,6 +4750,7 @@ begin
           continue;
       end
       else if (ctxt.Status = HTTP_PROXYAUTHREQUIRED) and
+          not (hcoNoAuthRetry in fExtendedOptions.RequestOptions) and
           Assigned(fOnProxyAuthorize) then
       begin
         if Assigned(OnLog) then
@@ -4583,6 +4786,7 @@ begin
         ctxt.Data := '';
         ctxt.DataMimeType := '';
         ctxt.InStream := nil;
+        ctxt.Header := DeleteHeader(ctxt.Header, 'Expect');
         // HTTP_TEMPORARYREDIRECT and HTTP_PERMANENTREDIRECT preserve the method
       end;
       if (OutStream <> nil) and
@@ -4741,7 +4945,10 @@ var
   procedure RttiRequestAndFreeStream;
   begin
     // prepare TStreamRedirect context
-    stream.Context := urlfile;
+    if params.Context <> '' then
+      stream.Context := params.Context // use custom context
+    else
+      stream.Context := urlfile;
     stream.OnProgress := params.OnProgress;
     stream.OnLog := OnLog;
     stream.TimeOut := params.TimeOutSec * 1000;
@@ -5132,7 +5339,8 @@ begin
   end;
   // locate and parse 'Authorization: Negotiate <base64>'
   if InputAuth = nil then
-    InputAuth := FindNameValue(pointer(InputHeaders), 'AUTHORIZATION: NEGOTIATE ');
+    InputAuth := FindNameValuePrefix(pointer(InputHeaders),
+      'AUTHORIZATION:', 'NEGOTIATE ');
   if (InputAuth = nil) or
      not InitializeDomainAuth then
     exit;
@@ -5186,6 +5394,7 @@ var
   a: ^THttpRequestAuthOptions;
   bin, bout: RawByteString;
   channelbindingtemp: THash512Rec;
+  p: PUtf8Char;
 begin
   if (Sender = nil) or
      not IdemPChar(pointer(Authenticate), SECPKGNAMEHTTP_UPPER) then
@@ -5201,8 +5410,9 @@ begin
       KerberosChannelBinding(Sender.Secure, sc, channelbindingtemp);
     // main Kerberos loop
     repeat
-      FindNameValue(Sender.Http.Headers, pointer(InHeaderUp), RawUtf8(bin));
-      bin := Base64ToBin(TrimU(bin));
+      p := FindNameValuePrefix(pointer(Sender.Http.Headers),
+        pointer(InHeaderUp), SECPKGNAMEHTTP_UPPER + ' ');
+      bin := Base64ToBin(TrimU(GetNextLine(p, p, {andtrim=}true)));
       a := @Sender.fExtendedOptions.Auth;
       if a^.Password <> '' then
         // from AuthorizeSspiUser()
@@ -5240,8 +5450,8 @@ begin
   if InitializeDomainAuth then
     // try to setup sspi/gssapi -> SECPKGNAMEHTTP
     DoSspi(Sender, Context, Authenticate,
-      'WWW-AUTHENTICATE: ' + SECPKGNAMEHTTP_UPPER + ' ',
-      'Authorization: '    + SECPKGNAMEHTTP + ' ');
+      'WWW-AUTHENTICATE:',
+      'Authorization: ' + SECPKGNAMEHTTP + ' ');
   result := false; // final RequestInternal() was done within DoSspi()
 end;
 
@@ -5279,7 +5489,7 @@ begin
   if InitializeDomainAuth then
     // try to setup sspi/gssapi -> SECPKGNAMEHTTP
     DoSspi(Sender, Context, Authenticate,
-      'PROXY-AUTHENTICATE: '  + SECPKGNAMEHTTP_UPPER + ' ',
+      'PROXY-AUTHENTICATE:',
       'Proxy-Authorization: ' + SECPKGNAMEHTTP + ' ');
   result := false; // final RequestInternal() was done within DoSspi()
 end;
@@ -5522,20 +5732,28 @@ end;
 const
   TLS_ROUNDS = 1000;
   TLS_SALT = 'a41c0c2447821c01afdcdc75f7ab8a0a';
+  // existing JSON/URI option names; '' means not persisted
+  TLS_OPTION_NAME: array[TNetTlsOption] of RawUtf8 = (
+    'ti', '', 'ta', 'td', '', '', '', 'tu', '', 'tn');
 
 function SaveNetTlsContext(const TLS: TNetTlsContext;
   const Secret: RawByteString): variant;
+var
+  o: TNetTlsOption;
+  options: TNetTlsOptions;
 begin
   VarClear(result{%H-});
-  TDocVariantData(result).InitObject([
-    'te', TLS.Enabled,
-    'ti', TLS.IgnoreCertificateErrors,
-    'ta', TLS.AllowDeprecatedTls,
-    'td', TLS.DisableTls13,
-    'tu', TLS.ClientAllowUnsafeRenegotation,
+  TDocVariantData(result).InitObject(['te', TLS.Enabled],
+    JSON_FAST, {dontAddDefault=}true);
+  options := TLS.Options;
+  for o := low(o) to high(o) do
+    if (o in options) and
+       (TLS_OPTION_NAME[o] <> '') then
+      TDocVariantData(result).AddValue(TLS_OPTION_NAME[o], true);
+  TDocVariantData(result).AddNameValuesToObject([
     'cf', TLS.CertificateFile,
     'ca', TLS.CACertificatesFile,
-    'pf', TLS.PrivateKeyFile], JSON_FAST, {dontAddDefault=}true);
+    'pf', TLS.PrivateKeyFile], {dontAddDefault=}true);
   if (TLS.PrivateKeyFile <> '') and
      (TLS.PrivatePassword <> '') then
     TDocVariantData(result).AddValueText('pp',
@@ -5545,12 +5763,21 @@ end;
 
 procedure LoadNetTlsContext(var TLS: TNetTlsContext; const V: TDocVariantData;
   const Secret: RawByteString);
+var
+  o: TNetTlsOption;
+  options: TNetTlsOptions;
+  b: boolean;
 begin
   V.GetAsBoolean('te', TLS.Enabled);
-  V.GetAsBoolean('ti', TLS.IgnoreCertificateErrors);
-  V.GetAsBoolean('ta', TLS.AllowDeprecatedTls);
-  V.GetAsBoolean('td', TLS.DisableTls13);
-  V.GetAsBoolean('tu', TLS.ClientAllowUnsafeRenegotation);
+  options := TLS.Options;
+  for o := low(o) to high(o) do
+    if (TLS_OPTION_NAME[o] <> '') and
+       V.GetAsBoolean(TLS_OPTION_NAME[o], b) then
+      if b then
+        include(options, o)
+      else
+        exclude(options, o);
+  TLS.Options := options;
   V.GetAsRawUtf8('cf', TLS.CertificateFile);
   V.GetAsRawUtf8('ca', TLS.CACertificatesFile);
   V.GetAsRawUtf8('pf', TLS.PrivateKeyFile);
@@ -6652,10 +6879,13 @@ begin
   while P <> nil do
   begin
     s := GetNextLine(P, P);
-    if IdemPChar(pointer(s), 'ACCEPT-ENCODING:') then
-      TrimCopy(s, 17, 100, AcceptEncoding)
-    else if IdemPChar(pointer(s), 'CONTENT-ENCODING:') then
-      TrimCopy(s, 18, 100, Encoding);
+    case IdemPCharSep(pointer(s),
+        'ACCEPT-ENCODING:|CONTENT-ENCODING:|') of
+      0:
+        TrimCopy(s, 17, 100, AcceptEncoding);
+      1:
+        TrimCopy(s, 18, 100, Encoding);
+    end;
   end;
   Data := fOut.Data;
 end;

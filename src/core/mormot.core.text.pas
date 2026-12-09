@@ -1879,6 +1879,9 @@ function UInt2DigitsToShortFast(Value: byte): TShort3;
 // - '' or '127.0.0.1' will also return false
 function IPToCardinal(aIP: PUtf8Char; out aValue: cardinal): boolean; overload;
 
+/// convert an IPv4 'x.x.x.x' text into its 32-bit value even for '127.0.0.1'
+function IPToCardinalRaw(aIP: PUtf8Char; out aValue: cardinal): boolean;
+
 /// convert an IPv4 'x.x.x.x' text into its 32-bit value
 // - result is in little endian order, not network order: 1.2.3.4 becomes $04030201
 // - returns TRUE if the text was a valid IPv4 text, unserialized as 32-bit aValue
@@ -2390,9 +2393,9 @@ type
     // - note that the Head buffer should remain available and untouched during
     // all the process of this instance, since Cookies[] points to this memory
     procedure ParseServer(Head: PUtf8Char);
-    /// retrieve a cookie name/value pair in the internal storage
-    function FindCookie(const CookieName: RawUtf8): PHttpCookie;
-      {$ifdef HASINLINE} inline; {$endif}
+    /// retrieve a unique non-empty cookie name/value pair in the internal storage
+    // - returns nil for a missing, empty or duplicate exact (case-sensitive) name
+    function FindCookie(const CookieName: RawUtf8; Secured: boolean = false): PHttpCookie;
     /// retrieve a cookie value from its name
     // - should always previously check "if not ###Parsed then Parse()"
     function GetCookie(const CookieName: RawUtf8): RawUtf8;
@@ -2400,9 +2403,9 @@ type
     /// retrieve a cookie value from its name
     // - should always previously check "if not ###Parsed then Parse()"
     // - consider FindCookie() if you don't really require a transient RawUtf8
-    procedure RetrieveCookie(const CookieName: RawUtf8; var DestValue: RawUtf8);
-      {$ifdef HASINLINE} inline; {$endif}
-    {$ifdef HASINLINE} { Delphi 7 should use GetCookie() or RetrieveCookie() }
+    procedure RetrieveCookie(const CookieName: RawUtf8; var DestValue: RawUtf8;
+      Secured: boolean = false);
+    {$ifdef HASINLINE} inline; { Delphi 7 would use GetCookie/RetrieveCookie }
     /// retrieve an incoming HTTP cookie value
     // - cookie name are case-sensitive
     // - should always previously check "if not ###Parsed then Parse()"
@@ -2410,14 +2413,30 @@ type
       read GetCookie; default;
     {$endif HASINLINE}
     /// direct access to the internal name/value pairs list
+    // - duplicate exact names and empty values are removed by ParseServer()
     // - you may use NameTextBufferPair/ValueTextBufferPair() to have RawUtf8
     property Cookies: TTextBufferPairDynArray
       read fCookies;
   end;
   PHttpCookies = ^THttpCookies;
 
+/// returns TRUE if the buffer contains a non-empty HTTP token
+// - follows RFC 9110 section 5.6.2 token syntax, e.g. HTTP field names
+// - P need not be zero terminated: exactly Len bytes are checked
+function HttpTokenValid(P: PUtf8Char; Len: PtrInt): boolean;
+
+/// returns TRUE if the buffer contains a valid HTTP cookie name
+// - RFC 6265 section 4.1.1 uses the same token syntax as HttpTokenValid()
+function CookieNameValid(P: PUtf8Char; Len: PtrInt): boolean; overload;
+  {$ifdef HASINLINE} inline; {$endif}
+
+/// returns TRUE if the supplied name is a valid HTTP cookie name
+function CookieNameValid(const Name: RawUtf8): boolean; overload;
+  {$ifdef HASINLINE} inline; {$endif}
+
 /// quickly parse a 'Cookie: Name=Value' from within HTTP headers
-// - returns the length of the found Value, or 0 if Name did not match
+// - returns the length of the unique non-empty Value, or 0 with Value=nil
+// if the exact (case-sensitive) Name is missing, empty or duplicated
 // - could be directly applied e.g. to TBinaryCookieGenerator.Validate()
 function CookieFromHeaders(Headers: PUtf8Char; const Name: RawUtf8;
   out Value: PUtf8Char): PtrInt; overload;
@@ -3334,27 +3353,22 @@ function GetNextItemCardinalStrict(var P: PUtf8Char): PtrUInt;
 var
   c: PtrUInt;
 begin
+  result := 0;
   if P = nil then
-  begin
-    result := 0;
     exit;
-  end;
   c := byte(P^) - 48;
   if c > 9 then
-    result := 0
-  else
-  begin
-    result := c;
+    exit;
+  result := c;
+  inc(P);
+  repeat
+    c := byte(P^) - 48;
+    if c > 9 then
+      break
+    else
+      result := result * 10 + c;
     inc(P);
-    repeat
-      c := byte(P^) - 48;
-      if c > 9 then
-        break
-      else
-        result := result * 10 + c;
-      inc(P);
-    until false;
-  end;
+  until false;
   if P^ = #0 then
     P := nil;
 end;
@@ -4654,7 +4668,7 @@ begin
         fDest := nil; // don't write anything anymore
     end
     else
-    repeat
+    repeat // TStream(fDest).WriteBuffer logic but without EWriteError
       written := TStream(fDest).Write(data^, len);
       if written <= 0 then
         if twfNoWriteToStreamException in fFlags then
@@ -8986,30 +9000,59 @@ begin
   PWord(@result[1])^ := TwoDigitLookupW[Value];
 end;
 
+function IPToCardinalRaw(aIP: PUtf8Char; out aValue: cardinal): boolean;
+var
+  i, v, c: PtrUInt;
+  b: array[0..3] of byte;
+begin
+  aValue := 0;
+  result := false;
+  if aIP = nil then
+    exit;
+  i := 0;
+  repeat
+    while aIP^ in [#1 .. ' '] do
+      inc(aIP);
+    v := ord(aIP^) - ord('0');
+    if v > 9 then
+      exit;
+    c := 0;
+    repeat
+      c := c * 10 + v;
+      if c > 255 then
+        exit; // reject out of range as mormot.net.sock's NetIsIP4()
+      inc(aIP);
+      v := ord(aIP^) - ord('0');
+    until v > 9;
+    b[i] := c;
+    if i = 3 then
+      if aIP^ = #0 then
+        break
+      else
+        exit;
+    if aIP^ <> '.' then
+      exit;
+    inc(aIP);
+    inc(i);
+  until false;
+  aValue := PCardinal(@b)^;
+  result := true;
+end;
+
 function IPToCardinal(aIP: PUtf8Char; out aValue: cardinal): boolean;
 var
-  i, c: cardinal;
-  b: array[0..3] of byte;
+  ip4: cardinal;
 begin
   aValue := 0;
   result := false;
   if (aIP = nil) or
      ((PCardinalArray(aIP)[0] = HOST_127) and    // 127.
       (PCardinalArray(aIP)[1] = HOST_127_4) and  // 0.0.
-      (PWordArray(aIP)[4] = ord('1'))) then      // 1
+      (PWordArray(aIP)[4] = ord('1'))) or        // 1
+     (not IPToCardinalRaw(aIP, ip4)) or
+     (ip4 = $0100007f) then                      // cLocalhost32
     exit;
-  for i := 0 to 3 do
-  begin
-    c := GetNextItemCardinal(aIP, '.');
-    if (c > 255) or
-       ((aIP = nil) and
-        (i < 3)) then
-      exit;
-    b[i] := c;
-  end;
-  if PCardinal(@b)^ = $0100007f then // may be e.g. '127.000.000.001'
-    exit;
-  aValue := PCardinal(@b)^;
+  aValue := ip4;
   result := true;
 end;
 
@@ -10808,6 +10851,38 @@ end;
 
 { THttpCookies }
 
+// parse one name=value pair within the current Cookie header only
+function NextHttpCookie(var P: PUtf8Char; var Len: PtrInt;
+  out Cookie: THttpCookie): boolean;
+var
+  v: PUtf8Char;
+  n: PtrInt;
+begin
+  result := false;
+  while (P <> nil) and
+        (Len > 0) do
+  begin
+    n := GetNextItemBufferLen(P, Len, ';', v, {trim=}true);
+    if n = 0 then
+      continue;
+    Cookie.NameLen := GetNextItemBufferLen(v, n, '=', Cookie.NameStart, true);
+    if (v = nil) or
+       (Cookie.NameLen = 0) then
+      continue; // ignore fragments without '=' or without a name
+    // already right-trimmed: keep empty values for duplicate detection
+    while (n <> 0) and
+          (v^ <= ' ') do
+    begin
+      inc(v);
+      dec(n);
+    end;
+    Cookie.ValueStart := v;
+    Cookie.ValueLen := n;
+    result := true;
+    exit;
+  end;
+end;
+
 procedure THttpCookies.Clear;
 begin
   fCookies := nil;
@@ -10815,16 +10890,17 @@ end;
 
 procedure THttpCookies.ParseServer(Head: PUtf8Char);
 var // https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Cookie
-  count, plen, total: PtrInt;
+  count, plen, total, i, n: PtrInt;
   p: PUtf8Char;
   new: THttpCookie;
+  c, d, first: PTextBufferPair;
 begin
   fCookies := nil; // first Clear any previous cookie
   count := 0;
   total := 0;
+  // parse all 'Cookie: name=value; name2=value2; name3=value3' lines
   while Head <> nil do
   begin
-    // find all 'Cookie: name=value; name2=value2; name3=value3' lines
     p := FindNameValuePointer(Head, 'COOKIE:', plen);
     if p = nil then
       break;
@@ -10833,35 +10909,76 @@ begin
       ESynException.RaiseUtf8('RetrieveCookies got % cookies (>%)',
         [KB(total), KB(COOKIE_MAXSIZE_DOSATTACK)]);
     Head := GotoNextLine(p + plen);
-    // parse each line pairs
-    repeat
-      p := GotoNextNotSpace(p);
-      if IdemPChar(p, '__SECURE-') then
-        inc(p, 9); // e.g. if rsoCookieSecure is in Server.Options
-      new.NameLen := GetNextItemTrimedLineBuffer(p, '=', new.NameStart);
-      new.ValueLen := GetNextItemTrimedLineBuffer(p, ';', new.ValueStart);
-      if (new.NameLen = 0) or
-         (new.ValueLen = 0) then
-        continue;
+    while NextHttpCookie(p, plen, new) do
+    begin
       if count >= COOKIE_MAXCOUNT_DOSATTACK then
         ESynException.RaiseU('RetrieveCookies overflow: DOS attempt?');
       if count = length(fCookies) then
         SetLength(fCookies, NextGrow(count));
       fCookies[count] := new;
       inc(count);
-    until (p = nil) or
-          (p^ < ' '); // next 'name2=value2; ...' pair
+    end;
   end;
-  if count <> 0 then
-    DynArrayFakeLength(fCookies, count);
+  if count = 0 then
+    exit;
+  DynArrayFakeLength(fCookies, count); // needed by FindTextBufferPair()
+  // reject every occurrence of a duplicated exact name (#899)
+  // keep the first NameStart/NameLen as a marker until all pairs were checked
+  c := pointer(fCookies);
+  for i := 1 to count - 1 do
+  begin
+    inc(c);
+    first := FindTextBufferPair(c^.NameStart, c^.NameLen, pointer(fCookies));
+    if first = c then
+      continue;
+    first^.ValueLen := -1; // ValueLen=-1 is the rejection marker
+    c^.ValueLen := -1;
+  end;
+  // compact in place: only unique non-empty cookies are exposed
+  c := pointer(fCookies);
+  d := c;
+  n := 0;
+  while count > 0 do
+  begin
+    if c^.ValueLen > 0 then // -1=duplicated 0=empty
+    begin
+      if d <> c then
+        d^ := c^;
+      inc(n);
+      inc(d);
+    end;
+    inc(c);
+    dec(count);
+  end;
+  if n = 0 then
+    fCookies := nil
+  else
+    DynArrayFakeLength(fCookies, n);
 end;
 
-function THttpCookies.FindCookie(const CookieName: RawUtf8): PHttpCookie;
+function THttpCookies.FindCookie(const CookieName: RawUtf8; Secured: boolean): PHttpCookie;
+var
+  l: PtrInt;
+  tmp: TSynTempAdder;
 begin
   result := nil;
-  if @self <> nil then
-    result := pointer(FindTextBufferPair(
-                pointer(CookieName), length(CookieName), pointer(fCookies)));
+  l := length(CookieName);
+  if (@self = nil) or
+     (fCookies = nil) or
+     (l = 0) then
+    exit;
+  if (not Secured) or
+     StartWithExact(CookieName, '__Secure-') or
+     StartWithExact(CookieName, '__Host-') then
+    result := pointer(FindTextBufferPair(pointer(CookieName), l, pointer(fCookies)))
+  else
+  begin
+    tmp.Init;
+    tmp.AddShort('__Secure-');
+    tmp.Add(pointer(CookieName), l);
+    result := pointer(FindTextBufferPair(tmp.Buffer, tmp.Size, pointer(fCookies)));
+    tmp.Store.Done;
+  end;
 end;
 
 function THttpCookies.GetCookie(const CookieName: RawUtf8): RawUtf8;
@@ -10870,52 +10987,84 @@ begin
 end;
 
 procedure THttpCookies.RetrieveCookie(const CookieName: RawUtf8;
-  var DestValue: RawUtf8);
+  var DestValue: RawUtf8; Secured: boolean);
 var
   c: PHttpCookie;
 begin
-  c := FindCookie(CookieName);
+  c := FindCookie(CookieName, Secured);
   if c <> nil then
     FastSetString(DestValue, c^.ValueStart, c^.ValueLen)
   else
     FastAssignNew(DestValue);
 end;
 
+function HttpTokenValid(P: PUtf8Char; Len: PtrInt): boolean;
+begin
+  result := false;
+  if (P = nil) or
+     (Len <= 0) then
+    exit;
+  repeat
+    if not (P^ in ['a'..'z', 'A'..'Z', '0'..'9', '!', '#', '$', '%', '&',
+                   #39, '*', '+', '-', '.', '^', '_', '`', '|', '~']) then
+      exit;
+    inc(P);
+    dec(Len);
+  until Len = 0;
+  result := true;
+end;
+
+function CookieNameValid(P: PUtf8Char; Len: PtrInt): boolean;
+begin
+  result := HttpTokenValid(P, Len);
+end;
+
+function CookieNameValid(const Name: RawUtf8): boolean;
+begin
+  result := HttpTokenValid(pointer(Name), length(Name));
+end;
+
 function CookieFromHeaders(Headers: PUtf8Char; const Name: RawUtf8;
   out Value: PUtf8Char): PtrInt;
 var
-  p, n: PUtf8Char;
+  p: PUtf8Char;
   plen, l: PtrInt;
+  c: THttpCookie;
 begin // same logic than THttpCookies.ParseServer above
-  if Name <> '' then
-    while Headers <> nil do
-    begin
-      p := FindNameValuePointer(Headers, 'COOKIE:', plen);
-      if p = nil then
-        break;
-      Headers := GotoNextLine(p + plen);
-      repeat
-        p := GotoNextNotSpace(p);
-        if IdemPChar(p, '__SECURE-') then
-          inc(p, 9);
-        l := GetNextItemTrimedLineBuffer(p, '=', n);
-        result := GetNextItemTrimedLineBuffer(p, ';', Value);
-        if (l = length(Name)) and
-           (result <> 0) and
-           mormot.core.base.CompareMem(n, pointer(Name), l) then
-          exit; // found the cookie and return its value
-      until (p = nil) or
-            (p^ < ' ');
-    end;
   result := 0;
+  Value := nil;
+  l := length(Name);
+  if l = 0 then
+    exit;
+  while Headers <> nil do
+  begin
+    p := FindNameValuePointer(Headers, 'COOKIE:', plen);
+    if p = nil then
+      break;
+    Headers := GotoNextLine(p + plen);
+    while NextHttpCookie(p, plen, c) do
+      if (c.NameLen = l) and
+         mormot.core.base.CompareMem(c.NameStart, pointer(Name), l) then
+      begin
+        if (Value <> nil) or
+           (c.ValueLen = 0) then
+        begin
+          Value := nil;
+          result := 0;
+          exit; // ambiguous (i.e. duplicated) or empty cookie
+        end;
+        Value := c.ValueStart;
+        result := c.ValueLen;
+      end;
+  end;
 end;
 
 function CookieFromHeaders(Headers: PUtf8Char; const Name: RawUtf8): RawUtf8;
 var
-  l: integer;
+  l: PtrInt;
   v: PUtf8Char;
 begin
-  l := CookieFromHeaders(Headers, Name, v);
+  l := CookieFromHeaders(Headers, Name, v); // in two steps
   FastSetString(result, v, l);
 end;
 

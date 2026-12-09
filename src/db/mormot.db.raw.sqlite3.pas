@@ -4094,7 +4094,7 @@ type
     // under multi-process activity
     // - this method should be called before sqlite3.initialize(), e.g. by
     // overriding the BeforeInitialization virtual method - as does the
-    // TSqlite3LibraryStatic class
+    // TSqlite3LibraryStatic class and TSqlite3LibraryDynamicSharedMM
     procedure ForceToUseSharedMemoryManager; virtual;
 
     /// Returns the current version number as a plain integer
@@ -4133,6 +4133,12 @@ type
       read GetLibraryName;
   end;
 
+  /// allow access to an external SQLite3 library engine using the internal
+  TSqlite3LibraryDynamicSharedMM = class(TSqlite3LibraryDynamic)
+  public
+    /// overriden to call ForceToUseSharedMemoryManager
+    procedure BeforeInitialization; override;
+  end;
 
 /// an internal function which calls FreeMem(p)
 // - can be used to free some PUtf8Char pointer allocated by the RTL GetMem()
@@ -4561,7 +4567,7 @@ type
     // - if aSql is '', the statement should have been prepared, reset and bound
     // if necessary - if aSql <> '' then the statement would be closed internally
     // - returns the number of data rows added to JSON (excluding the headers)
-    // in the integer variable mapped by aResultCount (if any)
+    // in the PtrInt (not integer!) variable mapped by aResultCount (if any)
     // - by default, won't write more than 512MB of JSON, to avoid EOutOfMemory
     // - if any error occurs, ESqlite3Exception is catched and '' is returned
     function ExecuteJson(aDB: TSqlite3DB; const aSql: RawUtf8;
@@ -5905,7 +5911,8 @@ procedure TSqlite3Library.BeforeInitialization;
 begin
   // disables mutexing on database connection and prepared statement objects
   // -> our TSqlDataBase will do explicit Lock/LockJson/UnLock calls
-  config(SQLITE_CONFIG_MULTITHREAD);
+  if Assigned(config) then
+    config(SQLITE_CONFIG_MULTITHREAD);
   // we don't check for errors here, since failure is only about performance
 end;
 
@@ -6248,9 +6255,9 @@ var
   vers: PUtf8Char;
 begin
   fLoader := TSynLibrary.Create;
+  l1 := LibraryName;
   if LibraryName = SQLITE_LIBRARY_DEFAULT_NAME then
-    // first search for the standard library in the executable folder
-    l1 := Executable.ProgramFilePath + LibraryName;
+    l1 := LibraryLocalName(LibraryName);
   try
     // try to load the SQLite3 library, raising ESqlite3Exception if missing
     fLoader.TryLoadLibrary([{%H-}l1, LibraryName], ESqlite3Exception);
@@ -6289,6 +6296,11 @@ begin
       '%.Create: TOO OLD % % - need 3.7 at least', [self, LibraryName, vers]);
   end;
   BeforeInitialization;
+  {$ifdef OSANDROID}
+  // Initialize the Android C runtime backend before any allocation or DB use.
+  if initialize() <> SQLITE_OK then
+    ESqlite3Exception.RaiseUtf8('%.Create: sqlite3_initialize failed', [self]);
+  {$endif OSANDROID}
   inherited Create; // set fVersionNumber/fVersionText
   SQLite3Log.Add.Log(sllInfo,
     'Loaded external % version %', [LibraryName, Version]);
@@ -6299,6 +6311,16 @@ begin
   FreeAndNil(fLoader);
   inherited;
 end;
+
+
+{ TSqlite3LibraryDynamicSharedMM }
+
+procedure TSqlite3LibraryDynamicSharedMM.BeforeInitialization;
+begin
+  inherited BeforeInitialization;
+  ForceToUseSharedMemoryManager; // faster process, before sqlite3_initialize()
+end;
+
 
 
 { ************ High-Level Classes for SQLite3 Queries }
@@ -7086,8 +7108,9 @@ end;
 function DirectExplainQueryPlan(DB: TSqlite3DB; const aSql: RawUtf8): RawUtf8;
 var
   R: TSqlRequest;
-  cnt: integer;
+  cnt: PtrInt; // not Integer
 begin
+  cnt := 0;
   result := R.ExecuteJson(DB, 'explain query plan ' + aSql, true, @cnt, 4096,
     [twoForceJsonExtended, twoIgnoreDefaultInRecord]);
   if cnt = 0 then
@@ -7649,8 +7672,16 @@ begin
      (fPassword = '') then
   begin
     result := sqlite3.open_v2(pointer(u), fDB, fOpenV2Flags, 'unix-excl');
-    if result <> SQLITE_OK then // may be 'unix-excl' is not supported by the library
+    if result <> SQLITE_OK then // 'unix-excl' may not supported by the library
+    begin
+      if fDB <> 0 then
+      begin
+        // can return a non-null database handle even when opening the database fails
+        sqlite3.close(fDB);
+        fDB := 0;
+      end;
       result := sqlite3.open_v2(pointer(u), fDB, fOpenV2Flags, nil);
+    end;
   end
   else
   {$else}
@@ -8422,6 +8453,8 @@ var
   Stream: TRawByteStringStream;
   RowCount: PtrInt;
 begin
+  if aResultCount <> nil then
+    aResultCount^ := 0;
   Stream := TRawByteStringStream.Create;
   try
     try

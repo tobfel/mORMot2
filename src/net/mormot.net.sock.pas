@@ -359,6 +359,9 @@ type
     function GetIP(out ip: RawUtf8; withport: boolean = true): TNetResult;
     /// retrieve the peer address associated on this connected socket
     function GetPeer(out addr: TNetAddr): TNetResult;
+    /// retrieve the peer address of a connected TCP/IPv4 or TCP/IPv6 socket
+    // - returns nrInvalidParameter for a connected non-TCP socket
+    function GetTcpPeer(out addr: TNetAddr): TNetResult;
     /// retrieve the raw SO_ERROR option value on this socket
     function GetRawSocketError: TNetResult;
     /// wrap WaitFor() and GetRawSocketError() methods
@@ -423,6 +426,11 @@ type
     function Available(loerr: PNetErrorInt = nil; nowait: boolean = false): boolean;
     /// call shutdown() on this socket - may be used to simulate a disconnection
     procedure RawShutdown;
+    /// shut down only the sending direction of a connected plain TCP socket
+    // - queued socket output is followed by FIN; receiving remains possible
+    // - caller should have sent any user-space pending output before this call
+    // - does not close the socket or perform any TLS close notification
+    function ShutdownSend: TNetResult;
     /// finalize a socket, calling Close after shutdown() if needed
     function ShutdownAndClose(rdwr: boolean; waitms: integer = 0): TNetResult;
     /// close the socket - consider ShutdownAndClose() for clean closing
@@ -916,8 +924,8 @@ var
 
 /// retrieve the AD Domain Name addresses known by the Operating System
 // - on POSIX, return all "search" from /etc/resolv.conf unless usePosixEnv is set
-// - on Windows, calls GetNetworkParams API from iphlpapi to retrieve a single
-// item, and if none if found, will check the USERDNSDOMAIN environment variable
+// - on Windows, first tries WinPrimaryAdDomainName, then GetNetworkParams,
+// then USERDNSDOMAIN if the DNS suffix is empty
 // - a 64 seconds cache is used for this function on POSIX
 // - you can force for a given value using ForcedDomainName, e.g. if the
 // machine is not actually registered for / part of the domain, but has access
@@ -998,6 +1006,21 @@ type
   TOnNetTlsAcceptServerName = function(Context: PNetTlsContext; TLS: pointer;
     ServerName: PUtf8Char): pointer of object;
 
+  /// TNetTlsContext input boolean flags, as a set for bulk configuration
+  // - see the corresponding TNetTlsContext fields for their meaning
+  TNetTlsOption = (
+    toIgnoreCertificateErrors,
+    toWithPeerInfo,
+    toAllowDeprecatedTls,
+    toDisableTls13,
+    toClientCertificateAuthentication,
+    toClientCertificateOptional,
+    toClientVerifyOnce,
+    toClientAllowUnsafeRenegotation,
+    toReleaseBuffers,
+    toIgnoreNoRevocationCheck);
+  TNetTlsOptions = set of TNetTlsOption;
+
   /// TLS Options and Information for a given TCrtSocket/INetTls connection
   // - implemented by mormot.lib.openssl11 or the native Windows SChannel
   // backend; some options remain specific to OpenSSL
@@ -1016,7 +1039,15 @@ type
   // !   Free;
   // ! end;
   // - for passing a PNetTlsContext, use InitNetTlsContext for initialization
+  {$ifdef USERECORDWITHMETHODS}
   TNetTlsContext = record
+  {$else}
+  TNetTlsContext = object
+  {$endif USERECORDWITHMETHODS}
+  private
+    function GetOptions: TNetTlsOptions;
+    procedure SetOptions(Value: TNetTlsOptions);
+  public
     /// output: set by ConnectUri/OpenBind method once TLS is established
     Enabled: boolean;
     /// input: let HTTPS be less paranoid about TLS certificates
@@ -1040,6 +1071,9 @@ type
     // - on a SChannel server, sets ASC_REQ_MUTUAL_AUTH then validates the
     // supplied client certificate with the native Windows chain APIs
     ClientCertificateAuthentication: boolean;
+    /// request and verify a client certificate, but allow a client without one
+    // - server-side only; ClientCertificateAuthentication takes precedence
+    ClientCertificateOptional: boolean;
     /// input: if two-way TLS client should be verified only once on the server
     // - on OpenSSL server, set SSL_VERIFY_CLIENT_ONCE mode, i.e. do not ask for
     // a client certificate again during renegotiation or post-authentication
@@ -1060,6 +1094,13 @@ type
     // - on OpenSSL client or server, set the SSL_MODE_RELEASE_BUFFERS option
     // - on SChannel, releases idle read/write buffers when requested
     ReleaseBuffers: boolean;
+    /// input: tolerate missing certificate revocation information
+    // - SChannel client only: ignore CRYPT_E_NO_REVOCATION_CHECK, e.g. with
+    // an internal CA which publishes no CRL or OCSP information
+    // - certificate chain, server name and known revocation status are still
+    // validated; false by default, ignored with IgnoreCertificateErrors=true
+    // - not used by OpenSSL or other TLS backends
+    IgnoreNoRevocationCheck: boolean;
     /// input: PEM/PFX file name containing a certificate to be loaded
     // - (Delphi) warning: encoded as UTF-8 not UnicodeString/TFileName
     // - on OpenSSL client or server, calls SSL_CTX_use_certificate_file() API
@@ -1139,6 +1180,13 @@ type
     // - colon-separated names as accepted by SSL_CTX_set_ciphersuites()
     // - not used on SChannel
     CipherSuites: RawUtf8;
+    /// input: allowed key exchange Groups, in order of preference
+    // - colon-separated names as accepted by SSL_CTX_set1_groups_list(), e.g.
+    // 'X25519MLKEM768' to require an hybrid post-quantum key exchange (with
+    // OpenSSL 3.5+), or 'X25519MLKEM768:X25519' to only prefer it
+    // - default '' will use the OpenSSL library default groups
+    // - not used on SChannel
+    Groups: RawUtf8;
     /// input: a CSV list of host names to be validated by AfterConnection
     // - e.g. 'smtp.example.com,example.com'
     // - not used on SChannel
@@ -1146,6 +1194,8 @@ type
     /// output: the cipher description, as used for the current connection
     // - text format depends on the used TLS library e.g. on OpenSSL may be e.g.
     // 'ECDHE-RSA-AES128-GCM-SHA256 TLSv1.2 Kx=ECDH Au=RSA Enc=AESGCM(128) Mac=AEAD'
+    // followed by the negotiated key exchange group on OpenSSL 3.0+, e.g. as
+    // 'TLS_AES_256_GCM_SHA384 TLSv1.3 Kx=any Au=any Enc=AESGCM(256) Mac=AEAD Group=X25519MLKEM768'
     // or 'TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256_P256 TLSv1.2' with SChannel
     // (or less complete 'ECDHE256-AES128-SHA256 TLSv1.2' information on XP)
     CipherName: RawUtf8;
@@ -1197,6 +1247,10 @@ type
     // - is a PSSL_CTX on OpenSSL, or a shared server credential on SChannel
     // - borrowed pointer: the bound INetTls must stay alive during AfterAccept
     AcceptCert: pointer;
+    /// get or set all input Boolean flags at once
+    // - computed from the fields above; Enabled and output fields are unaffected
+    property Options: TNetTlsOptions
+      read GetOptions write SetOptions;
   end;
 
   /// abstract definition of the TLS encrypted layer
@@ -1230,6 +1284,9 @@ type
     /// return the low-level certificate binary content
     // - and optionally the name of its signature algorithm hash (e.g. 'SHA256')
     function GetRawCert(SignHashName: PRawUtf8 = nil): RawByteString;
+    /// the verified client leaf certificate in DER
+    // - returns empty outside a server-side connection with a verified client
+    function VerifiedClientCertificate: RawByteString;
     /// receive some data from the TLS layer
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     /// check if there are some input data within the TLS buffers
@@ -1429,6 +1486,17 @@ type
   end;
   {$M-}
 
+  /// internal commands queued by TPollSockets for select/poll
+  // - psmContinuous triggers the regular TPollSockets.Subscribe() process
+  // - psmReadOnce adds a dormant read-only registration
+  // - psmReadRearm grants one read on an existing dormant registration
+  // - psmReadPause disables read interest on an existing registration
+  TPollSocketsSubscribeMode = (
+    psmContinuous,
+    psmReadOnce,
+    psmReadRearm,
+    psmReadPause);
+
   /// abstract parent class for efficient socket polling
   // - on Linux, FollowEpoll=true uses the epoll API in level-triggered (LT) mode
   // - on other systems (Windows or BSD), fallback to select or poll API, with
@@ -1444,6 +1512,15 @@ type
   protected
     fMaxSockets: integer;
     fOwner: TPollSockets;
+    fReadOnce: TByteDynArray; // allocated only for one-shot registrations
+    // grant one genuine read notification, then retain a dormant registration
+    // - psmReadOnce adds a dormant read-only registration
+    // - psmReadRearm grants one read on an existing dormant registration
+    // - psmReadPause disables read interest on an existing registration
+    // - same threading rules as Subscribe() for each polling backend
+    function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+      mode: TPollSocketsSubscribeMode): boolean; virtual;
+    function WakeUp: boolean; virtual;
   public
     /// initialize the polling
     constructor Create(aOwner: TPollSockets = nil); reintroduce; virtual;
@@ -1485,6 +1562,7 @@ type
     socket: TNetSocket;
     tag: TPollSocketTag;
     events: TPollSocketEvents;
+    mode: TPollSocketsSubscribeMode;
   end;
   PPollSocketsSubscribe = ^TPollSocketsSubscribe;
   TPollSocketsSubscribeDynArray = array of TPollSocketsSubscribe;
@@ -1516,14 +1594,30 @@ type
     fPollClass: TPollSocketClass;
     fOnLog: TSynLogProc;
     fOnGetOneIdle: TOnPollSocketsIdle;
+    fWakeRead, fWakeWrite: TNetSocket; // private control channel, single consumer
+    fWakeReceived: boolean; // single writer, reset before each interruptible wait
     // used for select/poll (FollowEpoll=false) with multiple thread-unsafe fPoll[]
     fSubscription: TPollSocketsSubscription;
     fPollLock: TOSLightLock;
     // note: $ifdef POLLSOCKETEPOLL is not possible here
+    procedure DrainWake;
+    function SignalWakeSocket: boolean;
     function GetSubscribeCount: integer;
     function GetUnsubscribeCount: integer;
     function MergePendingEvents(const new: TPollSocketResults): integer;
     function MergeSubscribeEvents: boolean;
+    function SubscribeMode(socket: TNetSocket; events: TPollSocketEvents;
+      tag: TPollSocketTag; mode: TPollSocketsSubscribeMode): boolean;
+    // grant a single read notification for a transfer which reserved storage
+    // - rearm/pause require the same live read-only socket/tag, serialized
+    // with Unsubscribe, and no previous pending/dispatching notification
+    // - pause disables read interest without removing or closing the socket
+    // where already fetched notifications have been consumed or invalidated
+    // - read readiness is consumed by the backend, not by an application
+    // callback; the socket remains registered for eventual Unsubscribe()
+    // - on poll/select, success means queued, as with Subscribe()
+    function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+      mode: TPollSocketsSubscribeMode): boolean;
     // virtual methods below could be overridden for O(1) pending state check
     function EnsurePending(tag: TPollSocketTag): boolean; virtual;
     procedure SetPending(tag: TPollSocketTag); virtual;
@@ -1537,7 +1631,9 @@ type
     // $ * hard nofile 65535
     // - you can specify PollFewSocketClass as aPollClass if only a few
     // sockets are likely to be tracked (to use lighter poll instead of epoll)
-    constructor Create(aPollClass: TPollSocketClass = nil);
+    // - aWakeup enables WakeUp() on select/poll, without extra socket events
+    constructor Create(aPollClass: TPollSocketClass = nil;
+      aWakeup: boolean = false);
     /// finalize the sockets polling, and release all used memory
     destructor Destroy; override;
     /// track modifications on one specified TSocket and tag
@@ -1588,6 +1684,10 @@ type
     function DeleteSeveralPending(aTag: PPollSocketTag; aTagCount: integer): integer;
     /// returns PendingCount - PendingIndex in a thread-safe way
     function Pending: PtrInt;
+    /// interrupt the single owning GetOne() thread without a socket result
+    // - does not add a pending socket event or change any registration
+    // - returns false if the backend cannot interrupt its current wait
+    function WakeUp: boolean;
     /// notify any GetOne waiting method to stop its polling loop
     procedure Terminate; override;
     /// indicates that Unsubscribe() should also call ShutdownAndClose(socket)
@@ -1727,10 +1827,14 @@ type
     fAcceptSocket: TNetSocket;
     fAcceptExBuf: TBytes;
     procedure AcceptSocketCloseAndUnlock;
+    procedure FreeSubscription(one: PLockedListOne);
   public
     /// initialize this IOCP queue for a number of processing thread
     constructor Create(processing: integer = 1; options: TWinIocpOptions = []);
     /// finalize this IOCP queue
+    // - stop and join all producers/consumers first; destroy queues receiving
+    // forwarded Enqueue() events before their original subscription owner
+    // - caller must close or cancel any outstanding I/O on non-owned sockets
     destructor Destroy; override;
     /// associate this IOCP queue to a given socket
     // - no event is actually tracked, until PrepareNext() is called
@@ -1746,13 +1850,17 @@ type
     // avoid potential WSAENOBUFS errors (the "zero read byte trick")
     // - for wieSend, you would rather specify a buffer to be sent asynchronously
     // and avoid GetNext() to return immediately even if send() would fail
+    // - by default the supplied buffer must remain valid and unchanged until
+    // the actual I/O completes; copySend=true makes a private wieSend copy
+    // released on completion (including cancellation), or on posting failure
     // - for wieAccept, you can specify a pre-allocated TNetSocket (default nil
     // will allocate one in the method)
     // - for wieConnect, you need to specify a TNetSocket (not already bound) in
     // netsock and a TNetAddr in buf/buflen
     function PrepareNext(const ctxt: ShortString;
       one: PWinIocpSubscription; event: TWinIocpEvent;
-      buf: pointer = nil; buflen: integer = 0; netsock: TNetSocket = nil): boolean;
+      buf: pointer = nil; buflen: integer = 0; netsock: TNetSocket = nil;
+      copySend: boolean = false): boolean;
     /// add manually an event to the IOCP queue
     // - it won't make any actual access to a socket, just append an event to
     // the queue, as regular wieRecv .. wieConnect event or any wieCustom*
@@ -1766,14 +1874,21 @@ type
     // - for wieConnect, start using the socket, e.g. with wieRecv/wieSend events
     // - for wieCustom*, it depends on your own custom logic
     // - every non-nil result owns an active reference until FinishNext()
+    // - a nil result with wakeup^=true is an owner-control notification
     function GetNext(timeoutms: cardinal;
-      out event: TWinIocpEvent; out bytes: cardinal): PWinIocpSubscription;
+      out event: TWinIocpEvent; out bytes: cardinal;
+      wakeup: PTerminated = nil): PWinIocpSubscription;
+    /// interrupt the owner GetNext() wait without an I/O or subscription reference
+    // - only use on a queue with a single consumer supplying the wakeup flag
+    function WakeUp: boolean;
     /// release a non-nil GetNext() result exactly once, in a finally block
     // - also required for direct Enqueue events, possibly on another IOCP
     procedure FinishNext(one: PWinIocpSubscription);
     /// retrieve the new socket and remote address after a GetNext(wieAccept)
     function GetNextAccept(one: PWinIocpSubscription;
       out Socket: TNetSocket; out Remote: TNetAddr): boolean;
+    /// check a completed wieConnect and apply its Winsock connection context
+    function GetNextConnect(one: PWinIocpSubscription): boolean;
     /// shutdown this IOCP process and its queue - called e.g. by Destroy
     procedure Terminate;
     /// how many processing threads are likely to call GetNext
@@ -3716,6 +3831,7 @@ function TNetSocketWrap.Accept(out clientsocket: TNetSocket;
 var
   sock: TSocket;
 begin
+  clientsocket := nil;
   if rawError <> nil then
     rawError^ := 0;
   if @self = nil then
@@ -3735,7 +3851,13 @@ begin
       // note: no sock.SetRecvBufferSize/SetSendBufferSize call on Windows,
       // because the OS is already guessing the best values at runtime
       if async then // doaccept() may have set async=false with accept4()
-        result := clientsocket.MakeAsync
+      begin
+        result := clientsocket.MakeAsync;
+        if result = nrOk then
+          exit;
+        clientsocket.Close;
+        clientsocket := nil;
+      end
       else
         result := nrOK;
     end;
@@ -3785,6 +3907,26 @@ begin
     result := nrNoSocket
   else
     result := NetCheck(ioctlsocket(TSocket(@self), FIONBIO, @async));
+end;
+
+function TNetSocketWrap.GetTcpPeer(out addr: TNetAddr): TNetResult;
+var
+  nodelay: integer;
+  len: TSockLen;
+begin
+  result := GetPeer(addr);
+  if result <> nrOk then
+    exit;
+  len := SizeOf(nodelay);
+  // a connected UDP socket also has an IP peer address: query an option
+  // specific to TCP without changing the socket's configuration
+  if not (addr.Family in [nfIP4, nfIP6]) or
+     (getsockopt(TSocket(@self), IPPROTO_TCP, TCP_NODELAY, @nodelay, @len) <>
+      NO_ERROR) then
+  begin
+    addr.Clear;
+    result := nrInvalidParameter;
+  end;
 end;
 
 function TNetSocketWrap.MakeAsync: TNetResult;
@@ -3938,6 +4080,14 @@ procedure TNetSocketWrap.RawShutdown;
 begin
   if @self <> nil then
     shutdown(TSocket(@self), SHUT_RDWR);
+end;
+
+function TNetSocketWrap.ShutdownSend: TNetResult;
+begin
+  if @self = nil then
+    result := nrNoSocket
+  else
+    result := NetCheck(shutdown(TSocket(@self), SHUT_WR));
 end;
 
 function TNetSocketWrap.ShutdownAndClose(rdwr: boolean; waitms: integer): TNetResult;
@@ -4929,6 +5079,45 @@ end;
 
 { ******************** TLS / HTTPS Encryption Abstract Layer }
 
+function TNetTlsContext.GetOptions: TNetTlsOptions;
+begin
+  result := [];
+  if IgnoreCertificateErrors then
+    include(result, toIgnoreCertificateErrors);
+  if WithPeerInfo then
+    include(result, toWithPeerInfo);
+  if AllowDeprecatedTls then
+    include(result, toAllowDeprecatedTls);
+  if DisableTls13 then
+    include(result, toDisableTls13);
+  if ClientCertificateAuthentication then
+    include(result, toClientCertificateAuthentication);
+  if ClientCertificateOptional then
+    include(result, toClientCertificateOptional);
+  if ClientVerifyOnce then
+    include(result, toClientVerifyOnce);
+  if ClientAllowUnsafeRenegotation then
+    include(result, toClientAllowUnsafeRenegotation);
+  if ReleaseBuffers then
+    include(result, toReleaseBuffers);
+  if IgnoreNoRevocationCheck then
+    include(result, toIgnoreNoRevocationCheck);
+end;
+
+procedure TNetTlsContext.SetOptions(Value: TNetTlsOptions);
+begin
+  IgnoreCertificateErrors         := toIgnoreCertificateErrors in Value;
+  WithPeerInfo                    := toWithPeerInfo in Value;
+  AllowDeprecatedTls              := toAllowDeprecatedTls in Value;
+  DisableTls13                    := toDisableTls13 in Value;
+  ClientCertificateAuthentication := toClientCertificateAuthentication in Value;
+  ClientCertificateOptional       := toClientCertificateOptional in Value;
+  ClientVerifyOnce                := toClientVerifyOnce in Value;
+  ClientAllowUnsafeRenegotation   := toClientAllowUnsafeRenegotation in Value;
+  ReleaseBuffers                  := toReleaseBuffers in Value;
+  IgnoreNoRevocationCheck         := toIgnoreNoRevocationCheck in Value;
+end;
+
 procedure InitNetTlsContext(var TLS: TNetTlsContext); overload;
 begin
   Finalize(TLS);
@@ -4979,6 +5168,7 @@ begin
      ((tls1.IgnoreCertificateErrors       = tls2.IgnoreCertificateErrors) and
       (tls1.AllowDeprecatedTls            = tls2.AllowDeprecatedTls) and
       (tls1.DisableTls13                  = tls2.DisableTls13) and
+      (tls1.IgnoreNoRevocationCheck       = tls2.IgnoreNoRevocationCheck) and
       (tls1.ClientAllowUnsafeRenegotation = tls2.ClientAllowUnsafeRenegotation) and
       (tls1.CertificateFile               = tls2.CertificateFile) and
       (tls1.CertificateBin                = tls2.CertificateBin) and
@@ -4991,13 +5181,15 @@ begin
       (tls1.PrivateKeyRaw                 = tls2.PrivateKeyRaw) and
       (tls1.CipherList                    = tls2.CipherList) and
       (tls1.CipherSuites                  = tls2.CipherSuites) and
+      (tls1.Groups                        = tls2.Groups) and
       (tls1.HostNamesCsv                  = tls2.HostNamesCsv) and
       (tls1.WithPeerInfo                  = tls2.WithPeerInfo) and
       EventEquals(tls1.OnPeerValidate,      tls2.OnPeerValidate) and
       EventEquals(tls1.OnEachPeerVerify,    tls2.OnEachPeerVerify) and
       EventEquals(tls1.OnAfterPeerValidate, tls2.OnAfterPeerValidate)));
   { note: the following do not need to be compared AFAICT
-    - ClientCertificateAuthentication, ClientVerifyOnce and OnAcceptServerName
+    - ClientCertificateAuthentication, ClientCertificateOptional,
+      ClientVerifyOnce and OnAcceptServerName
       are server-side policy
     - OnPrivatePassword is not connection/peer related
     - ReleaseBuffers: memory policy, not peer/handshake identity }
@@ -5189,10 +5381,21 @@ begin
   fOwner := aOwner;
 end;
 
+function TPollSocketAbstract.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+  mode: TPollSocketsSubscribeMode): boolean;
+begin
+  result := false; // optional capability for external polling descendants
+end;
+
+function TPollSocketAbstract.WakeUp: boolean;
+begin
+  result := false;
+end;
+
 
 { TPollSockets }
 
-constructor TPollSockets.Create(aPollClass: TPollSocketClass);
+constructor TPollSockets.Create(aPollClass: TPollSocketClass; aWakeup: boolean);
 begin
   inherited Create;
   if aPollClass = nil then
@@ -5208,6 +5411,22 @@ begin
   {$else}
   fPollLock.Init;
   {$endif POLLSOCKETEPOLL}
+  if aWakeup then
+    {$ifdef POLLSOCKETEPOLL}
+    if not ((fPoll[0] is TPollSocketEpoll) and
+            (TPollSocketEpoll(fPoll[0]).fWakeFD > 0)) then
+    {$endif POLLSOCKETEPOLL}
+    begin
+      if not NewPollWakePair(fWakeRead, fWakeWrite) then
+        raise ENetSock.Create('Could not create poll wake sockets', self, []);
+      {$ifdef POLLSOCKETEPOLL}
+      if not fPoll[0].Subscribe(fWakeRead, [pseRead], TPollSocketTag(@fWakeRead)) then
+        raise ENetSock.Create('Could not register poll wake socket', self, []);
+      {$else}
+      SetLength(fPoll, 1);
+      fPoll[0] := fPollClass.Create(self);
+      {$endif POLLSOCKETEPOLL}
+    end;
   {$ifdef OSPOSIX}
   SetFileOpenLimit(GetFileOpenLimit(true)); // set soft limit to hard value
   {$endif OSPOSIX}
@@ -5244,12 +5463,33 @@ begin
   end;
   fPollLock.Done;
   {$endif POLLSOCKETEPOLL}
+  if fWakeWrite <> nil then
+    fWakeWrite.Close;
+  if fWakeRead <> nil then
+    fWakeRead.Close;
   fPendingSafe.Done; // mandatory for TOSLightLock
   inherited Destroy;
 end;
 
 function TPollSockets.Subscribe(socket: TNetSocket; events: TPollSocketEvents;
   tag: TPollSocketTag): boolean;
+begin
+  result := SubscribeMode(socket, events, tag, psmContinuous);
+end;
+
+function TPollSockets.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+  mode: TPollSocketsSubscribeMode): boolean;
+begin
+  if (self = nil) or
+     fTerminated or
+     not (mode in [psmReadOnce, psmReadRearm, psmReadPause]) then
+    result := false
+  else
+    result := SubscribeMode(socket, [pseRead], tag, mode);
+end;
+
+function TPollSockets.SubscribeMode(socket: TNetSocket; events: TPollSocketEvents;
+  tag: TPollSocketTag; mode: TPollSocketsSubscribeMode): boolean;
 {$ifndef POLLSOCKETEPOLL}
 var
   n: PtrInt;
@@ -5263,8 +5503,12 @@ begin
     exit;
   {$ifdef POLLSOCKETEPOLL}
   // TPollSocketEpoll is thread-safe and let epoll_wait() work in the background
-  result := fPoll[0].Subscribe(socket, events, tag);
-  if result then
+  if mode = psmContinuous then
+    result := fPoll[0].Subscribe(socket, events, tag)
+  else
+    result := fPoll[0].ArmRead(socket, tag, mode);
+  if result and
+     not (mode in [psmReadRearm, psmReadPause]) then
     LockedInc32(@fCount);
   {$else}
   // fPoll[0].Subscribe() is not allowed when WaitForModified() is running
@@ -5278,10 +5522,13 @@ begin
     one^.socket := socket;
     one^.tag := tag;
     one^.events := events;
+    one^.mode := mode;
     fSubscription.SubscribeCount := n + 1;
   finally
     fSubscriptionSafe.UnLock;
   end;
+  if fWakeWrite <> nil then
+    WakeUp; // apply queued changes in the owner
   result := true;
   {$endif POLLSOCKETEPOLL}
 end;
@@ -5304,6 +5551,8 @@ begin
   AddPtrUInt(TPtrUIntDynArray(fSubscription.Unsubscribe),
     fSubscription.UnsubscribeCount, PtrUInt(socket));
   fSubscriptionSafe.UnLock;
+  if fWakeWrite <> nil then
+    WakeUp;
   {$endif POLLSOCKETEPOLL}
 end;
 
@@ -5485,6 +5734,7 @@ function TPollSockets.MergeSubscribeEvents: boolean;
 var
   sub: TPollSocketsSubscribeDynArray;
   new: TPollSocketResults;
+  i: PtrInt;
 begin
   // never called in practice: pending subscription seems no bottleneck
   result := false;
@@ -5494,6 +5744,10 @@ begin
     fSubscriptionSafe.Lock;
     sub := copy(fSubscription.Subscribe, 0, fSubscription.SubscribeCount);
     fSubscriptionSafe.UnLock;
+    // a speculative poll must not consume a one-shot registration
+    for i := 0 to high(sub) do
+      if sub[i].mode <> psmContinuous then
+        exit;
     if not WaitForSeveral(sub, new, {timeoutMS=}10) then
       exit;
     fPendingSafe.Lock;
@@ -5515,6 +5769,7 @@ var
   {$ifndef POLLSOCKETEPOLL}
   n, u, s, p: PtrInt;
   poll: TPollSocketAbstract;
+  ok: boolean;
   sock: TNetSocket;
   sub: TPollSocketsSubscription;
   {$endif POLLSOCKETEPOLL}
@@ -5551,9 +5806,11 @@ begin
     last := 0;
     lastcount := fPoll[0].Count;
     {$else}
+    lastcount := 0; // avoid recent Delphi W1036
     last := -1;
     // manual check of all fPoll[] for subscriptions or modifications
-    if fCount + fSubscription.SubscribeCount = 0 then
+    if (fCount + fSubscription.SubscribeCount = 0) and
+       (fWakeRead = nil) then
       exit; // caller would loop
     fSubscriptionSafe.Lock;
     MoveFast(fSubscription, sub, SizeOf(sub));  // quick copy with no refcnt
@@ -5564,21 +5821,28 @@ begin
         (sub.UnsubscribeCount <> 0))then
       fOnLog(sllTrace, 'PollForPendingEvents sub=% unsub=%',
         [sub.SubscribeCount, sub.UnsubscribeCount], self);
-    // ensure subscribe + unsubscribe pairs are ignored
-    if not fUnsubscribeShutdownSocket then
+    // cancel pending subscribe + unsubscribe pairs before polling
+    if sub.SubscribeCount <> 0 then
       for u := 0 to sub.UnsubscribeCount - 1 do
       begin
         sock := sub.Unsubscribe[u];
+        if sock = nil then
+          continue;
         for s := 0 to sub.SubscribeCount - 1 do
           if sub.Subscribe[s].socket = sock then
           begin
             if Assigned(fOnLog) then
               fOnLog(sllTrace, 'PollForPendingEvents sub+unsub sock=%',
                 [pointer(sock)], self);
-            sub.Unsubscribe[u] := nil; // mark both no op
+            // a pause or rearm refers to an existing registration: remove that
+            // registration below, instead of treating it as never added
+            if sub.Subscribe[s].mode in [psmContinuous, psmReadOnce] then
+              sub.Unsubscribe[u] := nil;
             sub.Subscribe[s].socket := nil;
-            break;
           end;
+        if (sub.Unsubscribe[u] = nil) and
+           fUnsubscribeShutdownSocket then
+          sock.ShutdownAndClose({rdwr=}false);
       end;
     // use fPoll[] to retrieve any pending notifications
     fPollLock.Lock;
@@ -5611,6 +5875,23 @@ begin
         begin
           poll := nil;
           n := length(fPoll);
+          if sub.Subscribe[s].mode in [psmReadRearm, psmReadPause] then
+          begin
+            with sub.Subscribe[s] do
+            begin
+              for p := 0 to n - 1 do
+                if fPoll[p].ArmRead(socket, tag, mode) then
+                begin
+                  poll := fPoll[p];
+                  break;
+                end;
+              if (poll = nil) and
+                 Assigned(fOnLog) then
+                fOnLog(sllTrace, 'PollForPendingEvents ArmRead(%) failed',
+                  [pointer(socket)], self);
+            end;
+            continue; // existing registration: no change in Count
+          end;
           for p := 0 to n - 1 do
             if fPoll[p].Count < fPoll[p].MaxSockets then
             begin
@@ -5627,20 +5908,28 @@ begin
             fOnLog(sllTrace, 'PollForPendingEvents Subscribe(%) count=%',
               [pointer(sub.Subscribe[s].socket), fCount], self);
           with sub.Subscribe[s] do
-            if poll.Subscribe(socket, events, tag) then
+          begin
+            if mode = psmReadOnce then
+              ok := poll.ArmRead(socket, tag, psmReadOnce)
+            else
+              ok := poll.Subscribe(socket, events, tag);
+            if ok then
               inc(fCount)
             else if Assigned(fOnLog) then
               fOnLog(sllTrace, 'PollForPendingEvents Subscribe(%) failed count=%',
                 [pointer(socket), fCount], self);
+          end;
         end;
       // eventually do the actual polling
       if fTerminated or
-         (fCount = 0) then
+         ((fCount = 0) and (fWakeRead = nil)) then
         exit; // nothing to track any more (all Unsubscribe)
       n := length(fPoll);
       if n = 0 then
         exit;
-      if timeoutMS > 0 then
+      if (fWakeRead <> nil) and (n > 1) then
+        timeoutMS := MinPtrInt(timeoutMS, 10) // bound time until other groups are sampled
+      else if timeoutMS > 0 then
       begin
         timeoutMS := timeoutMS div n;
         if timeoutMS = 0 then
@@ -5655,7 +5944,9 @@ begin
         begin
           last := p;
           break;
-        end;
+        end
+        else if fWakeRead <> nil then
+          timeoutMS := 0;
       if last < 0 then
         for p := 0 to fPollIndex do
           // search from beginning up to fPollIndex
@@ -5665,7 +5956,9 @@ begin
           begin
             last := p;
             break;
-          end;
+          end
+          else if fWakeRead <> nil then
+            timeoutMS := 0;
       if last < 0 then
         exit;
       // WaitForModified() did return some events in new local list
@@ -5822,6 +6115,28 @@ begin
   if Assigned(fOnGetOneIdle) then
     fOnGetOneIdle(self, mormot.core.os.GetTickCount64);
   {$else}
+  if fWakeRead <> nil then
+  begin
+    // a single group sleeps in the OS. Multiple groups need a bounded
+    // rescan; all groups include the same private read descriptor
+    endtix := mormot.core.os.GetTickCount64 + timeoutMS;
+    fWakeReceived := false;
+    LockedInc32(@fGettingOne);
+    try
+      repeat
+        PollForPendingEvents(timeoutMS);
+        result := GetOnePending(notif, call);
+        tix := mormot.core.os.GetTickCount64;
+        if Assigned(fOnGetOneIdle) then
+          fOnGetOneIdle(self, tix);
+        if result or fWakeReceived or fTerminated or (tix >= endtix) then
+          exit;
+        timeoutMS := endtix - tix;
+      until false;
+    finally
+      LockedDec32(@fGettingOne);
+    end;
+  end;
   // non-blocking call of PollForPendingEvents()
   PQWord(@notif)^ := 0;
   start := 0;
@@ -5846,7 +6161,7 @@ begin
          (timeoutMS = 0) then
         exit;
       // wait a little for something to happen
-      tix := SleepStep(start, @fTerminated); // 0/1/5/50/120-250 ms steps
+      tix := SleepStep(start, @fTerminated);
       if endtix = 0 then
         endtix := start + timeoutMS
       else if Assigned(fOnGetOneIdle) then
@@ -5862,11 +6177,46 @@ begin
   {$endif POLLSOCKETEPOLL}
 end;
 
+procedure TPollSockets.DrainWake;
+var
+  buf: array[byte] of byte;
+  n: integer;
+begin
+  fWakeReceived := true;
+  n := SizeOf(buf);
+  fWakeRead.Recv(@buf, n); // bounded; remaining bytes keep the descriptor ready
+end;
+
+function TPollSockets.SignalWakeSocket: boolean;
+var
+  n: integer;
+  token: byte;
+begin
+  token := 1;
+  n := 1;
+  result := fWakeWrite.Send(@token, n) in [nrOk, nrRetry];
+end;
+
+function TPollSockets.WakeUp: boolean;
+begin
+  result := false;
+  if (self = nil) or fTerminated then
+    exit;
+  if fWakeWrite <> nil then
+    result := SignalWakeSocket
+  {$ifdef POLLSOCKETEPOLL}
+  else
+    result := fPoll[0].WakeUp
+  {$endif POLLSOCKETEPOLL};
+end;
+
 procedure TPollSockets.Terminate;
 var
   i: PtrInt;
 begin
-  inherited Terminate; // set fTerminated flag
+  inherited Terminate; // publish shutdown before interrupting the wait
+  if fWakeWrite <> nil then
+    SignalWakeSocket;
   for i := 0 to high(fPoll) do
     fPoll[i].Terminate;
 end;

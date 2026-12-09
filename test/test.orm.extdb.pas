@@ -89,6 +89,8 @@ type
     procedure NextIDSelectMaxFailure;
     /// SharedTransaction() when the actual Commit fails
     procedure SharedTransactionCommitFailure;
+    /// NewStatementPrepared() cache after a connection lost without Disconnect
+    procedure StatementCacheLostConnection;
     /// initialize needed RESTful client (and server) instances
     // - i.e. a RESTful direct access to an external DB
     procedure ExternalRecords;
@@ -206,6 +208,31 @@ type
     function NewConnection: TSqlDBConnection; override;
   end;
 
+  // a connection which can be "lost" without any Disconnect, as e.g. when
+  // TSqlDBZeosConnection is closed by the driver after "server has gone away",
+  // and counting its statements to detect any reuse from the cache
+  TSqlDBSQLite3ConnectionLost = class(TSqlDBSQLite3Connection)
+  protected
+    procedure CacheChanged(Sender: TObject);
+  public
+    Lost: boolean;
+    Created, Destroyed, PublishedRefCount: integer;
+    procedure WatchCachePublication;
+    function IsConnected: boolean; override;
+    function NewStatement: TSqlDBStatement; override;
+  end;
+
+  TSqlDBSQLite3StatementCounted = class(TSqlDBSQLite3Statement)
+  public
+    Num: integer; // 1,2,3... in creation order
+    destructor Destroy; override;
+  end;
+
+  TSqlDBSQLite3ConnectionPropertiesLost = class(TSqlDBSQLite3ConnectionProperties)
+  public
+    function NewConnection: TSqlDBConnection; override;
+  end;
+
   // a regular EngineUpdate() run from its own thread
   TBatchOtherThreadUpdate = class(TThread)
   protected
@@ -238,6 +265,47 @@ end;
 function TSqlDBSQLite3ConnectionPropertiesNoStatement.NewConnection: TSqlDBConnection;
 begin
   result := TSqlDBSQLite3ConnectionNoStatement.Create(self);
+end;
+
+procedure TSqlDBSQLite3ConnectionLost.WatchCachePublication;
+begin
+  PublishedRefCount := -1;
+  fCache.OnChange := CacheChanged;
+end;
+
+procedure TSqlDBSQLite3ConnectionLost.CacheChanged(Sender: TObject);
+var
+  cache: TRawUtf8List;
+begin
+  cache := TRawUtf8List(Sender);
+  if cache.Count <> 0 then
+    PublishedRefCount :=
+      TSqlDBStatement(cache.Objects[cache.Count - 1]).RefCount;
+end;
+
+function TSqlDBSQLite3ConnectionLost.IsConnected: boolean;
+begin
+  result := not Lost and
+            inherited IsConnected;
+end;
+
+function TSqlDBSQLite3ConnectionLost.NewStatement: TSqlDBStatement;
+begin
+  Lost := false; // as TSqlDBZeosConnection.NewStatement reconnects
+  inc(Created);
+  result := TSqlDBSQLite3StatementCounted.Create(self);
+  TSqlDBSQLite3StatementCounted(result).Num := Created;
+end;
+
+destructor TSqlDBSQLite3StatementCounted.Destroy;
+begin
+  inc(TSqlDBSQLite3ConnectionLost(Connection).Destroyed);
+  inherited Destroy;
+end;
+
+function TSqlDBSQLite3ConnectionPropertiesLost.NewConnection: TSqlDBConnection;
+begin
+  result := TSqlDBSQLite3ConnectionLost.Create(self);
 end;
 
 
@@ -882,6 +950,39 @@ var
   i, n: integer;
   ids: array[0..3] of TID;
   res: TIDDynArray;
+
+  procedure TestReconnect;
+  const
+    SQL = 'select 1 from rdb$database';
+  var
+    conn: TSqlDBZeosConnection;
+    st: ISqlDBStatement;
+    direct: boolean;
+  begin
+    conn := Props.ThreadSafeConnection as TSqlDBZeosConnection;
+    conn.ClearStatementCache;
+    for direct := false to true do
+    begin
+      st := conn.NewStatementPrepared(SQL, true, true);
+      Check(scOnClient in st.Instance.Cache, 'Zeos cached');
+      conn.Database.Close; // driver closes without mORMot Disconnect
+      Check(not conn.Connected, 'Zeos driver closed');
+      if direct then
+        conn.Connect
+      else
+        with conn.NewStatement do
+          Free;
+      Check(conn.Connected, 'Zeos reconnected');
+      Check(not (scOnClient in st.Instance.Cache), 'Zeos stale cache cleared');
+      st := nil; // old statement may no longer be executable
+      st := conn.NewStatementPrepared(SQL, true, true);
+      st.ExecutePrepared;
+      Check(st.Step, 'Zeos fresh statement');
+      CheckEqual(st.ColumnInt(0), 1, 'Zeos fresh value');
+      st := nil;
+    end;
+  end;
+
 begin
   if not FileExists(FIREBIRDEMBEDDEDDLL) then
     exit;
@@ -966,6 +1067,7 @@ begin
             Client.Free;
             Http.Free;
           end;
+          TestReconnect; // no more concurrent HTTP requests
         finally
           Server.Free;
         end;
@@ -1401,6 +1503,72 @@ begin
   finally
     props.Free;
     DeleteFile('sharedtx.db3');
+  end;
+end;
+
+procedure TTestExternalDatabase.StatementCacheLostConnection;
+var
+  props: TSqlDBSQLite3ConnectionProperties;
+  conn: TSqlDBSQLite3ConnectionLost;
+  held: ISqlDBStatement;
+  reconnect: boolean;
+
+  function Run(const sql: RawUtf8; value: integer): integer; // returns Num
+  var
+    st: ISqlDBStatement;
+  begin
+    st := conn.NewStatementPrepared(sql, true, true);
+    st.Bind(1, value);
+    st.ExecutePrepared;
+    Check(st.Step, 'step');
+    CheckEqual(st.ColumnInt(0), value, sql);
+    result := TSqlDBSQLite3StatementCounted(st.Instance).Num;
+  end;
+
+begin
+  // when the connection was lost without any Disconnect (e.g. Zeos closes
+  // it on "server has gone away"), the cached statements were reused once
+  // NewStatement reconnected this instance: with Zeos, their parameters
+  // positions were cleared, so "select ?" was executed as "5select ?"
+  props := TSqlDBSQLite3ConnectionPropertiesLost.Create(
+    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+  try
+    for reconnect := false to true do
+    begin
+      props.ReconnectAfterConnectionError := reconnect;
+      conn := props.NewConnection as TSqlDBSQLite3ConnectionLost;
+      try
+        conn.Connect;
+        CheckEqual(Run('select ?', 1), 1, 'prepared');
+        CheckEqual(Run('select ?', 2), 1, 'cached');
+        conn.Lost := true;
+        CheckEqual(Run('select ?', 3), 2, 'not reused after lost');
+        CheckEqual(conn.Destroyed, 1, 'lost statement released');
+        CheckEqual(Run('select ?', 4), 2, 'new statement cached');
+        // a statement still in use when the connection is lost
+        held := conn.NewStatementPrepared('select ?+1', true, true);
+        CheckEqual(conn.Created, 3, 'held');
+        conn.Lost := true;
+        CheckEqual(Run('select ?', 5), 4, 'not reused after lost 2');
+        CheckEqual(conn.Destroyed, 2, 'held not released');
+        held.Bind(1, 10);
+        held.ExecutePrepared;
+        Check(held.Step, 'held step');
+        CheckEqual(held.ColumnInt(0), 11, 'held value');
+        held := nil;
+        CheckEqual(conn.Destroyed, 3, 'held released by its owner');
+        // AddObject() notifies before the cache acquires its own reference:
+        // the caller must already hold one to prevent concurrent reuse/free.
+        conn.WatchCachePublication;
+        CheckEqual(Run('select ?*1', 6), 5, 'published');
+        Check(conn.PublishedRefCount > 0, 'caller reference before publication');
+      finally
+        held := nil;
+        conn.Free;
+      end;
+    end;
+  finally
+    props.Free;
   end;
 end;
 

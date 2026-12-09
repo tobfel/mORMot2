@@ -159,6 +159,7 @@ const
 // name space content node which will nest the generated XML data (e.g.
 // '<contents xmlns="http://www.w3.org/2001/XMLSchema-instance">') - the
 // corresponding ending token will be appended after (e.g. '</contents>')
+// - returns empty content on conversion failure (e.g. excessive nesting)
 // - WARNING: the JSON buffer is decoded in-place, so P^ WILL BE modified
 procedure JsonBufferToXml(P: PUtf8Char; const Header, NameSpace: RawUtf8;
   out result: RawUtf8; Options: TJsonToXmlOptions = []);
@@ -172,6 +173,7 @@ procedure JsonBufferToXml(P: PUtf8Char; const Header, NameSpace: RawUtf8;
 // e.g. '<content>'
 // - set [jxoAttribute, jxoText] options to write '@name' and '#text' fields as
 // attributes and text content, i.e. to reverse the XmlToVariant() conventions
+// - returns empty content on conversion failure (e.g. excessive nesting)
 function JsonToXml(const Json: RawUtf8; const Header: RawUtf8 = XMLUTF8_HEADER;
   const NameSpace: RawUtf8 = ''; Options: TJsonToXmlOptions = []): RawUtf8;
 
@@ -185,7 +187,7 @@ procedure AddXmlEscape(W: TTextWriter; Text: PUtf8Char);
 
 /// append a JSON value, array or document as simple XML content
 // - as called by JsonBufferToXml() and JsonToXml() wrappers
-// - this method is called recursively to handle all kind of JSON values
+// - recursive conversion is limited to 501 nested JSON containers
 // - if jxoAttribute/jxoText are set, follows the XmlToVariant() conventions:
 // a '@name' field with a scalar value is written as a XML attribute of its
 // enclosing element, and a '#text' field as the element text content - note
@@ -197,10 +199,11 @@ procedure AddXmlEscape(W: TTextWriter; Text: PUtf8Char);
 // false as soon as this level does write some content - so that a still set
 // Pending^ means that jxoSelfClosed may emit '/>' instead of '></name>'
 // - returns the end of the current JSON converted level, or nil if the
-// supplied content was not valid JSON
+// supplied content was invalid or exceeded the recursion limit; the writer
+// may already contain partial XML in this case
 function AddJsonToXml(W: TTextWriter; Json: PUtf8Char; ArrayName: PUtf8Char = nil;
   EndOfObject: PUtf8Char = nil; Options: TJsonToXmlOptions = [];
-  Pending: PBoolean = nil): PUtf8Char;
+  Pending: PBoolean = nil; Depth: integer = 0): PUtf8Char;
 
 /// unescape some XML text into a TTextWriter instance
 // - decode the five XML predefined entities and numeric character references,
@@ -1348,7 +1351,9 @@ type
     /// just a wrapper around ExtractFilePath(FileName);
     function FolderName: TFileName;
     /// persist the settings as a JSON file, named from LoadFromFile() parameter
-    // - will use the INI format if it was used at loading, or fsoWriteIni is set
+    // - will use the INI format if it was used at loading, or fsoWriteIni is
+    // set; with a non-empty section name, only serialized sections are updated
+    // - standalone comments and unknown keys are kept in simple INI sections
     // - will use the YAML format if it was used at loading, or fsoWriteYaml is set
     // - return TRUE if file has been modified, FALSE if was not needed or failed
     function SaveIfNeeded: boolean; virtual;
@@ -1728,7 +1733,8 @@ begin
   HtmlEscapeString(text, result, fmt);
 end;
 
-procedure HtmlEscapeString(const text: string; var result: RawUtf8; fmt: TTextWriterHtmlFormat);
+procedure HtmlEscapeString(const text: string; var result: RawUtf8;
+  fmt: TTextWriterHtmlFormat);
 var
   temp: TTextWriterStackBuffer;
   W: TTextWriter;
@@ -1779,31 +1785,25 @@ function EntityToUcs4(entity: PUtf8Char; len: byte): Ucs4CodePoint;
 var
   by4: cardinal;
   ndx: PtrInt;
-label
-  ok;
 begin
+  result := 0;
   case len of
     2:
       begin
         case cardinal(PWord(entity)^) of
           ord('l') + ord('t') shl 8:
-            ndx := ord('<');
+            result := ord('<');
           ord('g') + ord('t') shl 8:
-            ndx := ord('>');
-        else
-          ndx := 0;
+            result := ord('>');
         end;
-        goto ok;
+        exit;
       end;
     3:
       by4 := PCardinal(entity)^ and $ffffff;
     4 .. 6:
       by4 := PCardinal(entity)^;
   else
-    begin
-      ndx := 0;
-      goto ok;
-    end;
+    exit;
   end;
   ndx := IntegerScanIndex(@HTML_UNESCAPE, length(HTML_UNESCAPE), by4) + 1;
   if ndx >= 35 then // adjust 'frac' as frac14', 'frac12' or 'frac34'
@@ -1818,14 +1818,14 @@ begin
         ord('3') + ord('4') shl 8:
           inc(ndx, 2);
       else
-        ndx := 0;
+        exit;
       end;
   if ndx <> 0 then
     if ndx <= high(HTML_UNESCAPED) then
       ndx := HTML_UNESCAPED[ndx] // non linear entities
      else
        inc(ndx, $00a0 - 7); // &nbsp; = U+00A0, &iexcl; = U+00A1, ...
-ok:result := ndx;
+  result := ndx;
 end;
 
 function NumCharToUcs4(entity: PUtf8Char; len: PtrUInt): Ucs4CodePoint;
@@ -2019,8 +2019,11 @@ begin
   until Text^ = #0;
 end;
 
+const
+  JSONTOXML_MAXDEPTH = 501; // as TJsonParser.Stack[0..500]
+
 function AddJsonToXml(W: TTextWriter; Json, ArrayName, EndOfObject: PUtf8Char;
-  Options: TJsonToXmlOptions; Pending: PBoolean): PUtf8Char;
+  Options: TJsonToXmlOptions; Pending: PBoolean; Depth: integer): PUtf8Char;
 var
   Name: PUtf8Char;
   n, c: cardinal;
@@ -2039,6 +2042,7 @@ begin
   result := nil;
   if Json = nil then
     exit;
+  inc(Depth); // for nested AddJsonToXml() calls
   pend := (Pending <> nil) and
           Pending^;
   Json := GotoNextNotSpace(Json);
@@ -2047,6 +2051,8 @@ begin
   case Json^ of
   '[':
     begin
+      if Depth > JSONTOXML_MAXDEPTH then
+        exit; // too many open containers (a scalar at this depth is fine)
       ClosePending;
       Json := IgnoreAndGotoNextNotSpace(Json);
       if Json^ = ']' then
@@ -2062,7 +2068,7 @@ begin
             AddXmlEscape(W, ArrayName);
           // no '>' here: the item may start with some '@name' attributes
           sub := true;
-          Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub);
+          Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub, Depth);
           if Json = nil then
             exit;
           if sub then
@@ -2082,6 +2088,8 @@ begin
     end;
   '{':
     begin
+      if Depth > JSONTOXML_MAXDEPTH then
+        exit; // too many open containers (a scalar at this depth is fine)
       Json := IgnoreAndGotoNextNotSpace(Json);
       if Json^ = '}' then
         Json := GotoNextNotSpace(Json + 1)
@@ -2102,13 +2110,17 @@ begin
               AddXmlEscape(W, Name + 1); // trim the '@' prefix
               W.AddDirect('=', '"');
               // AddXmlEscape() below escapes " as &quot; as expected
-              Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options);
+              Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, nil, Depth);
               if Json = nil then
                 exit;
               W.AddDirect('"');
             end
             else // after some content, or not a scalar: no valid attribute
+            begin
               Json := GotoNextJsonItem(Json, info.EndOfObject); // just ignore
+              if Json = nil then
+                exit;
+            end;
           end
           else if (Name^ = '#') and
                   (jxoText in Options) and
@@ -2118,7 +2130,7 @@ begin
             if Json^ in ['{', '['] then
               ClosePending; // not a scalar: no short form for this element
             sub := pend;
-            Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub);
+            Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub, Depth);
             if Json = nil then
               exit;
             if pend and
@@ -2133,7 +2145,7 @@ begin
             ClosePending;
             if Json^ = '[' then // arrays are written as list of items, without root
             begin
-              Json := AddJsonToXml(W, Json, Name, @info.EndOfObject, Options);
+              Json := AddJsonToXml(W, Json, Name, @info.EndOfObject, Options, nil, Depth);
               if Json = nil then
                 exit;
             end
@@ -2143,7 +2155,7 @@ begin
               AddXmlEscape(W, Name);
               // no '>' here: the value may start with some '@name' attributes
               sub := true;
-              Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub);
+              Json := AddJsonToXml(W, Json, nil, @info.EndOfObject, Options, @sub, Depth);
               if Json = nil then
                 exit;
               if sub then
@@ -2267,7 +2279,11 @@ begin
     try
       W.AddString(Header);
       W.AddString(NameSpace);
-      AddJsonToXml(W, P, nil, nil, Options);
+      if AddJsonToXml(W, P, nil, nil, Options, nil, 0) = nil then
+      begin
+        result := ''; // don't return partially generated XML
+        exit;
+      end;
       AddXmlNameSpaceEnd(W, NameSpace);
       W.SetText(result);
     finally
@@ -2847,6 +2863,29 @@ begin
               begin
                 // </name> end tag
                 inc(p);
+                if Depth <> 0 then
+                begin
+                  Name.Len := fStackLen[Depth - 1]; // retrieve once
+                  if (e - p > Name.Len) and
+                     CompareMemSmall(fBegin + fStackPos[Depth - 1], p, Name.Len) then
+                  begin
+                    // most end tags close the current element: no ParseName()
+                    Name.Text := p;
+                    inc(p, Name.Len);
+                    while (p < e) and
+                          (p^ <= ' ') do
+                      inc(p);
+                    if (p < e) and
+                       (p^ = '>') then
+                    begin
+                      inc(p);
+                      dec(Depth);
+                      Kind := xtElementEnd;
+                      break;
+                    end;
+                    p := Name.Text; // the regular path below will set LastError
+                  end;
+                end;
                 p := ParseName(p, e);
                 if Name.Len <> 0 then
                   if (p < e) and
@@ -3013,9 +3052,9 @@ begin
           while (p < e) and
                 (p^ <= ' ') do
             inc(p);
-          if (p < e) and
+          if (p = e) or
              (p^ = '<') then
-            continue; // ignore any pure-whitespace text
+            continue; // ignore any pure-whitespace text, also at the end
           p := fToken;
         end;
         Value.Buffer := p;
@@ -7670,12 +7709,13 @@ begin
       source := p;
       if sourceend <> nil then
       begin
-        repeat
+        while not (p^ in [#0, '[']) do
+        begin
           while tcNot01013 in charset[p^] do
             inc(p);
           while tc1013 in charset[p^] do
             inc(p);
-        until p^ in [#0, '['];
+        end;
         sourceend^ := p;
       end;
       exit;
@@ -7770,7 +7810,7 @@ begin // expects UpperName as 'NAME=' and P^ at the beginning of section content
             begin
               if u^ <> '=' then
                 break;
-              if PBeg^ <> ' ' then
+              if not (PBeg^ in [#9, ' ']) then
                 if PBeg^ = ':' then // allow ':' within INI (as WinAPI)
                   goto fnd
                 else
@@ -8056,37 +8096,58 @@ end;
 
 procedure UpdateIniEntry(var Content: RawUtf8; const Section, Name, Value: RawUtf8);
 var
-  P: PUtf8Char;
+  P, PEnd, old: PUtf8Char;
   SectionFound: boolean;
   i, len: PtrInt;
   V: RawUtf8;
   up: TByteToAnsiChar;
 begin
-  Join([Value, EOL], V);
   P := pointer(Content);
+  PEnd := nil;
   // 1. find Section, and try update within it
   if Section = '' then
     SectionFound := true // find the Name= entry before any [Section]
   else
   begin
     PWord(UpperCopy255(@up, Section))^ := ord(']');
-    SectionFound := FindSectionFirstLine(P, @up);
+    SectionFound := FindSectionFirstLine(P, @up, @PEnd);
   end;
-  len := length(Name);
-  PWord(UpperCopy255Buf(@up, pointer(Name), len))^ := ord('=');
-  inc(len);
-  if SectionFound and
-     UpdateNameValueInternal(Content, Value, V, P, @up, len) then
+  PWord(UpperCopy255(@up, Name))^ := ord('=');
+  if SectionFound then
+  begin
+    len := FindIniNameValueP(P, nil, @up, old);
+    if old <> nil then
+    begin
+      FastSetString(V, old, len);
+      if V <> Trim(Value) then
+      begin
+        i := old - pointer(Content) + 1;
+        delete(Content, i, len);
+        insert(Value, Content, i); // keep existing separator and line ending
+      end;
       exit;
+    end;
+    if Section <> '' then
+      P := PEnd
+    else
+      while (P <> nil) and
+            (P^ <> '[') do
+        P := GotoNextLine(P);
+  end;
   // 2. section or Name= entry not found: add Name=Value
-  V := Join([Name, '=', V]);
+  V := Join([Name, '=', Value, EOL]);
   if not SectionFound then
     // create not existing [Section]
     V := Join(['[', Section, (']' + EOL), V]);
   // insert Name=Value at P^ (end of file or end of [Section])
-  if P = nil then
-    // insert at end of file
-    Append(Content, V)
+  if (P = nil) or
+     (P^ = #0) then
+  begin
+    if (Content <> '') and
+       not (Content[length(Content)] in [#10, #13]) then
+      Append(Content, #10);
+    Append(Content, V);
+  end
   else
   begin
     // insert at end of [Section]
@@ -8109,7 +8170,7 @@ var
   ct: PUtf8Char;
   len: PtrInt;
 begin
-  ct := FindNameValuePointer(Headers, HEADER_CONTENT_TYPE_UPPER, len);
+  ct := FindNameValuePointer(Headers, HEADER_CONTENT_TYPE_NAME_UPPER, len);
   result := (ct <> nil) and
             IsContentTypeCompressible(ct, len, {onlytext=}true);
 end;
@@ -8121,8 +8182,18 @@ const
     nil);
 
 function IsHttpHeadersTextWebSocketUpgrade(headers: PUtf8Char): boolean;
+var
+  p: PUtf8Char;
 begin
-  result := ExistsIniNameValue(pointer(headers), 'CONNECTION: ', @WS_UPGRADE);
+  result := false;
+  p := FindNameValue(headers, 'CONNECTION:');
+  if p = nil then
+    exit;
+  p := GotoNextNotSpaceSameLine(p);
+  result := IdemPPChar(p, @WS_UPGRADE) >= 0;
+  if not result and
+     IdemPChar(p, 'KEEP-ALIVE,') then
+    result := IdemPChar(GotoNextNotSpaceSameLine(p + 11), 'UPGRADE');
 end;
 
 function IniToObject(const Ini: RawUtf8; Instance: TObject;
@@ -8332,13 +8403,15 @@ begin
   U := TrimChar(U, [#13]); // normalize #13#10 into #10 as ObjectToIni()
 end;
 
-function ObjectToIni(const Instance: TObject; const SectionName: RawUtf8;
-  Options: TTextWriterWriteObjectOptions; Level: integer; Features: TIniFeatures): RawUtf8;
+function ObjectToIniInternal(const Instance: TObject; const SectionName: RawUtf8;
+  Options: TTextWriterWriteObjectOptions; Level: integer; Features: TIniFeatures;
+  MergeSections: PRawUtf8DynArray): RawUtf8;
 var
   W: TTextWriter;
   tmp: TTextWriterStackBuffer; // 8KB work buffer on stack
   nested: TRawUtf8DynArray;
   nestedcount, i: integer;
+  merge: boolean;
 
   procedure WriteClassInMainSection(obj: TObject; feat: TIniFeatures;
     const prefix: RawUtf8);
@@ -8382,7 +8455,9 @@ var
                     (prefix = '')) or
                    (ifClassSection in feat) then // priority over ifClassValue
                 begin
-                  s := ObjectToIni(o, FullSectionName, Options, Level + 1, feat);
+                  merge := false; // old inline fields may shadow the nested section
+                  s := ObjectToIniInternal(o, FullSectionName, Options, Level + 1,
+                    feat, MergeSections);
                   if s <> '' then
                     AddRawUtf8(nested, nestedcount, s);
                 end
@@ -8413,9 +8488,12 @@ var
             begin
               p^.Prop^.GetAsString(obj, s); // strings or array of RawUtf8
               if TrimAndIsMultiLine(s) then
+              begin
+                merge := false; // remove any old inline value
                 // store multi-line text values in their own section
                 AddRawUtf8(nested, nestedcount,
-                  FormatUtf8('[%]'#10'%'#10#10, [FullSectionName, s]))
+                  FormatUtf8('[%]'#10'%'#10#10, [FullSectionName, s]));
+              end
               else
               begin
                 WriteNameEqual;
@@ -8427,6 +8505,7 @@ var
                     (ifArraySection in feat) and
                     (p^.OffsetGet >= 0) then
             begin
+              merge := false; // remove any old inline array value
               arr := PPointer(PAnsiChar(obj) + p^.OffsetGet)^;
               if arr <> nil then
                 for a := 0 to PDALen(PAnsiChar(arr) - _DALEN)^ + (_DAOFF - 1) do
@@ -8434,9 +8513,9 @@ var
                   s := SectionName;  // e.g. [section.propnam#0]
                   if s <> '' then
                     Append(s, '.');
-                  s := ObjectToIni(arr^, Make([s, p.Name, '#', a]),
+                  s := ObjectToIniInternal(arr^, Make([s, p.Name, '#', a]),
                     Options - [woHumanReadableEnumSetAsComment],
-                    Level + 1, feat - [ifClassSection] + [ifClassValue]);
+                    Level + 1, feat - [ifClassSection] + [ifClassValue], MergeSections);
                   if s <> '' then
                     AddRawUtf8(nested, nestedcount, s);
                   inc(arr);
@@ -8460,12 +8539,17 @@ begin
   if Instance = nil then
     exit;
   nestedcount := 0;
+  merge := true;
   W := DefaultJsonWriter.CreateOwnedStream(tmp);
   try
     W.CustomOptions := [twoTrimLeftEnumSets];
     if SectionName <> '' then
       W.Add('[%]'#10, [SectionName]);
     WriteClassInMainSection(Instance, Features, '');
+    if merge and
+       (MergeSections <> nil) and
+       (SectionName <> '') then
+      AddRawUtf8(MergeSections^, SectionName);
     W.Add(#10);
     for i := 0 to nestedcount - 1 do
       W.AddString(nested[i]); // eventually write other sections
@@ -8473,6 +8557,12 @@ begin
   finally
     W.Free;
   end;
+end;
+
+function ObjectToIni(const Instance: TObject; const SectionName: RawUtf8;
+  Options: TTextWriterWriteObjectOptions; Level: integer; Features: TIniFeatures): RawUtf8;
+begin
+  result := ObjectToIniInternal(Instance, SectionName, Options, Level, Features, nil);
 end;
 
 
@@ -8546,16 +8636,23 @@ function TSynJsonFileSettings.LoadFromFile(const aFileName: TFileName;
   const aSectionName: RawUtf8): boolean;
 var
   text: RawUtf8;
+  ext: integer;
 begin
   fCurrentContent := ''; // ignore file neither valid JSON nor INI/YAML
   fCurrentHash := 0;
   fFileName := aFileName;
+  ext := SameExt(aFileName,
+    ['yaml', 'yml', 'ini', 'json', 'jsonc', 'json5', 'hjson'], true);
+  if ext = 2 then
+  begin
+    fSectionName := aSectionName;
+    include(fSettingsOptions, fsoWriteIni);
+  end;
   text := RawUtf8FromFile(aFileName); // may detect BOM
   if text = '' then
     result := false
   else
-    case SameExt(aFileName,
-        ['yaml', 'yml', 'ini', 'json', 'jsonc', 'json5', 'hjson'], true) of
+    case ext of
       0, 1:
         result := LoadFromYamlText(text);
       2:
@@ -8575,9 +8672,29 @@ begin
     result := ExtractFilePath(fFileName);
 end;
 
+// Values is a section body generated by ObjectToIni(), without its [header]
+procedure MergeIniEntries(var Content: RawUtf8; const Section, Values: RawUtf8);
+var
+  p: PUtf8Char;
+  line: RawUtf8;
+  i: PtrInt;
+begin
+  p := pointer(Values);
+  while p <> nil do
+  begin // slow naive code, but updating INI settings is not performance sensitive
+    line := GetNextLine(p, p);
+    i := PosExChar('=', line);
+    if i > 1 then
+      UpdateIniEntry(Content, Section, copy(line, 1, i - 1),
+        copy(line, i + 1, MaxInt));
+  end;
+end;
+
 function TSynJsonFileSettings.SaveIfNeeded: boolean;
 var
-  saved: RawUtf8;
+  saved, current, merged, line, section, values: RawUtf8;
+  mergeSections: TRawUtf8DynArray;
+  p: PUtf8Char;
   opt: TTextWriterWriteObjectOptions;
 begin
   result := false;
@@ -8589,7 +8706,7 @@ begin
   if fSettingsOptions * [fsoNoEnumsComment, fsoWriteYaml, fsoWriteIni] <> [] then
     exclude(opt, woHumanReadableEnumSetAsComment);
   if fsoWriteIni in fSettingsOptions then
-    saved := ObjectToIni(self, fSectionName, opt, 0, fIniOptions)
+    saved := ObjectToIniInternal(self, fSectionName, opt, 0, fIniOptions, @mergeSections)
   else
   begin
     saved := ObjectToJson(self, opt);
@@ -8598,7 +8715,43 @@ begin
     else if fsoWriteHjson in fSettingsOptions then
       saved := JsonReformat(saved, jsonH); // very human friendly
   end;
-  if saved = fCurrentContent then
+  if (fsoWriteIni in fSettingsOptions) and
+     (fSectionName <> '') then
+  begin
+    current := RawUtf8FromFile(fFileName);
+    if current <> '' then
+    begin
+      merged := current;
+      p := pointer(saved);
+      while p <> nil do
+      begin
+        line := GetNextLine(p, p);
+        if (length(line) > 2) and
+           (line[1] = '[') and
+           (line[length(line)] = ']') then
+        begin
+          section := copy(line, 2, length(line) - 2);
+          values := GetSectionContent(saved, section);
+          if (FindRawUtf8(mergeSections, section, {CaseSensitive=}false) >= 0) and
+             (GetSectionContent(merged, section) <> '') then
+            MergeIniEntries(merged, section, values)
+          else
+          begin
+            if (merged <> '') and
+               not (merged[length(merged)] in [#10, #13]) then
+              Append(merged, #10);
+            ReplaceSection(merged, section, values);
+          end;
+        end;
+      end;
+      saved := merged;
+    end
+    else if FileSize(fFileName) > 0 then
+      exit; // do not overwrite a non-empty file on read error
+    if saved = current then
+      exit;
+  end
+  else if saved = fCurrentContent then
     exit; // don't rewrite the same content on disk
   result := FileFromString(saved, fFileName);
   if not result then
@@ -9052,6 +9205,16 @@ begin
   end;
 end;
 
+function IsTemplateLineComment(P: PUtf8Char): boolean;
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  result := ((P^ = '#') or
+             ((P^ = '/') and
+              (P[1] = '/'))) and
+            ((P[-1] <= ' ') or
+             (P[-1] in ['{', '[', ',']));
+end;
+
 function GotoTemplateEnding(P: PUtf8Char): PUtf8Char;
 var
   level: integer;
@@ -9075,6 +9238,13 @@ begin
         result := GotoEndOfJsonString(result);
       '''':
         result := GotoEndOfQuotedString(result);
+      '#',
+      '/':
+        if IsTemplateLineComment(result) then
+        begin
+          result := GotoNextLineSmall(result);
+          continue;
+        end;
     end;
     if result^ = #0 then
       exit; // unterminated quoted string
@@ -9086,22 +9256,34 @@ procedure TPreproc.DoRegister(m: TPreprocMarker; k, v, ve: PUtf8Char; kl: PtrInt
 var
   beg, val: PUtf8Char;
   vm: TPreprocMarker;
+  quote: AnsiChar;   // within a "string" or 'string' of a template
   l, vallen: PtrInt; // @vallen = PPtrInt
   comment: PShortString;
   tmp: TSynTempAdder;
 begin
   tmp.Init;
   tmp.AddDirect(AnsiChar(m)); // type: #0=template #1="string" #2=const/num
+  quote := #0;
   repeat
     beg := v;
     while (v < ve) and (v^ <> '$') do
-      if (m = pmTemplate) and
-         ((v^ = '#') or
-          (cardinal(PWord(v)^) = SLASH_16)) and
-         (v[-1] <= ' ') then
-        break
-      else
-        inc(v);
+    begin
+      if m = pmTemplate then
+        if quote <> #0 then
+        begin
+          if v^ = quote then
+            quote := #0
+          else if (v^ = '\') and
+                  (quote = '"') and
+                  (v + 1 < ve) then
+            inc(v); // ignore \" within "string" (not within 'string')
+        end
+        else if v^ in ['"', ''''] then
+          quote := v^
+        else if IsTemplateLineComment(v) then
+          break; // # comment or // comment
+      inc(v);
+    end;
     tmp.Add(beg, v - beg);
     if v >= ve then
       break;
@@ -9109,6 +9291,10 @@ begin
       if (m = pmTemplate) and
          WasIf(v) then // $if$ $endif$
         continue
+      else if (m = pmTemplate) and
+              (quote = #0) and
+              (v[1] = '"') then
+        inc(v) // $".." is an ordinary ".." string within a template
       else
       begin
         // $ident$ ${ident} $env:NAME$ ${env:NAME} ExpandTo() into tmp
@@ -9124,7 +9310,21 @@ begin
           end
           else
             vm := pmPlainString;
-          if (m = pmEscapedString) and
+          if (vm = pmTemplate) and
+             ((m = pmEscapedString) or
+              (quote <> #0)) then
+            continue; // same as ExpandTo(): no template inside a string
+          if quote = '''' then
+            for l := 0 to vallen - 1 do
+              if (val[l] = '''') or
+                 (val[l] < ' ') then
+              begin
+                tmp.Store.Done;
+                EPreprocException.RaiseU(
+                  'Use double quotes for this template string expansion');
+              end;
+          if ((m = pmEscapedString) or
+              (quote = '"')) and
              (vm = pmPlainString) then
             AdderJsonEscape(tmp, val, val + vallen)
           else
@@ -9138,11 +9338,8 @@ begin
       while (l <> 0) and
             (beg[l - 1] = ' ') do
         dec(l); // trim right
-      if l > 0 then
-      begin
-        dec(tmp.Store.added, v - beg - l);
-        tmp.AddDirect(#10);
-      end;
+      dec(tmp.Store.added, v - beg - l);
+      tmp.AddDirect(#10); // preserve separator even just after a substitution
       v := GotoNextLineSmall(v);
     end;
   until v >= ve;

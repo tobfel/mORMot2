@@ -671,21 +671,35 @@ procedure THttpApiServerRequest.SendError(StatusCode: cardinal;
 var
   flags: cardinal;
   hdr: PHTTP_KNOWN_HEADER;
+  reason: PRawUtf8;
 begin
   try
-    FormatUtf8('<!DOCTYPE html><html><body style="font-family:verdana;">' +
-      '<h1>Server Error %: %</h1><p>',
-      [StatusCode, resp.SetStatus(StatusCode)^], outmsg);
     if E <> nil then
       if E.InheritsFrom(EHttpApiServer) and // ensure still connected
          (EHttpApiServer(E).LastApiError = HTTPAPI_ERROR_NONEXISTENTCONNECTION) then
         exit // nothing to send back on a broken connection
       else
-        FormatShort('% raised', [E], tmp) // don't include E.Message in the HTML
+        api.ExceptionErrorText(E, fErrorMessage)
     else
-      HtmlEscapeShortVar(ErrorMsg, tmp);
-    Append(outmsg, [tmp, '</p><p><small>' + XPOWEREDVALUE]);
-    resp.SetContent(datachunkmem, outmsg, HTML_CONTENT_TYPE);
+      Utf8ToStringVar(ErrorMsg, fErrorMessage);
+    reason := resp.SetStatus(StatusCode);
+    if hsoTextError in api.fOptions then
+    begin
+      if fErrorMessage = '' then
+        Make([StatusCode, ' ', reason^], outmsg)
+      else
+        Make([StatusCode, ' ', reason^, ': ', fErrorMessage], outmsg);
+      fOutContentType := TEXT_CONTENT_TYPE;
+    end
+    else
+    begin
+      HtmlEscapeString(fErrorMessage, fOutContentType, hfAnyWhere); // safety
+      FormatUtf8('<!DOCTYPE html><html><body style="font-family:verdana;">' +
+        '<h1>Server Error %: %</h1><p>%</p><p><small>%</small></p></body></html>',
+        [StatusCode, reason^, fOutContentType, XPOWEREDVALUE], outmsg);
+      fOutContentType := HTML_CONTENT_TYPE;
+    end;
+    resp.SetContent(datachunkmem, outmsg, fOutContentType);
     flags := 0;
     if Disconnect then
     begin
@@ -730,7 +744,10 @@ begin
     filehandle := FileOpen(fn, fmOpenReadShared);
     if not ValidHandle(filehandle)  then
     begin
-      SetErrorText(errmsg); // text message from OS
+      if hsoDebugError in api.fOptions then
+        SetErrorText(errmsg) // text message from OS
+      else
+        errmsg := '';
       SendError(HTTP_NOTFOUND, errmsg);
       exit;
     end;
@@ -823,7 +840,7 @@ var
   hdr: PHTTP_KNOWN_HEADER;
   bufread, V: PUtf8Char;
   i, incontlenread: PtrInt;
-  incontlen, remain: Qword;
+  max, incontlen, remain: Qword;
   started, elapsed: Int64;
 begin
   // parse method and main headers as ctxt.Prepare() does
@@ -879,12 +896,17 @@ begin
             fAuthenticationStatus := hraFailed;
         end;
   // abort request if > MaximumAllowedContentLength or OnBeforeBody
+  if (api.fMaximumAllowedContentLength <= 0) or
+     (api.fMaximumAllowedContentLength > MaxHttpInMemSize) then
+    max := MaxHttpInMemSize
+  else
+    max := api.fMaximumAllowedContentLength;
   hdr := @req^.headers.KnownHeaders[reqContentLength];
   V := pointer(hdr^.pRawValue);
   SetQWord(V, V + hdr^.RawValueLength, incontlen);
   if (incontlen > 0) and
-     (api.fMaximumAllowedContentLength > 0) and
-     (incontlen > QWord(api.fMaximumAllowedContentLength)) then
+     (max > 0) and
+     (incontlen > max) then
   begin
     SendError(HTTP_PAYLOADTOOLARGE, 'Rejected', {disconnect=}true);
     exit;
@@ -911,10 +933,10 @@ begin
     end;
   end;
   // retrieve body
+  errmsg := ''; // recycled request may contain a previous API error
   incontlenread := 0; // actual number of entity-body bytes received
   if (HTTP_REQUEST_FLAG_MORE_ENTITY_BODY_EXISTS and req^.flags) <> 0 then
   begin
-    errmsg := '';
     FromReq(incontenc, reqContentEncoding);
     bodyknown := (incontlen <> 0) and // transfer-encoding has precedence
       (req^.headers.KnownHeaders[reqTransferEncoding].RawValueLength = 0);
@@ -965,8 +987,8 @@ begin
         if remain < chunk then
           chunk := remain; // avoid buffer overflow
       end
-      else if (api.fMaximumAllowedContentLength > 0) and
-              (incontlenread > api.fMaximumAllowedContentLength) then
+      else if (max > 0) and
+              (incontlenread > max) then
         err := HTTP_PAYLOADTOOLARGE
       else if fInContent = '' then // initial maybe-single chunk
         FastSetRawByteString(fInContent, bufread, bytesread)
@@ -980,15 +1002,27 @@ begin
     until err <> NO_ERROR;
     if err <> NO_ERROR then
     begin
+      if not (hsoDebugError in api.fOptions) then
+        errmsg := '';
       SendError(err, errmsg, {disconnect=}true);
       exit;
     end;
-    if (incontenc <> '') and // optionally uncompress input body
-       (api.fCompressList.UncompressContent(incontenc, fInContent) = nil) and
-       (api.fCompressList.CompressIndex(incontenc) >= 0) then
+    if incontenc <> '' then // optionally uncompress input body
     begin
-      SendError(HTTP_BADREQUEST, incontenc); // keep the connection
-      exit;
+      i := api.fCompressList.CompressIndex(incontenc);
+      if i >= 0 then
+      try // Func() may raise exception
+        api.fCompressList.Algo[i].Func(fInContent, {compress=}false, max);
+      except
+        on E: Exception do
+        begin
+          if PClass(E)^ = ESizeOverflow then // by Func() contract
+            SendError(HTTP_PAYLOADTOOLARGE, '', {disconnect=}true)
+          else
+            SendError(HTTP_BADREQUEST, '', {disconnect=}true, E);
+          exit;
+        end;
+      end;
     end;
   end;
   exclude(fInternalFlags, ifRespSent);

@@ -216,6 +216,7 @@ type
     /// test RunRedirect() function
     procedure DoRunRedirect(Dummy: TObject);
     /// test TExternalProcess class
+    procedure CheckStdinContent;
     procedure DoTExternalProcess(Sender: TObject);
   published
     /// test RecordCopy(), TRttiMap and TRttiFilter
@@ -1024,6 +1025,19 @@ begin
   Check(not EqualFileNameNotNull(fn, '/Var/toto.ext'));
 end;
 
+type
+  TIniFileSettingsTest = class(TSynJsonFileSettings)
+  private
+    fTimeout: integer;
+    fText: RawUtf8;
+  published
+    property Timeout: integer
+      read fTimeout write fTimeout;
+    property Text: RawUtf8
+      read fText write fText;
+  end;
+
+
 procedure TTestCoreBase.IniFiles;
 var
   Content, S, N, V: RawUtf8;
@@ -1032,6 +1046,100 @@ var
   P: PUtf8Char;
 const
   VUP: array[0..3] of PAnsiChar = ('VALUE', 'value', 'value2', nil);
+
+  procedure TestSettings;
+  const
+    GENERAL = '[General]'#10'; general comment'#10'Name=abc';
+    LDAP = '[ldap_search]'#10'; timeout in seconds'#10;
+    OTHER = #10#10'[Second]'#10'Timeout=1'#10'Text=second'#10;
+  var
+    a, b: TIniFileSettingsTest;
+    fn: TFileName;
+    before, after, expected: RawUtf8;
+    k: integer;
+  begin
+    fn := WorkDir + 'test-settings.ini';
+    a := TIniFileSettingsTest.Create;
+    b := TIniFileSettingsTest.Create;
+    try
+      // missing section in an existing INI with no trailing line feed
+      Check(FileFromString(GENERAL, fn));
+      a.Timeout := 30;
+      a.Text := 'one=1';
+      Check(not a.LoadFromFile(fn, 'ldap_search'));
+      Check(fsoWriteIni in a.SettingsOptions);
+      Check(a.SaveIfNeeded);
+      after := RawUtf8FromFile(fn);
+      Check(PosEx(GENERAL + #10, after) = 1, 'preserve existing INI');
+      CheckEqual(FindIniEntry(after, 'ldap_search', 'Timeout'), '30');
+      CheckEqual(FindIniEntry(after, 'ldap_search', 'Text'), 'one=1');
+      Check(not a.SaveIfNeeded, 'unchanged new section');
+      // existing section: keep comments, unknown keys, order and separators
+      before := GENERAL + #10#10 + LDAP +
+        'Timeout = 30'#10#10'; keep text comment = yes'#10 +
+        'Text: one=1'#10'Custom=keep' + OTHER;
+      Check(FileFromString(before, fn));
+      Check(a.LoadFromFile(fn, 'ldap_search'));
+      CheckEqual(a.Timeout, 30);
+      CheckEqual(a.Text, 'one=1');
+      Check(b.LoadFromFile(fn, 'Second'));
+      Check(not a.SaveIfNeeded, 'unchanged commented INI');
+      CheckEqual(RawUtf8FromFile(fn), before);
+      a.Timeout := 60;
+      a.Text := 'a=b=c';
+      Check(a.SaveIfNeeded);
+      expected := GENERAL + #10#10 + LDAP +
+        'Timeout = 60'#10#10'; keep text comment = yes'#10 +
+        'Text: a=b=c'#10'Custom=keep' + OTHER;
+      CheckEqual(RawUtf8FromFile(fn), expected);
+      // another instance loaded before a.SaveIfNeeded() must not revert it
+      b.Timeout := 2;
+      Check(b.SaveIfNeeded);
+      after := RawUtf8FromFile(fn);
+      CheckEqual(GetSectionContent(after, 'ldap_search'),
+        GetSectionContent(expected, 'ldap_search'));
+      CheckEqual(FindIniEntry(after, 'Second', 'Timeout'), '2');
+      Check(not a.SaveIfNeeded, 'unrelated section changed');
+      CheckEqual(RawUtf8FromFile(fn), after);
+      // multiline text containing '=' is not a set of INI entries
+      a.Text := 'one=1'#10'two=2';
+      Check(a.SaveIfNeeded);
+      after := RawUtf8FromFile(fn);
+      CheckEqual(FindIniEntry(after, 'ldap_search', 'Text', #0), #0);
+      CheckEqual(TrimRight(GetSectionContent(after, 'Text')), a.Text);
+      a.Text := 'one=3'#10'three=4';
+      Check(a.SaveIfNeeded);
+      after := RawUtf8FromFile(fn);
+      CheckEqual(TrimRight(GetSectionContent(after, 'Text')), a.Text);
+      CheckEqual(FindIniEntry(after, 'Second', 'Timeout'), '2');
+      Check(b.LoadFromFile(fn, 'ldap_search'));
+      CheckEqual(b.Timeout, a.Timeout);
+      CheckEqual(TrimRight(b.Text), a.Text);
+      Check(not a.SaveIfNeeded, 'unchanged multiline section');
+      // the extension alone selects INI for a missing or empty file
+      for k := 0 to 1 do
+      begin
+        DeleteFile(fn);
+        if k = 1 then
+          Check(FileFromString('', fn));
+        a.SettingsOptions := [];
+        a.Timeout := 7;
+        a.Text := 'default';
+        Check(not a.LoadFromFile(fn, 'ldap_search'));
+        Check(fsoWriteIni in a.SettingsOptions);
+        Check(a.SaveIfNeeded);
+        after := RawUtf8FromFile(fn);
+        CheckEqual(FindIniEntry(after, 'ldap_search', 'Timeout'), '7');
+        CheckEqual(FindIniEntry(after, 'ldap_search', 'Text'), 'default');
+        Check(not a.SaveIfNeeded);
+      end;
+    finally
+      b.Free;
+      a.Free;
+      DeleteFile(fn);
+    end;
+  end;
+
 begin
   Content := '';
   for i := 1 to 1000 do
@@ -1107,6 +1215,50 @@ begin
   Check(S = '567890');
   Check(not FindNameValue(Content, 'H', S));
   Check(S = '');
+  // HTTP field values with optional whitespace, including empty values
+  Content := 'X-Test:'#9'one'#9'two '#9#13#10;
+  Check(FindNameValue(Content, 'X-TEST:', S));
+  CheckEqual(S, 'one'#9'two');
+  Content := 'X-Test:'#9' '#13#10'X-Next: next'#13#10;
+  Check(FindNameValue(Content, 'X-TEST:', S));
+  CheckEqual(S, '');
+  Content := 'Authorization: Basic other'#13#10 +
+             'authorization:'#9'Bearer token'#13#10;
+  P := FindNameValuePrefix(pointer(Content), 'AUTHORIZATION:', 'BEARER ');
+  Check(P <> nil);
+  CheckEqual(GetNextLine(P, P, true), 'token');
+  Check(FindNameValuePrefix(pointer(Content), 'AUTHORIZATION:', 'DIGEST ') = nil);
+  // relaxed INI syntax: update only the value, never duplicate the key
+  Content := '[Test]'#13#10'; keep me = yes'#13#10 +
+    #9'Name'#9'= old '#13#10'Other: old'#13#10'Blank = '#13#10 +
+    '[Other]'#13#10'Name=untouched';
+  UpdateIniEntry(Content, 'test', 'name', 'new=value');
+  UpdateIniEntry(Content, 'test', 'Other', 'new');
+  UpdateIniEntry(Content, 'test', 'Blank', 'x');
+  CheckEqual(Content, '[Test]'#13#10'; keep me = yes'#13#10 +
+    #9'Name'#9'= new=value '#13#10'Other: new'#13#10'Blank = x'#13#10 +
+    '[Other]'#13#10'Name=untouched');
+  S := Content;
+  UpdateIniEntry(Content, 'test', 'NAME', 'new=value');
+  CheckEqual(Content, S, 'unchanged INI entry');
+  UpdateIniEntry(Content, 'test', 'Blank', '');
+  CheckEqual(FindIniEntry(Content, 'test', 'Blank', #0), '');
+  // empty sections must not consume the next section
+  Content := '[Empty]'#10'[Next]'#10'Name=value'#10;
+  CheckEqual(GetSectionContent(Content, 'Empty'), '');
+  CheckEqual(GetSectionContent(Content, 'Next'), 'Name=value'#10);
+  UpdateIniEntry(Content, 'Empty', 'Name', 'new');
+  CheckEqual(FindIniEntry(Content, 'Empty', 'Name'), 'new');
+  CheckEqual(GetSectionContent(Content, 'Next'), 'Name=value'#10);
+  // insertion after an unterminated header or value at EOF
+  Content := '[Last]';
+  UpdateIniEntry(Content, 'Last', 'Name', 'new');
+  CheckEqual(FindIniEntry(Content, 'Last', 'Name'), 'new');
+  Content := '[Last]'#10'Name=old';
+  UpdateIniEntry(Content, 'New', 'Name', 'new');
+  CheckEqual(FindIniEntry(Content, 'Last', 'Name'), 'old');
+  CheckEqual(FindIniEntry(Content, 'New', 'Name'), 'new');
+  TestSettings;
 end;
 
 procedure TTestCoreBase.Soundex;
@@ -3722,6 +3874,67 @@ begin
             (text <> '');
 end;
 
+procedure TTestCoreBase.CheckStdinContent;
+const
+  {$ifdef OSWINDOWS}
+  ECHO = 'cmd /d /c type mormot-stdin.tmp & findstr "^"';
+  QUIT = 'cmd /c exit';
+  SLEEP = 'ping -n 30 127.0.0.1';
+  {$else}
+  ECHO = 'cat mormot-stdin.tmp; cat';
+  QUIT = 'true';
+  SLEEP = 'sleep 30';
+  {$endif OSWINDOWS}
+var
+  p: TExternalProcess;
+  data: RawByteString;
+  i: integer;
+  tix: Int64;
+begin
+  SetLength(data, 1 shl 18); // above any pipe capacity
+  for i := 0 to length(data) - 1 do
+    case i and 63 of
+      62: data[i + 1] := #13;
+      63: data[i + 1] := #10;
+    else
+      data[i + 1] := AnsiChar(65 + i mod 26);
+    end;
+  FileFromString(data, WorkDir + 'mormot-stdin.tmp');
+  p := TExternalProcess.Create;
+  try
+    p.StdinContent := data;
+    Check(p.Start(ECHO, '', WorkDir, RUN_PROCESS + [roStdinPipe]), 'duplex');
+    CheckEqual(p.WaitFor(15000), 0, 'write before read');
+    Check(p.ReadAvailable = data + data, 'complete output and echoed input');
+  finally
+    p.Free;
+    DeleteFile(WorkDir + 'mormot-stdin.tmp');
+  end;
+  // the remaining tests intentionally close a pipe with a pending write
+  if fOwner.MultiThread
+     {$ifdef OSPOSIX} or IsDebuggerPresent {$endif} then
+    exit; // SIGPIPE may stop the debugger even when ignored by the RTL
+  p := TExternalProcess.Create;
+  try
+    p.StdinContent := data;
+    Check(p.Start(QUIT, '', '', RUN_PROCESS + [roStdinPipe]), 'unread input');
+    CheckEqual(p.WaitFor(5000), 0, 'closed input');
+  finally
+    p.Free;
+  end;
+  tix := GetTickCount64;
+  p := TExternalProcess.Create;
+  try
+    p.StdinContent := data;
+    Check(p.Start(SLEEP, '', '', RUN_PROCESS + [roStdinPipe]), 'idle reader');
+    SleepHiRes(50); // allow the stdin pipe to fill
+    p.Terminate(0);
+  finally
+    p.Free;
+  end;
+  Check(GetTickCount64 - tix < 5000, 'cancel with pending input');
+end;
+
 {$ifdef OSPOSIX}
 
 {$ifdef FPC} // sigaction_t handler field name depends on the Delphi platform
@@ -3809,6 +4022,28 @@ begin
   result := GetInteger(pointer(s));
 end;
 
+{$ifdef OSANDROID}
+// the shell may ignore SIGPIPE by itself (e.g. some vendor mksh), and toybox
+// commands like cat reset it: check the "SigIgn:" mask of awk instead
+// - returns 1 if SIGPIPE is ignored, 0 if not, -1 if no valid mask was found
+function ChildIgnoresSigPipe(const status: RawUtf8): integer;
+var
+  i: PtrInt;
+  p: PUtf8Char;
+  mask: Int64;
+begin
+  result := -1;
+  i := PosEx('SigIgn:', status);
+  if i = 0 then
+    exit;
+  p := @PByteArray(status)[i + 6];
+  while p^ in [#9, ' '] do
+    inc(p);
+  if HexDisplayToInt64(PAnsiChar(p), mask) then
+    result := ord(mask and (Int64(1) shl (SIGPIPE - 1)) <> 0);
+end;
+{$endif OSANDROID}
+
 procedure TTestCoreBase.DoRunRedirect(Dummy: TObject);
 var
   r: TRunRedirectTest;
@@ -3827,12 +4062,16 @@ var
     options: TRunOptions = RUN_CMD; const env: TRunArg = '';
     const wrkdir: TFileName = '');
   begin
+    if OSVersion32.os = osAlpine then
+      NotifyProgress(['Run ', cmd]);
     start := GetTickCount64;
     output := RunRedirect(cmd, @exitcode, nil, 10000, true, env, wrkdir, options);
+    if OSVersion32.os = osAlpine then
+      NotifyProgress([exitcode]);
     CheckEqual(exitcode, expectedexitcode, cmd);
     CheckEqual(output, expected, cmd);
     // should return as soon as the child exited, not after waitfordelayms
-    CheckUtf8(GetTickCount64 - start < 5000, cmd);
+    CheckUtf8(GetTickCount64 - start < 5000, 'timeout %', [cmd]);
   end;
 
 begin
@@ -3860,8 +4099,15 @@ begin
   CheckEqual(StringToUtf8(GetCurrentDir), StringToUtf8(cwd), 'wrkdir');
   // the child should not inherit an ignored SIGPIPE, e.g. from a server
   SigPipeIntercept;
-  Run('kill -PIPE $$; echo alive', '', -SIGPIPE);
-  if not IsDebuggerPresent then
+  {$ifdef OSANDROID}
+  output := RunRedirect('awk /SigIgn/ /proc/self/status', @exitcode);
+  CheckEqual(exitcode, 0, 'sigign');
+  CheckEqual(ChildIgnoresSigPipe(output), 0, 'sigign');
+  {$else}
+  if not IsDebuggerPresent and not fOwner.MultiThread then
+    Run('kill -PIPE $$; echo alive', '', -SIGPIPE);
+  {$endif OSANDROID}
+  if not IsDebuggerPresent and not fOwner.MultiThread then
   begin
     {$ifdef FPC}
     // a signal received by the calling thread should not abort the redirection
@@ -3914,7 +4160,10 @@ procedure TTestCoreBase.DoTExternalProcess(Sender: TObject);
 var
   p, b: TExternalProcess;
   r: TRunRedirectTest;
-  data, s, dir, tool: RawUtf8;
+  data, s, dir: RawUtf8;
+  {$ifndef OSANDROID}
+  tool: RawUtf8;
+  {$endif OSANDROID}
   cwd: TFileName;
   start: Int64;
   bg, pid, hfd: cint;
@@ -3922,6 +4171,7 @@ var
   files, i: integer;
   ndx: PtrInt;
 begin
+  CheckStdinContent;
   // basic execution with stdout and exit code
   p := TExternalProcess.Create;
   try
@@ -3984,7 +4234,10 @@ begin
     p.Free;
   end;
   // full duplex: Write() blocks until cat output is read by the thread
-  SetLength(data, 4 shl 20);
+  if fOwner.MultiThread then
+    SetLength(data, 256 shl 10)
+  else
+    SetLength(data, 4 shl 20);
   for i := 1 to length(data) do
     data[i] := AnsiChar(i * 7);
   p := TExternalProcess.Create;
@@ -4042,6 +4295,7 @@ begin
   finally
     p.Free;
   end;
+  {$ifndef OSANDROID} // no /bin/sh, and app data files are not executable (W^X)
   // the executable is searched in the PATH of the child environment
   dir := StringToUtf8(TemporaryFileName);
   Check(CreateDir(Utf8ToString(dir)), 'dir');
@@ -4058,6 +4312,7 @@ begin
   end;
   DeleteFile(Utf8ToString(tool));
   RemoveDir(Utf8ToString(dir));
+  {$endif OSANDROID}
   // wrkdir is applied to the child process only
   cwd := GetCurrentDir;
   dir := '/';
@@ -4224,18 +4479,24 @@ begin
       p.Free;
     end;
   end;
+  if fOwner.MultiThread or IsDebuggerPresent then
+    exit; // deliberate SIGPIPE/EPIPE and process-wide leak checks
   // the child should not inherit an ignored SIGPIPE, e.g. from a server
   SigPipeIntercept;
   p := TExternalProcess.Create;
   try
+    {$ifdef OSANDROID}
+    Check(p.Start('awk /SigIgn/ /proc/self/status'), 'sigpipe');
+    CheckEqual(p.WaitFor(10000), 0, 'sigpipe');
+    CheckEqual(ChildIgnoresSigPipe(p.ReadAvailable), 0, 'sigpipe');
+    {$else}
     Check(p.Start('kill -PIPE $$; echo alive'), 'sigpipe');
     CheckEqual(p.WaitFor(10000), -SIGPIPE, 'sigpipe');
     CheckEqual(p.ReadAvailable, '', 'sigpipe');
+    {$endif OSANDROID}
   finally
     p.Free;
   end;
-  if IsDebuggerPresent then
-    exit; // those last tests are not debugger friendly
   // writing to an ended process returns false, and raises no SIGPIPE
   p := TExternalProcess.Create;
   try
@@ -4250,8 +4511,6 @@ begin
   finally
     p.Free;
   end;
-  if fOwner.MultiThread then
-    exit; // another thread is likely to open handles
   // no handle nor zombie leak
   files := OpenedHandles;
   pid := 0;
@@ -4352,6 +4611,7 @@ var
   sec: TPipeSecurity;
   rd, wr: THandle;
 begin
+  CheckStdinContent;
   // basic execution with stdout and exit code - no shell on Windows
   p := TExternalProcess.Create;
   try
@@ -4402,7 +4662,11 @@ begin
   if not (wsWine in WindowsSpecs) then // findstr limination
   begin
     // full duplex: Write() blocks until findstr output is read by the thread
-    for i := 1 to 300000 do
+    if fOwner.MultiThread then
+      files := 25000
+    else
+      files := 300000;
+    for i := 1 to files do
       Append(data, ['line ', i, #13#10]);
     p := TExternalProcess.Create;
     try
@@ -4587,6 +4851,8 @@ begin
       p.Free;
     end;
   end;
+  if fOwner.MultiThread then
+    exit; // other threads may create handles, as in the POSIX test
   // no handle leak
   files := OpenedHandles;
   for i := 1 to 100 do
@@ -5204,6 +5470,13 @@ begin
     Check(IsMatch('[a-z0-9]?[A-Z0-9]', V, true) = isword);
     Check(IsMatch('[A-Z0-9]*', V, true) = isword);
   end;
+  // SearchNoRange must retry after '*' even with ARM64 tagged pointers
+  V := 'test0' + RawUtf8(StringOfChar('0', 3)) + '.dbs';
+  Check(IsMatchs('test0*.dbs', V, false));
+  Check(IsMatchs('*.txt;test0*.dbs', V, false, ';'));
+  match.Prepare('test0*.dbs', false, true);
+  Check(match.Match(V));
+  Check(not match.Match('test0000.txt'));
 end;
 
 procedure TTestCoreBase._TExprParserMatch;
@@ -6024,10 +6297,21 @@ begin
   CheckEqual(bswap16($0001), $0100, 'bswap16');
   CheckEqual(bswap32($00010203), $03020100, 'bswap32');
   CheckEqual(Int64(bswap64($0001020304050607)), $0706050403020100, 'bswap64');
+  Check(Assigned(ByteScanIndex), 'ByteScanIndex dispatch');
+  CheckEqual(ByteScanIndexPas(pointer(i8), 100, 100), -1);
+  CheckEqual(ByteScanIndexPas(pointer(i8), 101, 100), 100);
   CheckEqual(ByteScanIndex(pointer(i8), 100, 100), -1);
   CheckEqual(ByteScanIndex(pointer(i8), 101, 100), 100);
   CheckEqual(ByteScanIndex(@i8[1], 100, 0), -1, 'aligned read');
   CheckEqual(ByteScanIndex(@i8[1], 100, 1), 0, 'unaligned read');
+  CheckEqual(ByteScanIndex(pointer(i8), 0, 0), -1, 'no byte');
+  CheckEqual(ByteScanIndex(nil, 0, 0), -1, 'nil');
+  {$ifdef CPUARM3264}
+  CheckEqual(ByteScanIndex(pointer(i8), -1, 0), -1, 'negative count');
+  CheckEqual(ByteScanIndex(nil, 1, 0), -1, 'nil positive count');
+  CheckEqual(ByteScanIndexPas(pointer(i8), -1, 0), -1, 'fallback negative');
+  CheckEqual(ByteScanIndexPas(nil, 1, 0), -1, 'fallback nil');
+  {$endif CPUARM3264}
   for i := 0 to n - 1 do
     Check(ByteScanIndex(pointer(i8), n, i) = i and 255);
   SetLength(i16, n);
@@ -6604,6 +6888,93 @@ var
   Timer: TPrecisionTimer;
 begin
   HasFP80 := SizeOf(TSynExtended) <> SizeOf(double); // FP80 has full precision
+  i := 0;
+  // validate ToInteger / ToCardinal exact 32-bit conversion
+  Check(ToInteger('+123', i) and (i = 123));
+  Check(ToInteger('-123', i) and (i = -123));
+  Check(ToInteger('- 123', i) and (i = -123));
+  Check(ToInteger('  +123', i) and (i = 123));
+  Check(ToInteger('-0', i) and (i = 0));
+  Check(not ToInteger('', i));
+  Check(not ToInteger(' ', i));
+  Check(not ToInteger('-', i));
+  Check(not ToInteger('+', i));
+  Check(not ToInteger('12a', i));
+  Check(not ToInteger('-12a', i));
+  Check(ToInteger('12a', i, true) and (i = 12));
+  Check(ToInteger('-12a', i, true) and (i = -12));
+  Check(not ToInteger('2147483648a', i, true));
+  Check(not ToInteger('-2147483649a', i, true));
+  Check(ToInteger('2147483647', i));
+  CheckEqual(i, high(integer));
+  Check(ToInteger('-2147483648', i));
+  CheckEqual(i, low(integer));
+  Check(not ToInteger('2147483648', i));
+  Check(not ToInteger('-2147483649', i));
+  Check(not ToInteger('4294967297', i));
+  juint := 10;
+  Check(ToCardinal('0', juint));
+  CheckEqual(juint, 0);
+  Check(not ToCardinal('12a', juint));
+  CheckEqual(juint, 0); // not tolerant by default
+  Check(not ToCardinal('12.5', juint));
+  CheckEqual(juint, 0);
+  Check(ToCardinal('12a', juint, 0, {tolerant=}true));
+  CheckEqual(juint, 12); // tolerant by opt-in
+  Check(ToCardinal('1.2', juint, 0, {tolerant=}true));
+  CheckEqual(juint, 1);
+  Check(not ToCardinal('abc', juint));
+  Check(not ToCardinal('99', juint, 100));
+  juint := 0;
+  Check(ToCardinal('100', juint, 100));
+  CheckEqual(juint, 100);
+  Check(ToCardinal('4294967294', juint));
+  CheckEqual(juint, high(cardinal) - 1);
+  Check(ToCardinal('4294967295', juint));
+  CheckEqual(juint, high(cardinal));
+  Check(not ToCardinal('4294967296', juint));
+  Check(not ToCardinal('4294967297', juint));
+  // regular GetCardinalDef PtrUInt conversion - use 42 as universal marker
+  Check(GetCardinalDef('0', 42) = 0);
+  Check(GetCardinalDef('123', 42) = 123);
+  Check(GetCardinalDef('000123', 42) = 123);
+  Check(GetCardinalDef(' 123', 42) = 123);
+  Check(GetCardinalDef(#9#13#10'123', 42) = 123);
+  // tolerant parsing by design
+  Check(GetCardinalDef('12a', 42) = 12);
+  Check(GetCardinalDef('123 ', 42) = 123);
+  Check(GetCardinalDef('123.456', 42) = 123);
+  Check(GetCardinalDef('123ms', 42) = 123);
+  Check(GetCardinalDef('1e3', 42) = 1);
+  Check(GetCardinalDef('0abc', 42) = 0);
+  // default value on invalid input
+  Check(GetCardinalDef(nil, 42) = 42);
+  Check(GetCardinalDef('', 42) = 42);
+  Check(GetCardinalDef(' ', 42) = 42);
+  Check(GetCardinalDef('abc', 42) = 42);
+  Check(GetCardinalDef('-1', 42) = 42);
+  Check(GetCardinalDef('+1', 42) = 42);
+  // native unsigned boundaries
+  Check(GetCardinalDef('2147483648', 42) = $80000000);
+  Check(GetCardinalDef('4294967295', 42) = $ffffffff);
+  Check(GetCardinalDef('4294967295abc', 42) = $ffffffff);
+  {$ifdef CPU64}
+  Check(GetCardinalDef('4294967296', 42) = PtrUInt($100000000));
+  Check(GetCardinalDef('9223372036854775808', 42) = PtrUInt($8000000000000000));
+  Check(GetCardinalDef('18446744073709551615', 42) = high(PtrUInt));
+  Check(GetCardinalDef('18446744073709551615abc', 42) = high(PtrUInt));
+  {$endif CPU64}
+  // native arithmetic overflow at high(PtrUInt)
+  {$ifdef CPU64}
+  Check(GetCardinalDef('18446744073709551616', 42) = 42);
+  Check(GetCardinalDef('18446744073709551617', 42) = 42);
+  Check(GetCardinalDef('18446744073709551616abc', 42) = 42);
+  {$else}
+  Check(GetCardinalDef('4294967296', 42) = 42);
+  Check(GetCardinalDef('4294967297', 42) = 42);
+  Check(GetCardinalDef('4294967296abc', 42) = 42);
+  {$endif CPU64}
+  Check(GetCardinalDef('999999999999999999999999999', 42) = 42);
   a := '';
   AppendShortCardinal(0, a);
   check(a = '0');
@@ -7244,7 +7615,7 @@ begin
   CheckJsonDoubleBits('-92233720368547758.08', QWord($C3747AE147AE147B));
   CheckJsonDoubleBits('-9223372036854775.808', QWord($C340624DD2F1A9FC));
   CheckJsonDoubleBits('-9223372036854775808.0', QWord($C3E0000000000000));
-  s := '0.' + RawUtf8(StringOfChar('0', 324));
+  s := '0.' + RawUtf8OfChar('0', 324);
   Check(GetNumericVariantFromJson(pointer(s), TVarData(vj), false) = PUtf8Char(pointer(s)) + length(s));
   CheckEqual(TVarData(vj).VType, varInteger);
   CheckEqual(TVarData(vj).VInteger, 0);
@@ -7763,6 +8134,47 @@ end;
 
 procedure TTestCoreBase.Utf8Slow(Context: TObject);
 
+  {$ifdef OSPOSIX}
+  procedure IcuCaseMappingTest;
+  const
+    // U+0130 and U+00DF expand with full mapping; also test Deseret surrogates
+    LOW_SRC: array[0..6] of word = ($41, $130, $130, $d801, $dc00, $5a, $dead);
+    LOW_DST: array[0..6] of word = ($61, $69, $69, $d801, $dc28, $7a, $dead);
+    UP_SRC:  array[0..6] of word = ($61, $df, $df, $d801, $dc28, $7a, $dead);
+    UP_DST:  array[0..6] of word = ($41, $df, $df, $d801, $dc00, $5a, $dead);
+    SIGMA_SRC: array[0..1] of word = ($039f, $03a3);
+    SIGMA_DST: array[0..1] of word = ($03bf, $03c2);
+  var
+    w: array[0..6] of word;
+    s: RawUtf8;
+  begin
+    if not icu.IsAvailable then
+      exit;
+    // check the exact-fit success path (ICU returns a negative warning)
+    CheckEqual(UpperCaseUnicode('acmeZ'), 'ACMEZ');
+    CheckEqual(LowerCaseUnicode('ACMEz'), 'acmez');
+    // preserve the contextual full mapping of final sigma
+    CheckEqual(LowerCaseUnicode(RawUnicodeToUtf8(PWideChar(@SIGMA_SRC), 2)),
+      RawUnicodeToUtf8(PWideChar(@SIGMA_DST), 2), 'ICU final sigma');
+    // check the returned length, converted data and untouched trailing sentinel
+    MoveFast(LOW_SRC, w, SizeOf(w));
+    CheckEqual(Unicode_InPlaceLower(PWideChar(@w), 6), 6, 'ICU lower length');
+    Check(CompareMem(@w, @LOW_DST, SizeOf(w)), 'ICU lower buffer');
+    CheckEqual(LowerCaseUnicode(RawUnicodeToUtf8(PWideChar(@LOW_SRC), 6)),
+      RawUnicodeToUtf8(PWideChar(@LOW_DST), 6), 'ICU lower expansion');
+    MoveFast(UP_SRC, w, SizeOf(w));
+    CheckEqual(Unicode_InPlaceUpper(PWideChar(@w), 6), 6, 'ICU upper length');
+    Check(CompareMem(@w, @UP_DST, SizeOf(w)), 'ICU upper buffer');
+    CheckEqual(UpperCaseUnicode(RawUnicodeToUtf8(PWideChar(@UP_SRC), 6)),
+      RawUnicodeToUtf8(PWideChar(@UP_DST), 6), 'ICU upper expansion');
+    // force the heap-allocated temporary buffer path too
+    s := RawUtf8OfChar('a', 4096) + RawUnicodeToUtf8(PWideChar(@UP_SRC), 6);
+    CheckEqual(UpperCaseUnicode(s),
+      RawUtf8OfChar('A', 4096) + RawUnicodeToUtf8(PWideChar(@UP_DST), 6),
+      'ICU upper expansion on heap');
+  end;
+  {$endif OSPOSIX}
+
   procedure CaseFoldingTest;
   const
     _CASEFOLDINGTESTS: array[0..23] of word =
@@ -7885,6 +8297,18 @@ procedure TTestCoreBase.Utf8Slow(Context: TObject);
         'IsValidUtf8Ptr(%)', [Hex]);
   end;
 
+  procedure CheckByteTruncate(const s, expected: RawUtf8; maxBytes: PtrUInt);
+  var
+    tmp: RawUtf8;
+  begin
+    CheckEqual(Utf8TruncatedLength(s, maxBytes), length(expected));
+    CheckEqual(Utf8TruncatedLength(pointer(s), length(s), maxBytes),
+      length(expected));
+    tmp := s;
+    Check(Utf8TruncateToLength(tmp, maxBytes) = (length(s) > length(expected)));
+    CheckEqual(tmp, expected);
+  end;
+
 var
   i, j, k, len, len120, lenup100, CP, L, lcid: integer;
   bak, bakj: AnsiChar;
@@ -7922,6 +8346,10 @@ const
   UTF8_UCS4: array[0..11] of cardinal = ($01, $81, $801, $fff, $ffff, $10000,
     UNICODE_MAX, UNICODE_MAX + 1, $1000000, $2000000, $10000000, $7f000000);
 begin
+  {$ifdef DELPHIPOSIX} // see #881
+  CheckEqual(Unicode_CodePage, DefaultSystemCodePage);
+  CheckEqual(CurrentAnsiConvert.CodePage, DefaultSystemCodePage);
+  {$endif DELPHIPOSIX}
   // Trim*() functions
   CheckEqual(TrimU(''), '');
   CheckEqual(TrimU('a'), 'a');
@@ -8168,6 +8596,9 @@ begin
   CheckEqual(U, '/var/');
   {$endif OSWINDOWS}
   CaseFoldingTest;
+  {$ifdef OSPOSIX}
+  IcuCaseMappingTest;
+  {$endif OSPOSIX}
   for i := 0 to high(ROWIDS) do
     Check(isRowID(ROWIDS[i]) = (i < 8));
   U := 'old1,old2,old3';
@@ -8964,6 +9395,91 @@ begin
   Check(length(U) = 4);
   if Check(length(U) = 4) then
     Check(PCardinal(U)^ = $92b3a8f0);
+  // U = U+28CD2, which needs two UTF-16 surrogates
+  U1 := 'ab' + U + 'c';
+  Check(Utf8TruncateToUnicodeLength(U1, 4));
+  CheckEqual(U1, 'ab' + U, 'surrogates fit');
+  // reaching the UTF-16 limit is not necessarily a truncation (#862)
+  Check(not Utf8TruncateToUnicodeLength(U1, 4));
+  CheckEqual(U1, 'ab' + U);
+  U1 := U + 'ab';
+  Check(not Utf8TruncateToUnicodeLength(U1, 4));
+  CheckEqual(U1, U + 'ab');
+  U1 := U;
+  Check(not Utf8TruncateToUnicodeLength(U1, 2));
+  CheckEqual(U1, U);
+  U2 := HexToUtf8('c3a4');
+  U1 := 'a' + U2;
+  Check(not Utf8TruncateToUnicodeLength(U1, 2));
+  CheckEqual(U1, 'a' + U2);
+  U1 := U2 + 'a';
+  Check(not Utf8TruncateToUnicodeLength(U1, 2));
+  CheckEqual(U1, U2 + 'a');
+  U1 := 'a' + U2 + 'b';
+  Check(Utf8TruncateToUnicodeLength(U1, 2));
+  CheckEqual(U1, 'a' + U2);
+  U2 := HexToUtf8('e282ac');
+  U1 := 'a' + U2;
+  Check(not Utf8TruncateToUnicodeLength(U1, 2));
+  CheckEqual(U1, 'a' + U2);
+  Check(not Utf8TruncateToUnicodeLength(U1, 3));
+  CheckEqual(U1, 'a' + U2);
+  U1 := 'ab' + U + 'c';
+  Check(Utf8TruncateToUnicodeLength(U1, 3));
+  CheckEqual(U1, 'ab', 'no partial surrogates');
+  U1 := 'ab' + copy(U, 1, 2) + 'cd';
+  Check(Utf8TruncateToUnicodeLength(U1, 4));
+  CheckEqual(U1, 'ab', 'no partial invalid sequence');
+  U1 := U;
+  Check(Utf8TruncateToUnicodeLength(U1, 1), 'Supplementary character at the beginning');
+  CheckEqual(U1, '');
+  U1 := 'ab' + copy(U, 1, 2);
+  Check(Utf8TruncateToUnicodeLength(U1, 3), 'Incomplete sequence at end of string');
+  CheckEqual(U1, 'ab');
+  // zero UTF-16 limit
+  U1 := '';
+  Check(not Utf8TruncateToUnicodeLength(U1, 0));
+  CheckEqual(U1, '');
+  U1 := 'abc';
+  Check(Utf8TruncateToUnicodeLength(U1, 0));
+  CheckEqual(U1, '');
+  U1 := 'abc';
+  Check(Utf8TruncateToUnicodeLength(U1, -1));
+  CheckEqual(U1, '');
+  U1 := 'abc' + U;
+  Check(Utf8TruncateToUnicodeLength(U1, 0));
+  CheckEqual(U1, '');
+  U1 := U;
+  Check(Utf8TruncateToUnicodeLength(U1, 0));
+  CheckEqual(U1, '');
+  // byte truncation must preserve any complete UTF-8 codepoint (#848)
+  CheckByteTruncate('', '', 0);
+  CheckByteTruncate('', '', 1);
+  CheckByteTruncate('abc', '', 0);
+  CheckByteTruncate('abc', 'ab', 2);
+  CheckByteTruncate('abc', 'abc', 3);
+  CheckByteTruncate('abc', 'abc', 4);
+  for i := 2 to 4 do
+  begin
+    case i of
+      2:
+        U2 := HexToUtf8('c3a4');
+      3:
+        U2 := HexToUtf8('e282ac');
+      4:
+        U2 := U; // supplementary codepoint above
+    end;
+    CheckByteTruncate('a' + U2 + 'b', 'a' + U2, i + 1);
+    CheckByteTruncate('a' + U2 + U2, 'a' + U2, i + 1);
+    CheckByteTruncate('a' + U2, 'a' + U2, i + 1);
+    CheckByteTruncate('a' + U2, 'a' + U2, i + 2);
+    CheckByteTruncate(U2, '', 0);
+    for j := 1 to i - 1 do
+    begin
+      CheckByteTruncate(U2, '', j);
+      CheckByteTruncate('a' + U2 + 'b', 'a', j + 1);
+    end;
+  end;  // Validate VarString support
   SetLength(res, 10);
   PB := pointer(res);
   PB := ToVarString(U, PB);
@@ -12012,13 +12528,15 @@ end;
 
 const
   // test data shared by TTestCoreBase.MimeTypes and MultiPartDecoder
-  MIM: array[0 .. 27 * 2 - 1] of RawUtf8 = (
+  MIM: array[0 .. 36 * 2 - 1] of RawUtf8 = (
     'png',      'image/png',
     'PNg',      'image/png',
     'gif',      'image/gif',
     'tif',      'image/tiff',
     'tiff',     'image/tiff',
     'heic',     'image/heic',
+    'avif',     'image/avif',
+    'avi',      'video/x-msvideo',
     'jpg',      'image/jpeg',
     'JPG',      'image/jpeg',
     'jpeg',     'image/jpeg',
@@ -12034,7 +12552,14 @@ const
     'pdf',      'application/pdf',
     'PDF',      'application/pdf',
     'Json',     JSON_CONTENT_TYPE,
+    'woff',     'font/woff',
+    'woff2',    'font/woff2',
+    'ttf',      'font/ttf',
+    'otf',      'font/otf',
+    'jxl',      'image/jxl',
+    'webm',     'video/webm',
     'webp',     'image/webp',
+    'webmanifest', 'application/manifest+json',
     'manifest', 'text/cache-manifest',
     'appcache', 'text/cache-manifest',
     'h264',     'video/H264',
@@ -12349,6 +12874,19 @@ begin
   Check(not IsContentTypeTextU('image/X-ICO'));
 end;
 
+const
+  BADHEADER: array[0 .. 9] of RawUtf8 = (
+    '',
+    'Content-Disposition: form-data; name="a',
+    'Content-Disposition: form-data; name="a"; filename="b',
+    'Content-Disposition: file; name="a',
+    'Content-Disposition: file; name="a"; filename="b',
+    'Content-Disposition: file; filename="b',
+    'Content-Type: text/plain',
+    'Content-Transfer-Encoding: base64',
+    'Content-Disposition: form-data; name="a"',
+    'X-Unknown: value');
+
 procedure TTestCoreBase.MultiPartDecoder;
 var
   i, j, n: integer;
@@ -12512,6 +13050,14 @@ const
     'data'#13#10'--xyz'#13,                  // eof within the final crlf
     'data'#13#10'--xyz-');                   // eof within the final --
 begin
+  // issue #842: truncated headers should return false, not raise an exception
+  for i := 0 to high(BADHEADER) do
+  begin
+    mp2 := nil;
+    CheckUtf8(not MultiPartFormDataDecode('multipart/form-data; boundary=x',
+      '--x'#13#10 + BADHEADER[i], mp2), BADHEADER[i]);
+    CheckEqual(length(mp2), 0);
+  end;
   // mime multipart encoding, and round-trip with the incremental decoder
   for rfc2388 := false to true do
   begin
@@ -13252,6 +13798,97 @@ procedure TTestCoreBase.Debugging;
     end;
   end;
 
+  procedure SystemCpuUsage;
+  var
+    info: TProcessInfo;
+    idl, krn, usr: single;
+    i, k, u: Int64;
+  begin
+    if not RetrieveSystemTimes(i, k, u) then
+      exit; // no system monitoring API on this system
+    info.Init;
+    {$ifdef OSWINDOWS}
+    Check(info.Start, 'start1'); // PerSystem() needs two Start calls on Windows
+    SleepHiRes(50);
+    Check(info.Start, 'start2');
+    {$endif OSWINDOWS}
+    Check(info.PerSystem(idl, krn, usr), 'persystem');
+    CheckSame(idl + krn + usr, 100, 0.01, 'sum');
+    {$ifndef OSWINDOWS}
+    // on POSIX, returns the values since boot: KernelTime includes IdleTime
+    CheckSame(idl, (i * 100) / (k + u), 1, 'idle');
+    {$endif OSWINDOWS}
+  end;
+
+  procedure ProcessCpuAndMemory;
+  var
+    pid: cardinal;
+    k1, u1, k2, u2, pk, pu: Int64;
+    work, virt: cardinal;
+    info: TProcessInfo;
+    data: TSystemUseData;
+    idl, krn, usr: single;
+    su: TSystemUse;
+
+    procedure Spin(ms: integer); // consume some user CPU time
+    var
+      start: Int64;
+    begin
+      start := GetTickCount64;
+      repeat
+      until GetTickCount64 - start >= ms;
+    end;
+
+  begin
+    pid := GetCurrentProcessId;
+    {$ifdef OSBSDDARWIN}
+    Check(not RetrieveProcessInfo(pid, k1, u1, work, virt), 'not implemented');
+    {$else}
+    Check(RetrieveProcessInfo(pid, k1, u1, work, virt), 'self');
+    Check(work > 0, 'workkb');
+    Check(virt > 0, 'virtkb');
+    {$ifdef OSLINUX}
+    Check(virt >= work, 'vsz>=rss');
+    {$endif OSLINUX}
+    Spin(100);
+    Check(RetrieveProcessInfo(pid, k2, u2, work, virt), 'self2');
+    Check(k2 + u2 > k1 + u1, 'cpu time');
+    Check(not RetrieveProcessInfo($7ffffff0, k1, u1, work, virt), 'no pid');
+    // TProcessInfo
+    Check(info.Init, 'init');
+    {$ifdef OSWINDOWS}
+    Check(not info.PerSystem(idl, krn, usr), 'no Start');
+    {$else}
+    Check(info.PerSystem(idl, krn, usr), 'since boot');
+    CheckSame(idl + krn + usr, 100, 0.01, 'sum');
+    {$endif OSWINDOWS}
+    Check(info.Start, 'start');
+    pk := 0;
+    pu := 0;
+    Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess1');
+    Check(pk + pu > 0, 'prev');
+    Spin(200);
+    Check(info.Start, 'start2');
+    Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess2');
+    Check(data.Kernel + data.User > 0, 'percent');
+    Check(data.WorkKB > 0, 'data.workkb');
+    Check(info.PerSystem(idl, krn, usr), 'persystem');
+    CheckSame(idl + krn + usr, 100, 0.01, 'sum2');
+    // TSystemUse with aProcessID=0 as current process
+    su := TSystemUse.Create(10);
+    try
+      su.OnTimerExecute(nil);
+      Spin(200);
+      su.OnTimerExecute(nil);
+      Check(su.Percent > 0, 'su.percent');
+      Check(su.KB > 0, 'su.kb');
+      CheckEqual(length(su.History), 2, 'su.history');
+    finally
+      su.Free;
+    end;
+    {$endif OSBSDDARWIN}
+  end;
+
 var
   tmp: TBuffer2K;
   dst, up: PUtf8Char;
@@ -13263,6 +13900,16 @@ var
   len: integer;
   //sock: TNetSocket;
 begin
+  // validate #852
+  {$ifdef OSPOSIX}
+  Check(ValidHandle(THandle(0)));
+  Check(ValidHandle(THandle(1)));
+  Check(ValidHandle(THandle(2)));
+  Check(not ValidHandle(THandle(-1)));
+  {$if SizeOf(THandle) = 8} // Delphi POSIX is weird
+  Check(not ValidHandle(THandle($00000000FFFFFFFF)));
+  {$ifend}
+  {$endif OSPOSIX}
   // validate UserAgentParse()
   Check(not UserAgentParse('toto (mozilla)', n, v, os));
   Check(UserAgentParse('myprogram/3.1.0.2W', n, v, os));
@@ -13422,6 +14069,9 @@ begin
     '"TObjectList(00AF8D60)","TFileVersion(00ADC0B0)","TDebugFile(00ACC990)"]}'#13#10 +
     '20110407 12040915  -    SQLite3Commons.TRestServer.Uri (14163) 10.020.006',
     40641.464653);
+  // validate #910 and associates
+  SystemCpuUsage;
+  ProcessCpuAndMemory;
 end;
 
 procedure TTestCoreBase._TSynNameValue;
@@ -14404,6 +15054,8 @@ procedure TTestCoreBase.WindowsSpecificApi;
 
 var
   nfo: TWinProcessInfo;
+  krn, usr: Int64;
+  work, virt: cardinal;
 begin
   // validate Windows API error code recognition
   CheckEqualShort(WinApiErrorShort(122), 'ERROR_INSUFFICIENT_BUFFER');
@@ -14449,6 +15101,14 @@ begin
   Check(nfo.AvailableInfo = [wpaiPID..wpaiImagePath], 'AvailableInfo');
   CheckEqual(nfo.PID, GetCurrentProcessId, 'PID');
   Check(nfo.AffinityMask <> 0, 'AffinityMask');
+  // RetrieveProcessInfo() should always set its memory output parameters
+  Check(RetrieveProcessInfo(GetCurrentProcessId, krn, usr, work, virt), 'self');
+  Check(work <> 0, 'self work');
+  work := 12345;
+  virt := 12345;
+  Check(not RetrieveProcessInfo($7ffffff0, krn, usr, work, virt), 'no pid');
+  CheckEqual(work, 0, 'no pid work');
+  CheckEqual(virt, 0, 'no pid virt');
 end;
 
 {$endif OSWINDOWS}

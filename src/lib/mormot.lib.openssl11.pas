@@ -176,18 +176,26 @@ const
     {$endif CPU32}
   {$else}
     {$ifdef OSANDROID}
-      {$define NOOPENSSL3} // unsupported yet
-      {$ifdef CPU32}
-      LIB_CRYPTO1 = 'libcrypto-android32.a';
-      LIB_SSL1    = 'libssl-android32.a';
-      _PU = '';
-      {$define OPENSSLSTATIC}
+      {$ifdef OPENSSLANDROIDSTATIC}
+        // legacy static OpenSSL 1.1 archives
+        {$define OPENSSLSTATIC}
+        {$ifdef CPU32}
+        LIB_CRYPTO1 = 'libcrypto-android32.a';
+        LIB_SSL1    = 'libssl-android32.a';
+        {$else}
+        LIB_CRYPTO1 = 'libcrypto-android64.a';
+        LIB_SSL1    = 'libssl-android64.a';
+        {$endif CPU32}
       {$else}
-      LIB_CRYPTO1 = 'libcrypto-android64.a';
-      LIB_SSL1    = 'libssl-android64.a';
+        // unversioned shared libraries packaged in the APK lib/<abi> folder
+        LIB_CRYPTO1 = 'libcrypto.so';
+        LIB_SSL1    = 'libssl.so';
+        LIB_CRYPTO3 = LIB_CRYPTO1;
+        LIB_SSL3    = LIB_SSL1;
+        LIB_CRYPTO4 = LIB_CRYPTO1;
+        LIB_SSL4    = LIB_SSL1;
+      {$endif OPENSSLANDROIDSTATIC}
       _PU = '';
-      {$define OPENSSLSTATIC}
-      {$endif CPU32}
     {$else}
       {$ifdef OSDARWIN}
         {$ifdef CPUINTEL}
@@ -308,6 +316,8 @@ const
   OPENSSL3_VERNUM = $30000000;
   /// the minimal 32-bit OpenSslVersion value for Open SSL 3.1.0
   OPENSSL31_VERNUM = $30100000;
+  /// the minimal 32-bit OpenSslVersion value for Open SSL 3.5.0
+  OPENSSL35_VERNUM = $30500000;
   /// the minimal 32-bit OpenSslVersion value for Open SSL 4.0.0
   OPENSSL4_VERNUM = $40000000;
 
@@ -502,6 +512,12 @@ const
   NID_sect571r1 = 734;
   SN_ED25519 = 'ED25519';
   NID_ED25519 = 1087;
+  NID_ML_KEM_512 = 1454; // OpenSSL 3.5+
+  NID_ML_KEM_768 = 1455;
+  NID_ML_KEM_1024 = 1456;
+  NID_ML_DSA_44 = 1457; // OpenSSL 3.5+
+  NID_ML_DSA_65 = 1458;
+  NID_ML_DSA_87 = 1459;
   SN_poly1305 = 'Poly1305';
   LN_poly1305 = 'poly1305';
   NID_poly1305 = 1061;
@@ -544,6 +560,12 @@ const
   EVP_PKEY_DH = NID_dhKeyAgreement;
   EVP_PKEY_EC = NID_X9_62_id_ecPublicKey;
   EVP_PKEY_ED25519 = NID_ED25519;
+  EVP_PKEY_ML_KEM_512 = NID_ML_KEM_512; // OpenSSL 3.5+
+  EVP_PKEY_ML_KEM_768 = NID_ML_KEM_768;
+  EVP_PKEY_ML_KEM_1024 = NID_ML_KEM_1024;
+  EVP_PKEY_ML_DSA_44 = NID_ML_DSA_44; // OpenSSL 3.5+
+  EVP_PKEY_ML_DSA_65 = NID_ML_DSA_65;
+  EVP_PKEY_ML_DSA_87 = NID_ML_DSA_87;
   EVP_PKEY_POLY1305 = NID_poly1305;
   EVP_PKEY_SCRYPT = NID_id_scrypt;
   EVP_PKEY_OP_PARAMGEN = 1 shl 1;
@@ -554,6 +576,7 @@ const
   EVP_PKEY_CTRL_RSA_KEYGEN_BITS = EVP_PKEY_ALG_CTRL + 3;
   EVP_PKEY_CTRL_RSA_PADDING = EVP_PKEY_ALG_CTRL + 1;
   EVP_PKEY_CTRL_RSA_PSS_SALTLEN = EVP_PKEY_ALG_CTRL + 2;
+  RSA_PSS_SALTLEN_DIGEST = -1;
   EVP_PKEY_CTRL_RSA_KEYGEN_PUBEXP = EVP_PKEY_ALG_CTRL + 4;
   EVP_PKEY_CTRL_RSA_MGF1_MD = EVP_PKEY_ALG_CTRL + 5;
   EVP_PKEY_CTRL_GET_RSA_PADDING = EVP_PKEY_ALG_CTRL + 6;
@@ -564,6 +587,12 @@ const
   EVP_PKEY_CTRL_GET_RSA_OAEP_MD = EVP_PKEY_ALG_CTRL + 11;
   EVP_PKEY_CTRL_GET_RSA_OAEP_LABEL = EVP_PKEY_ALG_CTRL + 12;
   EVP_PKEY_CTRL_RSA_KEYGEN_PRIMES = EVP_PKEY_ALG_CTRL + 13;
+  EVP_PKEY_CTRL_PASS = EVP_PKEY_ALG_CTRL + 8;
+  EVP_PKEY_CTRL_SCRYPT_SALT = EVP_PKEY_ALG_CTRL + 9;
+  EVP_PKEY_CTRL_SCRYPT_N = EVP_PKEY_ALG_CTRL + 10;
+  EVP_PKEY_CTRL_SCRYPT_R = EVP_PKEY_ALG_CTRL + 11;
+  EVP_PKEY_CTRL_SCRYPT_P = EVP_PKEY_ALG_CTRL + 12;
+  EVP_PKEY_CTRL_SCRYPT_MAXMEM_BYTES = EVP_PKEY_ALG_CTRL + 13;
 
   EVP_F_EVP_PKEY_DERIVE = 153;
   EVP_F_EVP_PKEY_DERIVE_INIT = 154;
@@ -788,6 +817,8 @@ const
   DTLS_CTRL_HANDLE_TIMEOUT = 74;
   SSL_CTRL_SET_MIN_PROTO_VERSION = 123;
   SSL_CTRL_SET_MAX_PROTO_VERSION = 124;
+  SSL_CTRL_SET_GROUPS_LIST = 92;
+  SSL_CTRL_GET_NEGOTIATED_GROUP = 134; // OpenSSL 3.0+
 
   TLSEXT_NAMETYPE_host_name = 0;
   TLSEXT_STATUSTYPE_ocsp = 1;
@@ -1270,6 +1301,9 @@ type
   SSL = object
   public
     function CurrentCipher: PSSL_CIPHER;
+    /// the negotiated key exchange group, e.g. 'X25519MLKEM768' or 'x25519'
+    // - returns nil before OpenSSL 3.0, or with no (EC)DHE key exchange
+    function GroupName: PUtf8Char;
     function PeerChain: Pstack_st_X509;
     function PeerCertificate: PX509; // should eventually call result^.Free
     function PeerCertificates(acquire: boolean = false): PX509DynArray;
@@ -1378,6 +1412,10 @@ type
     // methods below are for ECC algorithm only
     procedure EccGetPubKeyCompressed(out k: RawByteString);
     procedure EccGetPubKeyUncompressed(out x, y: RawByteString);
+    // methods below are for KEM algorithms only, e.g. ML-KEM since OpenSSL 3.5
+    function Encapsulate(out Cipher, Secret: RawByteString): boolean;
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean;
   end;
 
   PEVP_PKEY = ^EVP_PKEY;
@@ -1626,6 +1664,7 @@ type
   X509_REQ = object
   public
     function GetName: PX509_NAME;
+    /// the public key of this request - owned by it, so should not be freed
     function GetPublicKey: PEVP_PKEY;
     function ToBinary: RawByteString;
     function ToPem: RawUtf8;
@@ -1922,6 +1961,7 @@ type
       {$ifdef HASINLINE} inline; {$endif}
     function GetIssuerName: PX509_NAME;
       {$ifdef HASINLINE} inline; {$endif}
+    /// the public key of this certificate - owned by it, so should not be freed
     function GetPublicKey: PEVP_PKEY;
       {$ifdef HASINLINE} inline; {$endif}
     /// the Certificate Genuine Serial Number
@@ -2164,7 +2204,7 @@ function SSL_CTX_use_certificate_chain_file(ctx: PSSL_CTX; _file: PUtf8Char): in
 function SSL_CTX_set_alpn_protos(ctx: PSSL_CTX;
    protos: PByte; protos_len: cardinal): integer; cdecl;
 function SSL_CTX_ctrl(ctx: PSSL_CTX; cmd: integer; larg: clong; parg: pointer): clong; cdecl;
-// op/result are cardinal for OpenSSL 1.1, but QWord since OpenSSL 3.0 :(
+// op/result are culong for OpenSSL 1.1, but QWord since OpenSSL 3.0
 function SSL_CTX_set_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
 function SSL_CTX_set_session_id_context(ctx: PSSL_CTX; sid_ctx: pointer; sid_ctx_len: cardinal): integer; cdecl;
 function SSL_CTX_clear_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
@@ -2206,6 +2246,7 @@ function SSL_set_fd(s: PSSL; fd: integer): integer; cdecl;
 function SSL_get_current_cipher(s: PSSL): PSSL_CIPHER; cdecl;
 function SSL_CIPHER_description(p1: PSSL_CIPHER;
    buf: PUtf8Char; size: integer): PUtf8Char; cdecl;
+function SSL_group_to_name(s: PSSL; id: integer): PUtf8Char; cdecl;
 function SSL_get_verify_result(ssl: PSSL): clong;
   {$ifdef OPENSSLSTATIC} cdecl; {$else} {$ifdef FPC} inline; {$endif} {$endif}
 procedure SSL_set_hostflags(s: PSSL; flags: cardinal); cdecl;
@@ -2233,6 +2274,7 @@ function EVP_PKEY_new(): PEVP_PKEY; cdecl;
 function EVP_PKEY_size(pkey: PEVP_PKEY): integer; cdecl;
 function EVP_PKEY_type(typ: integer): integer; cdecl;
 function EVP_PKEY_id(pkey: PEVP_PKEY): integer; cdecl;
+function EVP_PKEY_get0_type_name(pkey: PEVP_PKEY): PUtf8Char; cdecl;
 function EVP_PKEY_base_id(pkey: PEVP_PKEY): integer; cdecl;
 function EVP_PKEY_bits(pkey: PEVP_PKEY): integer; cdecl;
 procedure EVP_PKEY_free(pkey: PEVP_PKEY); cdecl;
@@ -2278,6 +2320,7 @@ function BIO_new_socket(sock: integer; close_flag: integer): PBIO; cdecl;
 function X509_get_issuer_name(a: PX509): PX509_NAME; cdecl;
 function X509_get_subject_name(a: PX509): PX509_NAME; cdecl;
 function X509_get_pubkey(x: PX509): PEVP_PKEY; cdecl;
+function X509_get0_pubkey(x: PX509): PEVP_PKEY; cdecl;
 function X509_get_signature_nid(x: PX509): integer; cdecl;
 function X509_get_signature_info(x: PX509; mdnid, pknid, secbits, flags: PInteger): integer; cdecl;
 function X509_up_ref(x: PX509): integer;
@@ -2302,6 +2345,7 @@ function i2d_X509_REQ_bio(bp: PBIO; req: PX509_REQ): integer; cdecl;
 function PEM_write_bio_X509_REQ(bp: PBIO; x: PX509_REQ): integer; cdecl;
 function X509_REQ_get_subject_name(req: PX509_REQ): PX509_NAME; cdecl;
 function X509_REQ_get_pubkey(req: PX509_REQ): PEVP_PKEY; cdecl;
+function X509_REQ_get0_pubkey(req: PX509_REQ): PEVP_PKEY; cdecl;
 function X509_REQ_set_pubkey(x: PX509_REQ; pkey: PEVP_PKEY): integer; cdecl;
 function X509_getm_notBefore(x: PX509): PASN1_TIME; cdecl;
 function X509_getm_notAfter(x: PX509): PASN1_TIME; cdecl;
@@ -2611,6 +2655,12 @@ function EVP_PKEY_paramgen_init(ctx: PEVP_PKEY_CTX): integer; cdecl;
 function EVP_PKEY_paramgen(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
 function EVP_PKEY_keygen_init(ctx: PEVP_PKEY_CTX): integer; cdecl;
 function EVP_PKEY_keygen(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
+function EVP_PKEY_encapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+function EVP_PKEY_encapsulate(ctx: PEVP_PKEY_CTX; wrapped: PByte;
+  wrappedlen: PPtrUInt; secret: PByte; secretlen: PPtrUInt): integer; cdecl;
+function EVP_PKEY_decapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+function EVP_PKEY_decapsulate(ctx: PEVP_PKEY_CTX; secret: PByte;
+  secretlen: PPtrUInt; wrapped: PByte; wrappedlen: PtrUInt): integer; cdecl;
 function EVP_PKEY_assign(pkey: PEVP_PKEY; typ: integer; key: pointer): integer; cdecl;
 function EVP_PKEY_CTX_ctrl(ctx: PEVP_PKEY_CTX; keytype: integer; optype: integer;
   cmd: integer; p1: integer; p2: pointer): integer; cdecl;
@@ -2689,6 +2739,10 @@ function SSL_CTX_set_min_proto_version(ctx: PSSL_CTX; version: integer): integer
   {$ifdef HASINLINE} inline; {$endif}
 function SSL_CTX_set_max_proto_version(ctx: PSSL_CTX; version: integer): integer;
   {$ifdef HASINLINE} inline; {$endif}
+function SSL_CTX_set1_groups_list(ctx: PSSL_CTX; list: PUtf8Char): integer;
+  {$ifdef HASINLINE} inline; {$endif}
+function SSL_get_negotiated_group(s: PSSL): integer;
+  {$ifdef HASINLINE} inline; {$endif}
 function SSL_set_tlsext_host_name(const s: PSSL; const name: RawUtf8): integer;
   {$ifdef HASINLINE} inline; {$endif}
 function SSL_CTX_set_tlsext_servername_callback(ctx: PSSL_CTX; cb: SSL_SNI_servername_cb): clong;
@@ -2708,6 +2762,7 @@ function BigNumFromDecimal(const Text: RawUtf8): PBIGNUM;
 function BigNumHexFromDecimal(const Text: RawUtf8): RawUtf8;
 function EVP_PKEY_CTX_set_rsa_padding(ctx: PEVP_PKEY_CTX; padding: integer): integer;
 function EVP_PKEY_CTX_set_rsa_mgf1_md(ctx: PEVP_PKEY_CTX; md: PEVP_MD): integer;
+function EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx: PEVP_PKEY_CTX; len: integer): integer;
 function EVP_PKEY_CTX_set_rsa_oaep_md(ctx: PEVP_PKEY_CTX; md: PEVP_MD): integer;
 function EVP_PKEY_assign_RSA(pkey: PEVP_PKEY; rsa: PRSA): integer;
 function EVP_PKEY_assign_EC_KEY(pkey: PEVP_PKEY; ec: PEC_KEY): integer;
@@ -2785,14 +2840,14 @@ function LoadCsr(const Der: RawByteString): PX509_REQ;
 function LoadCertificates(const Pem: RawUtf8; Max: integer = 0): PX509DynArray;
 
 /// retrieve the OS certificates store as PX509DynArray
-// - wrap LoadCertificates() over mormot.core.os.GetSystemStoreAsPem()
+// - wrap LoadCertificates() over mormot.core.os.security GetSystemStoreAsPem()
 // - an internal cache of PX509 instances is maintained
 function LoadCertificatesFromSystemStore(
   CertStores: TSystemCertificateStores = [scsCA, scsRoot];
   FlushCache: boolean = false; OnlySystemStore: boolean = false): PX509DynArray;
 
 /// retrieve all certificates of a given system store as PX509DynArray
-// - wrap LoadCertificates() over mormot.core.os.GetOneSystemStoreAsPem()
+// - wrap LoadCertificates() over mormot.core.os.security GetOneSystemStoreAsPem()
 // - an internal cache of PX509 instances is maintained
 function LoadCertificatesFromOneSystemStore(CertStore: TSystemCertificateStore;
   FlushCache: boolean = false): PX509DynArray;
@@ -2845,7 +2900,7 @@ function LoadPkcs12(const Der: RawByteString): PPKCS12;
 function ParsePkcs12(const Saved: RawByteString; const Password: SpiUtf8;
   out Cert: PX509; out PrivateKey: PEVP_PKEY; CA: PPstack_st_X509 = nil): boolean;
 
-/// low-level SCrypt hash computation as available since OpenSSL 3.x / 4.x
+/// low-level SCrypt hash computation with static OpenSSL 1.1 or OpenSSL 3.x / 4.x
 // - see http://www.tarsnap.com/scrypt.html and RFC 7914
 // - OpenSSL is slower than mormot.crypt.other.pas i386/x86_64 tuned SSE2 code:
 // $ on Win32:     RawSCrypt in 101ms, OpenSslScrypt in 157ms
@@ -2857,7 +2912,7 @@ function OpenSslSCrypt(const Password: RawUtf8; const Salt: RawByteString;
   N, R, P, DestLen: PtrUInt): RawByteString;
 
 type
-  /// a convenient PX509 array wrapper to leverage mormot.core.os.pas PEM cache
+  /// a convenient PX509 array wrapper to leverage mormot.core.os.security PEM cache
   {$ifdef USERECORDWITHMETHODS}
   TX509Cache = record
   {$else}
@@ -3012,6 +3067,44 @@ end;
 
 { ******************** Dynamically linked OpenSSL Library Functions }
 
+function OpenSslWinLocateEntry(const entries: TRawUtf8DynArray;
+  out majsel: integer): RawUtf8;
+var
+  p: PUtf8Char;
+  maj, min, minsel: integer;
+  i: PtrInt;
+begin // parse 'SOFTWARE\OpenSSL Corporation\OpenSSL-{maj}.{min}-OpenSSLProject'
+  result := '';
+  majsel := 0;
+  minsel := -1;
+  for i := 0 to high(entries) do
+  begin
+    p := pointer(entries[i]);
+    if not NetStartWith(p, 'OPENSSL-') then
+      continue;
+    inc(p, 8);
+    maj := GetCardinal(p);
+    if maj < majsel then
+      continue;
+    while p^ in ['0' .. '9'] do
+      inc(p);
+    if p^ <> '.' then
+      continue;
+    inc(p);
+    min := GetCardinal(p);
+    if (maj = majsel) and
+       (min < minsel) then
+      continue;
+    while p^ in ['0' .. '9'] do
+      inc(p);
+    if not NetStartWith(p, '-OPENSSLPROJECT') then
+      continue;
+    result := entries[i]; // found the highest version
+    majsel := maj;
+    minsel := min;
+  end;
+end;
+
 {$ifndef OPENSSLSTATIC}
 
 { --------- libssl entries }
@@ -3074,6 +3167,7 @@ type
     SSL_set_fd: function(s: PSSL; fd: integer): integer; cdecl;
     SSL_get_current_cipher: function(s: PSSL): PSSL_CIPHER; cdecl;
     SSL_CIPHER_description: function(p1: PSSL_CIPHER; buf: PUtf8Char; size: integer): PUtf8Char; cdecl;
+    SSL_group_to_name: function(s: PSSL; id: integer): PUtf8Char; cdecl;
     SSL_get_verify_result: function(ssl: PSSL): clong; cdecl;
     SSL_set_hostflags: procedure(s: PSSL; flags: cardinal); cdecl;
     SSL_load_client_CA_file: function(_file: PUtf8Char): Pstack_st_X509_NAME; cdecl;
@@ -3085,7 +3179,7 @@ type
   end;
 
 const
-  LIBSSL_ENTRIES: array[0..62] of PAnsiChar = (
+  LIBSSL_ENTRIES: array[0..63] of PAnsiChar = (
     'SSL_CTX_new',
     'SSL_CTX_free',
     'SSL_CTX_set_timeout',
@@ -3141,6 +3235,7 @@ const
     'SSL_set_fd',
     'SSL_get_current_cipher',
     'SSL_CIPHER_description',
+    '?SSL_group_to_name',        // OpenSSL 3.0+
     'SSL_get_verify_result',
     'SSL_set_hostflags',
     'SSL_load_client_CA_file',
@@ -3235,25 +3330,23 @@ end;
 
 type
   // OpenSSL 3.0 changed the SSL_CTX_set_options() parameter types to 64-bit
-  TSSL_CTX_set_options1 = function(ctx: PSSL_CTX; op: clong): clong; cdecl;
+  TSSL_CTX_set_options1 = function(ctx: PSSL_CTX; op: culong): culong; cdecl;
   TSSL_CTX_set_options3 = function(ctx: PSSL_CTX; op: qword): qword; cdecl;
-  TSSL_CTX_clear_options1 = function(ctx: PSSL_CTX; op: clong): clong; cdecl;
+  TSSL_CTX_clear_options1 = function(ctx: PSSL_CTX; op: culong): culong; cdecl;
   TSSL_CTX_clear_options3 = function(ctx: PSSL_CTX; op: qword): qword; cdecl;
 
 function SSL_CTX_set_options(ctx: PSSL_CTX; op: QWord): QWord;
 begin
-  // we publish a 32-bit 1.1 version anyway - enough for SSL_OP_LEGACY_SERVER_CONNECT
   if OpenSslVersion < OPENSSL3_VERNUM then
-    result := TSSL_CTX_set_options1(libssl.SSL_CTX_set_options)(ctx, op)
+    result := TSSL_CTX_set_options1(libssl.SSL_CTX_set_options)(ctx, culong(op))
   else
     result := TSSL_CTX_set_options3(libssl.SSL_CTX_set_options)(ctx, op);
 end;
 
 function SSL_CTX_clear_options(ctx: PSSL_CTX; op: QWord): QWord;
 begin
-  // we publish a 32-bit 1.1 version anyway
   if OpenSslVersion < OPENSSL3_VERNUM then
-    result := TSSL_CTX_clear_options1(libssl.SSL_CTX_clear_options)(ctx, op)
+    result := TSSL_CTX_clear_options1(libssl.SSL_CTX_clear_options)(ctx, culong(op))
   else
     result := TSSL_CTX_clear_options3(libssl.SSL_CTX_clear_options)(ctx, op);
 end;
@@ -3449,6 +3542,14 @@ begin
   result := libssl.SSL_CIPHER_description(p1, buf, size);
 end;
 
+function SSL_group_to_name(s: PSSL; id: integer): PUtf8Char;
+begin
+  if Assigned(libssl.SSL_group_to_name) then
+    result := libssl.SSL_group_to_name(s, id)
+  else
+    result := nil; // before OpenSSL 3.0
+end;
+
 function SSL_get_verify_result(ssl: PSSL): clong;
 begin
   result := libssl.SSL_get_verify_result(ssl);
@@ -3502,6 +3603,7 @@ type
     EVP_PKEY_size: function(pkey: PEVP_PKEY): integer; cdecl;
     EVP_PKEY_type: function(typ: integer): integer; cdecl;
     EVP_PKEY_id: function(pkey: PEVP_PKEY): integer; cdecl;
+    EVP_PKEY_get0_type_name: function(pkey: PEVP_PKEY): PUtf8Char; cdecl;
     EVP_PKEY_base_id: function(pkey: PEVP_PKEY): integer; cdecl;
     EVP_PKEY_bits: function(pkey: PEVP_PKEY): integer; cdecl;
     EVP_PKEY_free: procedure(pkey: PEVP_PKEY); cdecl;
@@ -3535,6 +3637,7 @@ type
     X509_get_issuer_name: function(a: PX509): PX509_NAME; cdecl;
     X509_get_subject_name: function(a: PX509): PX509_NAME; cdecl;
     X509_get_pubkey: function(x: PX509): PEVP_PKEY; cdecl;
+    X509_get0_pubkey: function(x: PX509): PEVP_PKEY; cdecl;
     X509_get_signature_nid: function(x: PX509): integer; cdecl;
     X509_get_signature_info: function(x: PX509; mdnid, pknid, secbits, flags: PInteger): integer; cdecl;
     X509_up_ref: function(x: PX509): integer; cdecl;
@@ -3558,6 +3661,7 @@ type
     PEM_write_bio_X509_REQ: function(bp: PBIO; x: PX509_REQ): integer; cdecl;
     X509_REQ_get_subject_name: function(req: PX509_REQ): PX509_NAME; cdecl;
     X509_REQ_get_pubkey: function(req: PX509_REQ): PEVP_PKEY; cdecl;
+    X509_REQ_get0_pubkey: function(req: PX509_REQ): PEVP_PKEY; cdecl;
     X509_REQ_set_pubkey: function(x: PX509_REQ; pkey: PEVP_PKEY): integer; cdecl;
     X509_getm_notBefore: function(x: PX509): PASN1_TIME; cdecl;
     X509_getm_notAfter: function(x: PX509): PASN1_TIME; cdecl;
@@ -3738,6 +3842,7 @@ type
     RSA_public_decrypt: function(flen: integer; from: PByte; _to: PByte; rsa: PRSA; padding: integer): integer; cdecl;
     RSA_private_decrypt: function(flen: integer; from: PByte; _to: PByte; rsa: PRSA; padding: integer): integer; cdecl;
     RSA_pkey_ctx_ctrl: function(ctx: PEVP_PKEY_CTX; optype: integer; cmd: integer; p1: integer; p2: pointer): integer; cdecl;
+    EVP_PKEY_CTX_set_rsa_pss_saltlen: function(ctx: PEVP_PKEY_CTX; len: integer): integer; cdecl;
     RSA_new: function: PRSA; cdecl;
     RSA_free: procedure(r: PRSA); cdecl;
     i2d_PrivateKey_bio: function(bp: PBIO; pkey: PEVP_PKEY): integer; cdecl;
@@ -3824,6 +3929,10 @@ type
     EVP_PKEY_paramgen: function(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
     EVP_PKEY_keygen_init: function(ctx: PEVP_PKEY_CTX): integer; cdecl;
     EVP_PKEY_keygen: function(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
+    EVP_PKEY_encapsulate_init: function(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+    EVP_PKEY_encapsulate: function(ctx: PEVP_PKEY_CTX; wrapped: PByte; wrappedlen: PPtrUInt; secret: PByte; secretlen: PPtrUInt): integer; cdecl;
+    EVP_PKEY_decapsulate_init: function(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+    EVP_PKEY_decapsulate: function(ctx: PEVP_PKEY_CTX; secret: PByte; secretlen: PPtrUInt; wrapped: PByte; wrappedlen: PtrUInt): integer; cdecl;
     EVP_PKEY_assign: function(pkey: PEVP_PKEY; typ: integer; key: pointer): integer; cdecl;
     EVP_PKEY_CTX_ctrl: function(ctx: PEVP_PKEY_CTX; keytype: integer; optype: integer; cmd: integer; p1: integer; p2: pointer): integer; cdecl;
     EVP_PKEY_CTX_set1_pbe_pass: function(ctx: PEVP_PKEY_CTX; pass: PAnsiChar; passlen: integer): integer; cdecl;
@@ -3854,7 +3963,7 @@ type
   end;
 
 const
-  LIBCRYPTO_ENTRIES: array[0..358] of PAnsiChar = (
+  LIBCRYPTO_ENTRIES: array[0..366] of PAnsiChar = (
     'CRYPTO_malloc',
     'CRYPTO_set_mem_functions',
     'CRYPTO_free',
@@ -3867,6 +3976,7 @@ const
     'EVP_PKEY_get_size EVP_PKEY_size', // OpenSSL 3.0 / 1.1 alternate names
     'EVP_PKEY_type',
     'EVP_PKEY_get_id EVP_PKEY_id',
+    '?EVP_PKEY_get0_type_name', // OpenSSL 3.0+
     'EVP_PKEY_get_base_id EVP_PKEY_base_id',
     'EVP_PKEY_get_bits EVP_PKEY_bits',
     'EVP_PKEY_free',
@@ -3900,6 +4010,7 @@ const
     'X509_get_issuer_name',
     'X509_get_subject_name',
     'X509_get_pubkey',
+    'X509_get0_pubkey',
     'X509_get_signature_nid',
     '?X509_get_signature_info',
     'X509_up_ref',
@@ -3923,6 +4034,7 @@ const
     'PEM_write_bio_X509_REQ',
     'X509_REQ_get_subject_name',
     'X509_REQ_get_pubkey',
+    'X509_REQ_get0_pubkey',
     'X509_REQ_set_pubkey',
     'X509_getm_notBefore',
     'X509_getm_notAfter',
@@ -4102,6 +4214,7 @@ const
     'RSA_public_decrypt',
     'RSA_private_decrypt',
     '?RSA_pkey_ctx_ctrl',
+    '?EVP_PKEY_CTX_set_rsa_pss_saltlen', // function since OpenSSL 3.x
     'RSA_new',
     'RSA_free',
     'i2d_PrivateKey_bio',
@@ -4187,6 +4300,10 @@ const
     'EVP_PKEY_paramgen',
     'EVP_PKEY_keygen_init',
     'EVP_PKEY_keygen',
+    '?EVP_PKEY_encapsulate_init', // OpenSSL 3.0+
+    '?EVP_PKEY_encapsulate',
+    '?EVP_PKEY_decapsulate_init',
+    '?EVP_PKEY_decapsulate',
     'EVP_PKEY_assign',
     'EVP_PKEY_CTX_ctrl',
     '?EVP_PKEY_CTX_set1_pbe_pass', // macros, not real functions on OpenSSL 1.1
@@ -4280,6 +4397,14 @@ end;
 function EVP_PKEY_id(pkey: PEVP_PKEY): integer;
 begin
   result := libcrypto.EVP_PKEY_id(pkey);
+end;
+
+function EVP_PKEY_get0_type_name(pkey: PEVP_PKEY): PUtf8Char;
+begin
+  if Assigned(libcrypto.EVP_PKEY_get0_type_name) then
+    result := libcrypto.EVP_PKEY_get0_type_name(pkey)
+  else
+    result := nil; // before OpenSSL 3.0
 end;
 
 function EVP_PKEY_base_id(pkey: PEVP_PKEY): integer;
@@ -4460,6 +4585,11 @@ begin
   result := libcrypto.X509_get_pubkey(x);
 end;
 
+function X509_get0_pubkey(x: PX509): PEVP_PKEY;
+begin
+  result := libcrypto.X509_get0_pubkey(x);
+end;
+
 function X509_get_signature_nid(x: PX509): integer;
 begin
   result := libcrypto.X509_get_signature_nid(x);
@@ -4576,6 +4706,11 @@ end;
 function X509_REQ_get_pubkey(req: PX509_REQ): PEVP_PKEY;
 begin
   result := libcrypto.X509_REQ_get_pubkey(req);
+end;
+
+function X509_REQ_get0_pubkey(req: PX509_REQ): PEVP_PKEY;
+begin
+  result := libcrypto.X509_REQ_get0_pubkey(req);
 end;
 
 function X509_REQ_set_pubkey(x: PX509_REQ; pkey: PEVP_PKEY): integer;
@@ -5975,6 +6110,40 @@ begin
   result := libcrypto.EVP_PKEY_keygen(ctx, ppkey);
 end;
 
+function EVP_PKEY_encapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer;
+begin
+  if Assigned(libcrypto.EVP_PKEY_encapsulate_init) then
+    result := libcrypto.EVP_PKEY_encapsulate_init(ctx, params)
+  else
+    result := 0; // before OpenSSL 3.0
+end;
+
+function EVP_PKEY_encapsulate(ctx: PEVP_PKEY_CTX; wrapped: PByte;
+  wrappedlen: PPtrUInt; secret: PByte; secretlen: PPtrUInt): integer;
+begin
+  if Assigned(libcrypto.EVP_PKEY_encapsulate) then
+    result := libcrypto.EVP_PKEY_encapsulate(ctx, wrapped, wrappedlen, secret, secretlen)
+  else
+    result := 0; // before OpenSSL 3.0
+end;
+
+function EVP_PKEY_decapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer;
+begin
+  if Assigned(libcrypto.EVP_PKEY_decapsulate_init) then
+    result := libcrypto.EVP_PKEY_decapsulate_init(ctx, params)
+  else
+    result := 0; // before OpenSSL 3.0
+end;
+
+function EVP_PKEY_decapsulate(ctx: PEVP_PKEY_CTX; secret: PByte;
+  secretlen: PPtrUInt; wrapped: PByte; wrappedlen: PtrUInt): integer;
+begin
+  if Assigned(libcrypto.EVP_PKEY_decapsulate) then
+    result := libcrypto.EVP_PKEY_decapsulate(ctx, secret, secretlen, wrapped, wrappedlen)
+  else
+    result := 0; // before OpenSSL 3.0
+end;
+
 function EVP_PKEY_assign(pkey: PEVP_PKEY; typ: integer; key: pointer): integer;
 begin
   result := libcrypto.EVP_PKEY_assign(pkey, typ, key);
@@ -6206,44 +6375,6 @@ begin
   result := openssl_initialized = lsAvailable;
 end;
 
-function OpenSslWinLocateEntry(const entries: TRawUtf8DynArray;
-  out majsel: integer): RawUtf8;
-var
-  p: PUtf8Char;
-  maj, min, minsel: integer;
-  i: PtrInt;
-begin // parse 'SOFTWARE\OpenSSL Corporation\OpenSSL-{maj}.{min}-OpenSSLProject'
-  result := '';
-  majsel := 0;
-  minsel := -1;
-  for i := 0 to high(entries) do
-  begin
-    p := pointer(entries[i]);
-    if not NetStartWith(p, 'OPENSSL-') then
-      continue;
-    inc(p, 8);
-    maj := GetCardinal(p);
-    if maj < majsel then
-      continue;
-    while p^ in ['0' .. '9'] do
-      inc(p);
-    if p^ <> '.' then
-      continue;
-    inc(p);
-    min := GetCardinal(p);
-    if (maj = majsel) and
-       (min < minsel) then
-      continue;
-    while p^ in ['0' .. '9'] do
-      inc(p);
-    if not NetStartWith(p, '-OPENSSLPROJECT') then
-      continue;
-    result := entries[i]; // found the highest version
-    majsel := maj;
-    minsel := min;
-  end;
-end;
-
 {$ifdef OSWINDOWS}
 {$ifdef CPU32}
 function OpenSslWinLocate: TFileName;
@@ -6310,19 +6441,19 @@ begin
       if libcryptoname = '' then
       begin
         {$ifndef NOOPENSSL1}
-        libexe1 := Executable.ProgramFilePath + LIB_CRYPTO1;
+        libexe1 := LibraryLocalName(LIB_CRYPTO1);
         if not FileExists(libexe1) then
           libexe1 := '';
         libsys1 := libenv + LIB_CRYPTO1;
         {$endif NOOPENSSL1}
         {$ifndef NOOPENSSL3}
-        libexe3 := Executable.ProgramFilePath + LIB_CRYPTO3;
+        libexe3 := LibraryLocalName(LIB_CRYPTO3);
         if not FileExists(libexe3) then
           libexe3 := '';
         libsys3 := libenv + LIB_CRYPTO3;
         {$endif NOOPENSSL3}
         {$ifndef NOOPENSSL4}
-        libexe4 := Executable.ProgramFilePath + LIB_CRYPTO4;
+        libexe4 := LibraryLocalName(LIB_CRYPTO4);
         if not FileExists(libexe4) then
           libexe4 := '';
         libsys4 := libenv + LIB_CRYPTO4;
@@ -6334,7 +6465,7 @@ begin
         libcryptoname,
         // try with the global variable
         OpenSslDefaultCrypto,
-        // try from executable folder
+        // try from application-local native library folder
         libexe4,
         libexe3,
         libexe1,
@@ -6487,15 +6618,25 @@ function SSL_CTX_set_alpn_protos(ctx: PSSL_CTX;
 function SSL_CTX_ctrl(ctx: PSSL_CTX; cmd: integer; larg: clong; parg: pointer): clong; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_ctrl';
 
-// FIXME: op is culong since OpenSSL 3.x
-function SSL_CTX_set_options(ctx: PSSL_CTX; op: cardinal): cardinal; cdecl;
+// keep the C unsigned long ABI for static OpenSSL 1.1 on all targets
+function SSL_CTX_set_options11(ctx: PSSL_CTX; op: culong): culong; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_set_options';
+
+function SSL_CTX_set_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
+begin
+  result := SSL_CTX_set_options11(ctx, culong(op));
+end;
 
 function SSL_CTX_set_session_id_context(ctx: PSSL_CTX; sid_ctx: pointer; sid_ctx_len: cardinal): integer; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_set_session_id_context';
 
-function SSL_CTX_clear_options(ctx: PSSL_CTX; op: cardinal): cardinal; cdecl;
+function SSL_CTX_clear_options11(ctx: PSSL_CTX; op: culong): culong; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_clear_options';
+
+function SSL_CTX_clear_options(ctx: PSSL_CTX; op: QWord): QWord; cdecl;
+begin
+  result := SSL_CTX_clear_options11(ctx, culong(op));
+end;
 
 function SSL_CTX_callback_ctrl(p1: PSSL_CTX; p2: integer; p3: SSL_CTX_callback_ctrl_): clong; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_callback_ctrl';
@@ -6587,7 +6728,7 @@ procedure SSL_CTX_set_default_passwd_cb_userdata(ctx: PSSL_CTX; u: pointer); cde
 function SSL_CTX_use_PrivateKey_file(ctx: PSSL_CTX; _file: PUtf8Char; typ: integer): integer; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_use_PrivateKey_file';
 
-function SSL_CTX_set_cipher_list(p1: PSSL_CTX; str: PUtf8Char): integer; cdecl;
+function SSL_CTX_set_cipher_list(ctx: PSSL_CTX; str: PUtf8Char): integer; cdecl;
   external LIB_SSL name _PU + 'SSL_CTX_set_cipher_list';
 
 // only OpenSSL 1.1 is supported yet as static linking
@@ -6609,6 +6750,11 @@ function SSL_get_current_cipher(s: PSSL): PSSL_CIPHER; cdecl;
 
 function SSL_CIPHER_description(p1: PSSL_CIPHER; buf: PUtf8Char; size: integer): PUtf8Char; cdecl;
   external LIB_SSL name _PU + 'SSL_CIPHER_description';
+
+function SSL_group_to_name(s: PSSL; id: integer): PUtf8Char; cdecl;
+begin
+  result := nil; // only OpenSSL 1.1 is supported yet as static linking
+end;
 
 function SSL_get_verify_result(ssl: PSSL): clong; cdecl;
   external LIB_SSL name _PU + 'SSL_get_verify_result';
@@ -6678,6 +6824,11 @@ function EVP_PKEY_type(typ: integer): integer; cdecl;
 
 function EVP_PKEY_id(pkey: PEVP_PKEY): integer; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_id';
+
+function EVP_PKEY_get0_type_name(pkey: PEVP_PKEY): PUtf8Char; cdecl;
+begin
+  result := nil; // only OpenSSL 1.1 is supported yet as static linking
+end;
 
 function EVP_PKEY_base_id(pkey: PEVP_PKEY): integer; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_base_id';
@@ -6776,6 +6927,9 @@ function X509_get_subject_name(a: PX509): PX509_NAME; cdecl;
 function X509_get_pubkey(x: PX509): PEVP_PKEY; cdecl;
   external LIB_CRYPTO name _PU + 'X509_get_pubkey';
 
+function X509_get0_pubkey(x: PX509): PEVP_PKEY; cdecl;
+  external LIB_CRYPTO name _PU + 'X509_get0_pubkey';
+
 function X509_get_signature_nid(x: PX509): integer; cdecl;
   external LIB_CRYPTO name _PU + 'X509_get_signature_nid';
 
@@ -6845,6 +6999,9 @@ function X509_REQ_get_subject_name(req: PX509_REQ): PX509_NAME; cdecl;
 
 function X509_REQ_get_pubkey(req: PX509_REQ): PEVP_PKEY; cdecl;
   external LIB_CRYPTO name _PU + 'X509_REQ_get_pubkey';
+
+function X509_REQ_get0_pubkey(req: PX509_REQ): PEVP_PKEY; cdecl;
+  external LIB_CRYPTO name _PU + 'X509_REQ_get0_pubkey';
 
 function X509_REQ_set_pubkey(x: PX509_REQ; pkey: PEVP_PKEY): integer; cdecl;
   external LIB_CRYPTO name _PU + 'X509_REQ_set_pubkey';
@@ -7492,12 +7649,6 @@ function EVP_CIPHER_CTX_set_padding(c: PEVP_CIPHER_CTX; pad: integer): integer; 
 function EVP_CIPHER_CTX_iv(ctx: PEVP_CIPHER_CTX): PByte; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_CIPHER_CTX_iv';
 
-function EVP_MD_CTX_new(): PEVP_MD_CTX; cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_MD_CTX_new';
-
-procedure EVP_MD_CTX_free(ctx: PEVP_MD_CTX); cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_MD_CTX_free';
-
 function EVP_MD_CTX_md(ctx: PEVP_MD_CTX): PEVP_MD; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_MD_CTX_md';
 
@@ -7691,6 +7842,28 @@ function EVP_PKEY_keygen_init(ctx: PEVP_PKEY_CTX): integer; cdecl;
 function EVP_PKEY_keygen(ctx: PEVP_PKEY_CTX; ppkey: PPEVP_PKEY): integer; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_keygen';
 
+function EVP_PKEY_encapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+begin
+  result := 0; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
+function EVP_PKEY_encapsulate(ctx: PEVP_PKEY_CTX; wrapped: PByte;
+  wrappedlen: PPtrUInt; secret: PByte; secretlen: PPtrUInt): integer; cdecl;
+begin
+  result := 0; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
+function EVP_PKEY_decapsulate_init(ctx: PEVP_PKEY_CTX; params: pointer): integer; cdecl;
+begin
+  result := 0; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
+function EVP_PKEY_decapsulate(ctx: PEVP_PKEY_CTX; secret: PByte;
+  secretlen: PPtrUInt; wrapped: PByte; wrappedlen: PtrUInt): integer; cdecl;
+begin
+  result := 0; // only OpenSSL 1.1 is supported yet as static linking
+end;
+
 function EVP_PKEY_assign(pkey: PEVP_PKEY; typ: integer; key: pointer): integer; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_assign';
 
@@ -7698,22 +7871,43 @@ function EVP_PKEY_CTX_ctrl(ctx: PEVP_PKEY_CTX; keytype: integer; optype: integer
   cmd: integer; p1: integer; p2: pointer): integer; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_ctrl';
 
+function ScryptCtrlUInt64(ctx: PEVP_PKEY_CTX; keytype, optype,
+  cmd: integer; value: QWord): integer;
+begin
+  result := EVP_PKEY_CTX_ctrl(ctx, keytype, optype, cmd, 0, @value);
+end;
+
 function EVP_PKEY_CTX_set1_pbe_pass(ctx: PEVP_PKEY_CTX;
-  pass: PAnsiChar; passlen: integer): integer; cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_set1_pbe_pass';
+  pass: PAnsiChar; passlen: integer): integer;
+begin
+  result := EVP_PKEY_CTX_ctrl(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_PASS, passlen, pass);
+end;
 
 function EVP_PKEY_CTX_set1_scrypt_salt(ctx: PEVP_PKEY_CTX;
-  salt: PByte; saltlen: integer): integer; cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_set1_scrypt_salt';
+  salt: PByte; saltlen: integer): integer;
+begin
+  result := EVP_PKEY_CTX_ctrl(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_SCRYPT_SALT, saltlen, salt);
+end;
 
-function EVP_PKEY_CTX_set_scrypt_N(ctx: PEVP_PKEY_CTX; n: QWord): integer; cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_set_scrypt_N';
+function EVP_PKEY_CTX_set_scrypt_N(ctx: PEVP_PKEY_CTX; n: QWord): integer;
+begin
+  result := ScryptCtrlUInt64(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_SCRYPT_N, n);
+end;
 
-function EVP_PKEY_CTX_set_scrypt_r(ctx: PEVP_PKEY_CTX; r: QWord): integer; cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_set_scrypt_r';
+function EVP_PKEY_CTX_set_scrypt_r(ctx: PEVP_PKEY_CTX; r: QWord): integer;
+begin
+  result := ScryptCtrlUInt64(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_SCRYPT_R, r);
+end;
 
-function EVP_PKEY_CTX_set_scrypt_p(ctx: PEVP_PKEY_CTX; p: QWord): integer; cdecl;
-  external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_set_scrypt_p';
+function EVP_PKEY_CTX_set_scrypt_p(ctx: PEVP_PKEY_CTX; p: QWord): integer;
+begin
+  result := ScryptCtrlUInt64(ctx, -1, EVP_PKEY_OP_DERIVE,
+    EVP_PKEY_CTRL_SCRYPT_P, p);
+end;
 
 function EVP_PKEY_CTX_new(pkey: PEVP_PKEY; e: PENGINE): PEVP_PKEY_CTX; cdecl;
   external LIB_CRYPTO name _PU + 'EVP_PKEY_CTX_new';
@@ -7927,6 +8121,19 @@ begin
     result := nil
   else
     result := SSL_get_current_cipher(@self);
+end;
+
+function SSL.GroupName: PUtf8Char;
+var
+  id: integer;
+begin
+  result := nil;
+  if (@self = nil) or
+     (OpenSslVersion < OPENSSL3_VERNUM) then // unknown ctrl on OpenSSL 1.1
+    exit;
+  id := SSL_get_negotiated_group(@self);
+  if id <> 0 then // 0 = NID_undef e.g. for a TLS 1.2 RSA key exchange
+    result := SSL_group_to_name(@self, id);
 end;
 
 function SSL.PeerChain: Pstack_st_X509;
@@ -8199,7 +8406,7 @@ begin
   if @self = nil then
     result := nil
   else
-    result := X509_REQ_get_pubkey(@self);
+    result := X509_REQ_get0_pubkey(@self); // no reference count increment
 end;
 
 function X509_REQ.Verify(pkey: PEVP_PKEY): boolean;
@@ -8212,17 +8419,8 @@ begin
 end;
 
 function X509_REQ.VerifySelf: boolean;
-var
-  pkey: PEVP_PKEY;
 begin
-  result := false;
-  if @self = nil then
-    exit;
-  pkey := X509_REQ_get_pubkey(@self);
-  if pkey = nil then
-    exit;
-  result := Verify(pkey);
-  pkey.Free;
+  result := Verify(GetPublicKey); // both methods do check for nil
 end;
 
 const
@@ -9599,7 +9797,7 @@ begin
   if @self = nil then
     result := nil
   else
-    result := X509_get_pubkey(@self);
+    result := X509_get0_pubkey(@self); // no reference count increment
 end;
 
 function X509.SerialNumber: RawUtf8;
@@ -10293,6 +10491,7 @@ end;
 function EVP_PKEY.Sign(Algo: PEVP_MD; Msg: pointer; Len: integer): RawByteString;
 var
   ctx: PEVP_MD_CTX;
+  pctx: PEVP_PKEY_CTX;
   s: PtrUInt;
 begin
   // expects @self to be a private key
@@ -10302,7 +10501,14 @@ begin
   try
     // note: ED25519 requires single-pass EVP_DigestSign()
     s := 0;
-    if (EVP_DigestSignInit(ctx, nil, Algo, nil, @self) = OPENSSLSUCCESS) and
+    // RSA-PSS (e.g. JWA PS256/384/512) expects salt length = digest length:
+    // OpenSSL may default to the maximum length, which other implementations
+    // reject - MGF1 already defaults to the signature digest
+    pctx := nil;
+    if (EVP_DigestSignInit(ctx, @pctx, Algo, nil, @self) = OPENSSLSUCCESS) and
+       ((Algo = nil) or
+        (EVP_PKEY_id(@self) <> EVP_PKEY_RSA_PSS) or
+        (EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) = OPENSSLSUCCESS)) and
        (EVP_DigestSign(ctx, nil, s, Msg, Len) = OPENSSLSUCCESS) then
     begin
       SetLength(result, s); // here size is maximum s bytes
@@ -10390,11 +10596,17 @@ begin
 end;
 
 function EVP_PKEY.AlgoName: RawUtf8;
+var
+  id: integer;
 begin
-  if @self <> nil then
-    result := OBJ_nid2sn(EVP_PKEY_id(@self))
-  else
-    FastAssignNew(result);
+  FastAssignNew(result);
+  if @self = nil then
+    exit;
+  id := EVP_PKEY_id(@self);
+  if id >= 0 then
+    result := OBJ_nid2sn(id)
+  else // -1 = decoded key with no legacy NID, e.g. ML-DSA with OpenSSL 3.5+
+    result := EVP_PKEY_get0_type_name(@self);
 end;
 
 procedure EVP_PKEY.Free;
@@ -10618,6 +10830,72 @@ begin
   FastSetRawByteString(x, pub + 1, publen);
   FastSetRawByteString(y, pub + publen + 1, publen);
   OPENSSL_free(pub);
+end;
+
+function EVP_PKEY.Encapsulate(out Cipher, Secret: RawByteString): boolean;
+var
+  ctx: PEVP_PKEY_CTX;
+  clen, slen: PtrUInt;
+begin
+  // expects @self to be a public (or private) key
+  result := false;
+  if @self = nil then
+    exit;
+  ctx := EVP_PKEY_CTX_new(@self, nil);
+  if ctx = nil then
+    exit;
+  try
+    result :=
+      (EVP_PKEY_encapsulate_init(ctx, nil) = OPENSSLSUCCESS) and
+      (EVP_PKEY_encapsulate(ctx, nil, @clen, nil, @slen) = OPENSSLSUCCESS) and
+      (EVP_PKEY_encapsulate(ctx,
+         FastNewRawByteString(Cipher, clen), @clen,
+         FastNewRawByteString(Secret, slen), @slen) = OPENSSLSUCCESS);
+  finally
+    EVP_PKEY_CTX_free(ctx);
+  end;
+  if result then
+  begin
+    FakeSetLength(Cipher, clen);
+    FakeSetLength(Secret, slen);
+    exit;
+  end;
+  FillZero(Secret);
+  Cipher := '';
+  Secret := '';
+end;
+
+function EVP_PKEY.Decapsulate(const Cipher: RawByteString;
+  out Secret: RawByteString): boolean;
+var
+  ctx: PEVP_PKEY_CTX;
+  slen: PtrUInt;
+begin
+  // expects @self to be a private key
+  result := false;
+  if @self = nil then
+    exit;
+  ctx := EVP_PKEY_CTX_new(@self, nil);
+  if ctx = nil then
+    exit;
+  try
+    result :=
+      (EVP_PKEY_decapsulate_init(ctx, nil) = OPENSSLSUCCESS) and
+      (EVP_PKEY_decapsulate(ctx, nil, @slen,
+         pointer(Cipher), length(Cipher)) = OPENSSLSUCCESS) and
+      (EVP_PKEY_decapsulate(ctx,
+         FastNewRawByteString(Secret, slen), @slen,
+         pointer(Cipher), length(Cipher)) = OPENSSLSUCCESS);
+  finally
+    EVP_PKEY_CTX_free(ctx);
+  end;
+  if result then
+  begin
+    FakeSetLength(Secret, slen);
+    exit;
+  end;
+  FillZero(Secret);
+  Secret := '';
 end;
 
 
@@ -10860,6 +11138,16 @@ begin
   result := SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MAX_PROTO_VERSION, version, nil);
 end;
 
+function SSL_CTX_set1_groups_list(ctx: PSSL_CTX; list: PUtf8Char): integer;
+begin
+  result := SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, list);
+end;
+
+function SSL_get_negotiated_group(s: PSSL): integer;
+begin
+  result := SSL_ctrl(s, SSL_CTRL_GET_NEGOTIATED_GROUP, 0, nil);
+end;
+
 function SSL_set_tlsext_host_name(const s: PSSL; const name: RawUtf8): integer;
 begin
   result := SSL_ctrl(s, SSL_CTRL_SET_TLSEXT_HOSTNAME,
@@ -10980,6 +11268,17 @@ begin
   result := {$ifndef OPENSSLSTATIC}libcrypto.{$endif}RSA_pkey_ctx_ctrl(ctx,
     EVP_PKEY_OP_TYPE_SIG or EVP_PKEY_OP_TYPE_CRYPT,
     EVP_PKEY_CTRL_RSA_MGF1_MD, 0, md);
+end;
+
+function EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx: PEVP_PKEY_CTX; len: integer): integer;
+begin
+  {$ifndef OPENSSLSTATIC}
+  if Assigned(libcrypto.EVP_PKEY_CTX_set_rsa_pss_saltlen) then
+    result := libcrypto.EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx, len)
+  else
+  {$endif OPENSSLSTATIC}
+    // OpenSSL 1.1 macro - use the guarded wrapper and no version-specific mask
+    result := RSA_pkey_ctx_ctrl(ctx, -1, EVP_PKEY_CTRL_RSA_PSS_SALTLEN, len, nil);
 end;
 
 function EVP_PKEY_assign_RSA(pkey: PEVP_PKEY; rsa: PRSA): integer;
@@ -11281,6 +11580,8 @@ function OpenSslSCrypt(const Password: RawUtf8; const Salt: RawByteString;
 var
   ctx: PEVP_PKEY_CTX;
   len: PtrUInt;
+  pwd, slt: pointer;
+  empty: byte;
 begin
   FastAssignNew(result);
   // validate parameters
@@ -11296,10 +11597,18 @@ begin
   ctx := EVP_PKEY_CTX_new_id(EVP_PKEY_SCRYPT, nil);
   if ctx <> nil then
   try
+    // OpenSSL 1.1 rejects nil data pointers even for a zero-length input.
+    empty := 0;
+    pwd := pointer(Password);
+    if pwd = nil then
+      pwd := @empty;
+    slt := pointer(Salt);
+    if slt = nil then
+      slt := @empty;
     // setup parameters
     if (EVP_PKEY_derive_init(ctx) <= 0) or
-       (EVP_PKEY_CTX_set1_pbe_pass(ctx, pointer(Password), Length(Password)) <= 0) or
-       (EVP_PKEY_CTX_set1_scrypt_salt(ctx, pointer(Salt), length(Salt)) <= 0) or
+       (EVP_PKEY_CTX_set1_pbe_pass(ctx, PAnsiChar(pwd), Length(Password)) <= 0) or
+       (EVP_PKEY_CTX_set1_scrypt_salt(ctx, PByte(slt), length(Salt)) <= 0) or
        (EVP_PKEY_CTX_set_scrypt_N(ctx, N) <= 0) or
        (EVP_PKEY_CTX_set_scrypt_r(ctx, R) <= 0) or
        (EVP_PKEY_CTX_set_scrypt_p(ctx, P) <= 0) then
@@ -11369,6 +11678,7 @@ type
     fSsl: PSSL;
     fPeer: PX509;
     fCipherName, fServerAddress: RawUtf8;
+    fVerifiedClientCertificate: RawByteString;
     fClientSide: boolean;
     fDoSslShutdown: boolean;
     procedure CheckRes(const method: ShortString; res: integer = 0);
@@ -11392,6 +11702,7 @@ type
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
+    function VerifiedClientCertificate: RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     function ReceivePending: integer;
     function Send(Buffer: pointer; var Length: integer): TNetResult;
@@ -11710,7 +12021,8 @@ begin
   cb := nil;
   if fContext^.IgnoreCertificateErrors and
      (fClientSide or
-      not fContext^.ClientCertificateAuthentication) then // support mTLS
+      not (fContext^.ClientCertificateAuthentication or
+           fContext^.ClientCertificateOptional)) then
     mode := SSL_VERIFY_NONE
   else
   begin
@@ -11728,7 +12040,8 @@ begin
         SSL_CTX_load_verify_locations(
           fCtx, pointer(fContext^.CACertificatesFile), nil));
       if (not fClientSide) and
-         fContext^.ClientCertificateAuthentication then
+         (fContext^.ClientCertificateAuthentication or
+          fContext^.ClientCertificateOptional) then
       begin
         canames := SSL_load_client_CA_file(pointer(fContext^.CACertificatesFile));
         if canames = nil then
@@ -11745,7 +12058,8 @@ begin
       CheckRes('SetupCtx add raw CA',
         ord(SSL_CTX_get_cert_store(fCtx)^.AddCertificates(trusted)));
       if (not fClientSide) and
-         fContext^.ClientCertificateAuthentication then
+         (fContext^.ClientCertificateAuthentication or
+          fContext^.ClientCertificateOptional) then
         for i := 0 to high(trusted) do
           if trusted[i] <> nil then
             CheckRes('SetupCtx add_client_CA',
@@ -11866,6 +12180,9 @@ begin
     CheckRes('SetupCtx set_ciphersuites',
       SSL_CTX_set_ciphersuites(fCtx, pointer(fContext^.CipherSuites)));
   end;
+  if fContext^.Groups <> '' then // keep the OpenSSL default groups otherwise
+    CheckRes('SetupCtx set1_groups_list',
+      SSL_CTX_set1_groups_list(fCtx, pointer(fContext^.Groups)));
   if not fClientSide then
   begin
     opt := SSL_OP_CIPHER_SERVER_PREFERENCE;
@@ -11954,7 +12271,7 @@ end;
 procedure TOpenSslNetTls.AfterAccept(Socket: TNetSocket;
   const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8);
 
-  procedure DoPeerValidateCallback;
+  procedure SaveClientCertificate;
   var
     cert: PX509;
     context: TNetTlsContext; // local transient thread-safe context
@@ -11962,23 +12279,31 @@ procedure TOpenSslNetTls.AfterAccept(Socket: TNetSocket;
   begin
     cert := fSsl.PeerCertificate; // SSL_get_peer_certificate() needs X509_free
     if cert = nil then
-      raise EOpenSslNetTls.Create(
-        'AfterAccept: missing required client certificate');
+    begin
+      if BoundContext.ClientCertificateAuthentication then
+        raise EOpenSslNetTls.Create(
+          'AfterAccept: missing required client certificate');
+      exit;
+    end;
     try
-      context := BoundContext;
-      context.PeerCert := cert;
-      context.CipherName := GetCipherName;
-      if CipherName <> nil then
-        CipherName^ := context.CipherName;
-      context.PeerIssuer := cert^.IssuerName;
-      context.PeerSubject := cert^.SubjectName;
-      context.PeerInfo := '';
-      context.LastError := '';
-      verified := fSsl.IsVerified(@context.LastError);
-      if context.WithPeerInfo or
-         not verified then
-        context.PeerInfo := cert^.PeerInfo;
-      context.OnAfterPeerValidate(Socket, @context, fSsl, cert);
+      verified := fSsl.IsVerified;
+      if Assigned(BoundContext.OnAfterPeerValidate) then
+      begin
+        context := BoundContext;
+        context.PeerCert := cert;
+        context.CipherName := GetCipherName;
+        context.PeerIssuer := cert^.IssuerName;
+        context.PeerSubject := cert^.SubjectName;
+        context.PeerInfo := '';
+        context.LastError := '';
+        if context.WithPeerInfo or not verified then
+          context.PeerInfo := cert^.PeerInfo;
+        if not verified then
+          fSsl.IsVerified(@context.LastError);
+        context.OnAfterPeerValidate(Socket, @context, fSsl, cert);
+      end;
+      if verified then
+        fVerifiedClientCertificate := cert^.ToBinary;
     finally
       cert^.Free;
     end;
@@ -11990,6 +12315,7 @@ var
 begin
   // this method is called on the Server side for each accepted client TCP socket
   fSocket := Socket;
+  fVerifiedClientCertificate := '';
   fContext := @BoundContext; // main context may be shared e.g. for TAsyncServer
   // reset output information
   fLastError := LastError;
@@ -12008,11 +12334,10 @@ begin
     // server TLS negotiation with server
     CheckProc(@SSL_accept, 'AfterAccept SSL_accept');
     fDoSslShutdown := true; // need explicit SSL_shutdown() at closing
-    // support optional OnAfterPeerValidate callback on mTLS
-    if BoundContext.ClientCertificateAuthentication and
-       Assigned(BoundContext.OnAfterPeerValidate) then
-      DoPeerValidateCallback
-    else if CipherName <> nil then
+    if BoundContext.ClientCertificateAuthentication or
+       BoundContext.ClientCertificateOptional then
+      SaveClientCertificate;
+    if CipherName <> nil then
       CipherName^ := GetCipherName;
   finally
     fLastError := nil; // main fContext is shared, but not as error state
@@ -12021,9 +12346,19 @@ begin
 end;
 
 function TOpenSslNetTls.GetCipherName: RawUtf8;
+var
+  grp: PUtf8Char;
 begin
   if fCipherName = '' then
+  begin
     fCipherName := fSsl.CurrentCipher.Description;
+    grp := fSsl.GroupName; // e.g. ' Group=X25519MLKEM768' on OpenSSL 3.0+
+    if grp <> nil then
+    begin
+      AppendShortToUtf8(' Group=', fCipherName);
+      AppendBufferToUtf8(grp, StrLen(grp), fCipherName);
+    end;
+  end;
   result := fCipherName;
 end;
 
@@ -12052,6 +12387,11 @@ begin
   if SignHashName <> nil then
     SignHashName^ := x^.GetSignatureHash;
   x^.Free;
+end;
+
+function TOpenSslNetTls.VerifiedClientCertificate: RawByteString;
+begin
+  result := fVerifiedClientCertificate;
 end;
 
 procedure TOpenSslNetTls.CleanShutdown;
@@ -12161,10 +12501,13 @@ begin
   end;
   tix := GetTickCount64;
   if endtix = 0 then
-    endtix := tix + 5000 // never loop forever
-  else if tix > endtix then
+    endtix := tix + 5000; // never loop forever
+  if tix >= endtix then
     raise EOpenSslNetTls.CreateFmt('%s timeout', [ctx]);
-  fSocket.WaitFor(100, ne);
+  if endtix - tix < 100 then
+    fSocket.WaitFor(integer(endtix - tix), ne)
+  else
+    fSocket.WaitFor(100, ne);
 end;
 
 procedure TOpenSslNetTls.CheckProc(proc: TOpenSSLProc; const ctx: ShortString);
@@ -12175,8 +12518,14 @@ var
   prev: TOpenSslNetTls;
 begin
   peer := @_PeerVerify; // resolve threadvar once
-  endtix := 0;
+  if fClientSide then
+    endtix := 0
+  else
+    endtix := GetTickCount64 + 5000; // entire server handshake
   repeat
+    if (endtix <> 0) and
+       (GetTickCount64 >= endtix) then
+      raise EOpenSslNetTls.CreateFmt('%s timeout', [ctx]);
     ERR_clear_error;   // needed on 1.x/3.x - but harmless for OpenSSL 4+
     prev := peer^;
     peer^ := self;     // TLS callbacks may be called again

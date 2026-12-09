@@ -196,6 +196,8 @@ type
       const Issuer, Subject, Audience: RawUtf8; NotBefore: TDateTime;
       ExpirationMinutes: cardinal): RawUtf8; virtual;
     function CheckAgainstActualTimestamp(var Jwt: TJwtContent): boolean;
+    procedure ParsePayload(P: PUtf8Char; var Jwt: TJwtContent;
+      excluded: TJwtClaims);
     // abstract methods which should be overriden by inherited classes
     function ComputeSignature(const headpayload: RawUtf8): RawUtf8; virtual;
     function CheckSignature(headpayload: PValuePUtf8Char;
@@ -380,6 +382,15 @@ const
     'iat',    // jrcIssuedAt
     'jti',    // jrcJwtID
     'data');  // jrcData
+
+  /// the maximum size, in chars, of a JWT
+  // - is the only size limit of TJwtAbstract.Compute and TJwtAbstract.Verify
+  // - so that 'Authorization: Bearer <jwt>' fits in the 8190 bytes of a HTTP
+  // header line, as accepted by our THttpServer and THttpAsyncServer, and by
+  // the default settings of Apache or nginx
+  // - 4096 was not enough for the 4412 or 6170 base-64 chars of a ML-DSA-65
+  // or ML-DSA-87 signature
+  JWT_MAXSIZE = 8168;
 
 function ToText(res: TJwtResult): PShortString; overload;
 function ToCaption(res: TJwtResult): string; overload;
@@ -908,9 +919,6 @@ begin
   inherited;
 end;
 
-const
-  JWT_MAXSIZE = 4096; // coherent with HTTP headers limitations
-
 function TJwtAbstract.Compute(const DataNameValue: array of const;
   const Issuer, Subject, Audience: RawUtf8; NotBefore: TDateTime;
   ExpirationMinutes: integer; Signature: PRawUtf8): RawUtf8;
@@ -1080,22 +1088,23 @@ begin
     result := false;
     tolerance := fVerifyTimeToleranceSeconds;
     nowunix := UnixTimeUtc; // validate against actual timestamp
+    // ToCardinal(..., {tolerant=}true) since RFC 7519 allows fractional dates
     if jrcExpirationTime in Jwt.claims then
-      if not ToCardinal(Jwt.reg[jrcExpirationTime], unix) or
+      if not ToCardinal(Jwt.reg[jrcExpirationTime], unix, 0, true) or
          (nowunix > {%H-}unix + tolerance) then
       begin
         Jwt.result := jwtExpired;
         exit;
       end;
     if jrcNotBefore in Jwt.claims then
-      if not ToCardinal(Jwt.reg[jrcNotBefore], unix) or
+      if not ToCardinal(Jwt.reg[jrcNotBefore], unix, 0, true) or
          (nowunix + tolerance < unix) then
       begin
         Jwt.result := jwtNotBeforeFailed;
         exit;
       end;
     if jrcIssuedAt in Jwt.claims then
-      if not ToCardinal(Jwt.reg[jrcIssuedAt], unix) or
+      if not ToCardinal(Jwt.reg[jrcIssuedAt], unix, 0, true) or
          (nowunix + tolerance < unix)then
       begin
         Jwt.result := jwtInvalidIssuedAt;
@@ -1116,12 +1125,7 @@ var
 procedure TJwtAbstract.Parse(const Token: RawUtf8; var Jwt: TJwtContent;
   headpayload: PValuePUtf8Char; signature: PRawByteString; excluded: TJwtClaims);
 var
-  payloadend, toklen, c, headerlen, Nlen, payloadlen, a: integer;
-  P: PUtf8Char;
-  N: PUtf8Char;
-  info, aud: TGetJsonField;
-  claim: TJwtClaim absolute c;
-  requiredclaims: TJwtClaims;
+  payloadend, toklen, headerlen: integer;
   head: array[0..high(JWT_HEAD)] of TValuePUtf8Char;
   tok: PAnsiChar absolute Token;
   temp: TSynTempBuffer; // fast in-place and on-stack JSON parsing
@@ -1166,9 +1170,6 @@ begin
   payloadend := PosEx('.', Token, headerlen + 1);
   if payloadend = 0 then
     exit;
-  payloadlen := payloadend - headerlen - 1;
-  if payloadlen > 4000 then
-    exit; // bin<4KB so no temp.Done needed
   if signature <> nil then
   begin
     Base64UriToBin(tok + payloadend, toklen - payloadend, signature^);
@@ -1176,12 +1177,29 @@ begin
        (payloadend <> toklen) then
       exit;
   end;
-  Jwt.result := jwtInvalidPayload;
-  if not Base64UriToBin(tok + headerlen, payloadlen, temp) then
-    exit;
   // 3. decode payload into Jwt.reg[]/Jwt.claims (known) and Jwt.data (custom)
+  Jwt.result := jwtInvalidPayload;
+  if Base64UriToBin(tok + headerlen, payloadend - headerlen - 1, temp) then
+    ParsePayload(temp.buf, Jwt, excluded);
+  temp.Done; // a payload bigger than 4KB was not decoded on the stack
+  if (Jwt.result <> jwtValid) or
+     (headpayload = nil) then
+    exit;
+  headpayload^.Text := pointer(Token); // no memory allocation
+  headpayload^.Len :=  payloadend - 1;
+end;
+
+procedure TJwtAbstract.ParsePayload(P: PUtf8Char; var Jwt: TJwtContent;
+  excluded: TJwtClaims);
+var
+  c, Nlen, a: integer;
+  N: PUtf8Char;
+  info, aud: TGetJsonField;
+  claim: TJwtClaim absolute c;
+  requiredclaims: TJwtClaims;
+begin
   requiredclaims := fClaims - excluded;
-  P := GotoNextNotSpace(temp.buf);
+  P := GotoNextNotSpace(P);
   if P^ <> '{' then
     exit;
   repeat
@@ -1227,13 +1245,14 @@ begin
             if not (joNoAudienceCheck in fOptions) then
             begin
               Jwt.result := jwtUnknownAudience;
-              if info.Value^ = '[' then
+              if (info.Value^ = '[') and
+                 not info.WasString then
               begin // "aud": ["https://example.com", "https://another.com"]
                 aud.Json := info.Value + 1;
                 repeat
                   aud.GetJsonField;
                   if aud.Json = nil then
-                    break;
+                    exit; // invalid or empty audience array
                   a := -1;
                   if aud.WasString then
                     a := FindNonVoidRawUtf8(pointer(fAudience),
@@ -1271,20 +1290,18 @@ begin
     Jwt.data.AddValueJson(N, Nlen, info);
   until info.EndOfObject = '}';
   Jwt.result := jwtMissingClaim;
-  if requiredclaims - Jwt.claims <> [] then
-    exit;
-  if headpayload <> nil then
-  begin
-    headpayload^.Text := pointer(Token); // no memory allocation
-    headpayload^.Len :=  payloadend - 1;
-  end;
-  Jwt.result := jwtValid;
+  if requiredclaims - Jwt.claims = [] then
+    Jwt.result := jwtValid;
 end;
 
 function TJwtAbstract.VerifyAuthorizationHeader(
   const HttpAuthorizationHeader: RawUtf8; out Jwt: TJwtContent): boolean;
+var
+  len: PtrInt;
 begin
-  if (cardinal(length(HttpAuthorizationHeader) - 10) > JWT_MAXSIZE) or
+  len := length(HttpAuthorizationHeader);
+  if (len < 10) or
+     (len > JWT_MAXSIZE + 7) or
      not IdemPChar(pointer(HttpAuthorizationHeader), 'BEARER ') then
     Jwt.result := jwtWrongFormat
   else
@@ -1854,7 +1871,8 @@ begin
   if not Assigned(fPublicKey) then
     EJwtException.RaiseUtf8('%.CheckSignature requires a public key', [self]);
   der := SetSignatureSecurityRaw(fAsymAlgo, signature);
-  if fPublicKey.Verify(fAsymAlgo, headpayload^.Text, pointer(der),
+  if (der <> '') and
+     fPublicKey.Verify(fAsymAlgo, headpayload^.Text, pointer(der),
                        headpayload^.Len, length(der)) then // = decrypt
     result := jwtValid
   else

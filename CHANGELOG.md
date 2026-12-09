@@ -13,7 +13,7 @@ Details are available [on out GitHub repository](https://github.com/synopse/mORM
 - XML pull/SAX/DOM Parser
 - YAML 1.2 Read and Write Support
 - JOP tool JSON/XML/YAML/CSV/Text processor with DSL
-- HTTP Proxy Cache with FastCGI support
+- HTTP Proxy Cache with CGI/FastCGI support
 - HTTP over TFTP proxy
 - SChannel rewrite with full server-side support
 - DuckDB support (`mormot.db.sql.duckdb.pas`), including ORM integration and a native client of the DuckDB Quack protocol
@@ -25,6 +25,8 @@ Details are available [on out GitHub repository](https://github.com/synopse/mORM
 - extracted `THttpProxyServer` from `mormot.net.async.pas` into the new `mormot.net.proxy.pas` unit: add it to your `uses` clause if you use the HTTP proxy cache
 - deprecated GetExecutableVersion and TSynLog format as RawUtf8
 - refined cross-platform and cross-cpu conditionals (e.g. new internal `ASM*` definitions)
+- `mormot.crypt.x509` now writes Ed25519 certificates with the RFC 8410 signature OID: the `x509-eddsa-int` certificates of previous versions had the X25519 OID, so are now rejected and should be reissued
+- `OpenSslLoad()` `X509Load()` and the OpenSSL store now select the algorithm of a certificate from its subject public key, not from its issuer signature: e.g. a P-384 certificate self-signed with SHA-256 is now loaded as ES384, and a RSA certificate issued by an ECC authority as RS256 - use an explicit factory to select another algorithm
 ### Changed
 - Numerous bug fixes, optimisations and enhancements
 

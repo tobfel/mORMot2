@@ -274,6 +274,7 @@ type
     procedure OrmGetConvertOutBodyAsPlainJson(const FieldsCsv: RawUtf8;
       Options: TOrmWriterOptions);
     function StatusCodeToText(Code: cardinal): PRawUtf8; override;
+    procedure ExceptionErrorJson(E: Exception; var Json: RawUtf8); override;
     /// register the interface-based SOA URIs to Server.Router multiplexer
     // - abstract implementation which is to be overridden
     class procedure UriComputeRoutes(Router: TRestRouter; Server: TRestServer); virtual;
@@ -1608,8 +1609,9 @@ type
   // (i.e. in-process, HTTPS, or encrypted WebSockets) - with the only exception
   // of the Timestamp method-based service (for monitoring purposes) - note that
   // this option doesn't make sense behind a proxy, just with a true HTTPS server
-  // - by default, cookies will contain only 'Path=/Model.Root', but
-  // '; Path=/' may be also added setting rsoCookieIncludeRootPath
+  // - by default, cookies will contain only 'Path=/Model.Root', except for
+  // explicit '__Host-' cookies which use 'Path=/'; '; Path=/' may also be
+  // added setting rsoCookieIncludeRootPath
   // - you can disable the 'HttpOnly' flag via rsoCookieHttpOnlyFlagDisable
   // - TRestServerUriContext.AuthenticationBearerToken will return the
   // ?authenticationbearer=... URI parameter value alternatively to the HTTP
@@ -1630,7 +1632,10 @@ type
   // this could be a good option if you don't trust your clients
   // - rsoSessionInConnectionOpaque uses LowLevelConnectionOpaque^.ValueInternal
   // to store the current TAuthSession - could be used with a lot of sessions
-  // - rsoCookieSecure will add the "Secure" directive in the cookie content
+  // - rsoCookieSecure will enforce the "__Secure-" cookie name prefix and
+  // "Secure" attribute, unless an explicit "__Secure-" or "__Host-" name is
+  // supplied; incoming cookies are looked up using the corresponding exact
+  // prefixed name, without fallback
   // - rsoNoUnknownUserResponse returns "Invalid password" instead of "Unknown
   // User" message to avoid client fuzzing about valid User names
   // - rsoPerConnectionNonce will generate a server nonce specific to each
@@ -1640,6 +1645,8 @@ type
   // - rsoAuthenticationBearerHeader let /auth return a "bearer":"xxx" value to
   // be sent with each request as 'Authentication: Bearer xxx' in addition to
   // the regular URI-signing feature - using safe and efficient TAesSignature
+  // - rsoDebugError will include detailed exception JSON in error responses
+  // for debugging purposes - may disclose sensitive information to clients
   TRestServerOption = (
     rsoNoAjaxJson,
     rsoGetAsJsonNotAsString,
@@ -1663,7 +1670,8 @@ type
     rsoCookieSecure,
     rsoNoUnknownUserResponse,
     rsoPerConnectionNonce,
-    rsoAuthenticationBearerHeader);
+    rsoAuthenticationBearerHeader,
+    rsoDebugError);
 
   /// allow to customize the TRestServer process via its Options property
   TRestServerOptions = set of TRestServerOption;
@@ -1969,6 +1977,7 @@ type
     /// event to customize the information returned by root/timestamp/info
     // - called by TRestServer.InternalInfo method
     // - you can add some application-level information for monitoring
+    // - recent exception history is not included by default for security
     OnInternalInfo: TOnInternalInfo;
     /// event trigerred when Uri() is called, and at least 128 ms is elapsed
     // - could be used to execute some additional process after a period of time
@@ -2702,6 +2711,7 @@ type
   // - rsoEnableLogging enable an associated THttpServerGeneric.Logger instance
   // - rsoTelemetryCsv and rsoTelemetryJson will enable CSV or JSON consolidated
   // per-minute metrics logging via an associated THttpServerGeneric.Analyzer
+  // - rsoHttpDebugError will enable hsoDebugError at HTTP server level
   TRestHttpServerOption = (
     rsoOnlyJsonRequests,
     rsoOnlyValidUtf8,
@@ -2717,7 +2727,8 @@ type
     rsoBan40xIP,
     rsoEnableLogging,
     rsoTelemetryCsv,
-    rsoTelemetryJson);
+    rsoTelemetryJson,
+    rsoHttpDebugError);
 
   /// how to customize TRestHttpServer process
   TRestHttpServerOptions = set of TRestHttpServerOption;
@@ -2901,6 +2912,10 @@ begin
     aCall.InBodyType(fInputContentType, {guessjsonifnone=}false);
   fPlainUrl := pointer(aCall.Url);
   fServer := aServer;
+  fInputCookiesParsed := [];
+  if (aServer <> nil) and
+     (rsoCookieSecure in aServer.fOptions) then
+    include(fInputCookiesParsed, icpSecure);
   fThreadServer := PerThreadRunningContextAddress; // threadvar access once
   fThreadServer^.Request := self;
   fMethodIndex := -1;
@@ -2924,11 +2939,20 @@ begin
 // https://developer.mozilla.org/en-US/docs/Web/Security/Practical_implementation_guides/Cookies
   inherited SetOutSetCookie(aOutSetCookie);
   if StrPosI('; PATH=', pointer(fOutSetCookie)) = nil then
-    fOutSetCookie := FormatUtf8('%; Path=/%%', [fOutSetCookie, Server.fModel.Root,
-      HTTPONLY[rsoCookieHttpOnlyFlagDisable in Server.fOptions]]);
-  if (rsoCookieSecure in Server.fOptions) and
-     (StrPosI('; SECURE', pointer(fOutSetCookie)) = nil) then
-    fOutSetCookie := FormatUtf8('__Secure-%; Secure', [fOutSetCookie]);
+    if StartWithExact(fOutSetCookie, '__Host-') then
+      Append(fOutSetCookie, ['; Path=/',
+        HTTPONLY[rsoCookieHttpOnlyFlagDisable in Server.fOptions]])
+    else
+      fOutSetCookie := FormatUtf8('%; Path=/%%', [fOutSetCookie, Server.fModel.Root,
+        HTTPONLY[rsoCookieHttpOnlyFlagDisable in Server.fOptions]]);
+  if icpSecure in fInputCookiesParsed then // = rsoCookieSecure
+  begin
+    if not (StartWithExact(fOutSetCookie, '__Secure-') or
+            StartWithExact(fOutSetCookie, '__Host-')) then
+      Prepend(fOutSetCookie, ['__Secure-']);
+    if StrPosI('; SECURE', pointer(fOutSetCookie)) = nil then
+      Append(fOutSetCookie, '; Secure');
+  end;
 end;
 
 procedure TRestServerUriContext.OutHeadFromCookie;
@@ -3571,8 +3595,7 @@ begin
   end;
   if TServiceFactoryServer(Service).ResultAsXMLObjectIfAcceptOnlyXML and
      FindNameValue(Call^.InHead, 'ACCEPT:', fTemp) and
-     (IdemPChar(pointer(fTemp), 'APPLICATION/XML') or
-      IdemPChar(pointer(fTemp), 'TEXT/XML')) then
+     (IdemPCharSep(pointer(fTemp), 'APPLICATION/XML|TEXT/XML|') >= 0) then
     ForceServiceResultAsXMLObject := true;
   try
     InternalExecuteSoaByInterfaceComputeResult;
@@ -3590,7 +3613,7 @@ begin
     // replace application/json by text/xml
     delete(fCall^.OutHead, length(HEADER_CONTENT_TYPE) + 1, length(JSON_CONTENT_TYPE));
     insert(XML_CONTENT_TYPE, fCall^.OutHead, length(HEADER_CONTENT_TYPE) + 1);
-    JsonBufferToXML(pointer(fCall^.OutBody), XMLUTF8_HEADER,
+    JsonBufferToXml(pointer(fCall^.OutBody), XMLUTF8_HEADER,
       ForceServiceResultAsXMLObjectNameSpace, fTemp);
     fCall^.OutBody := fTemp;
   end;
@@ -4269,13 +4292,13 @@ begin
     else
     begin
       // regular name=value pair, to be decoded into Input[]
-      if n >= max then
+      if n >= MAX_INPUT * 2 then
+        EParsingException.RaiseUtf8(
+          'Security Policy: Accept up to % parameters for %.FillInput',
+          [MAX_INPUT, self]);
+      if n + 1 >= max then
       begin
-        if n >= MAX_INPUT * 2 then
-          EParsingException.RaiseUtf8(
-            'Security Policy: Accept up to % parameters for %.FillInput',
-            [MAX_INPUT, self]);
-        inc(max, NextGrow(max));
+        max := NextGrow(max);
         SetLength(fInput, max);
       end;
       P := UrlDecodeNextNameValue(P, fInput[n], fInput[n + 1]);
@@ -4587,6 +4610,15 @@ begin
     result := inherited StatusCodeToText(Code) // standard English
   else
     result := fServer.StatusCodeToText(Code); // may be overriden
+end;
+
+procedure TRestServerUriContext.ExceptionErrorJson(E: Exception; var Json: RawUtf8);
+begin
+  if (fServer <> nil) and
+     (rsoDebugError in fServer.Options) then
+    inherited ExceptionErrorJson(E, Json) // verbose unsafe message as opt-in
+  else
+    Json := '{}';                         // default safe returned message
 end;
 
 class procedure TRestServerUriContext.UriComputeRoutes(
@@ -5801,7 +5833,7 @@ begin
     else
     begin
       // client is browser and should use HTTP headers to send auth data
-      FindNameValue(Ctxt.Call.InHead, 'AUTHORIZATION: ', data);
+      FindNameValue(Ctxt.Call.InHead, 'AUTHORIZATION:', data);
       if data = '' then
       begin
         // no auth data sent, reply with supported auth method(s)
@@ -6927,8 +6959,7 @@ begin
     'load',      RetrieveLoadAvg,
     {$endif OSWINDOWS}
     'memused',   GetMemoryInfoText,
-    'diskfree',  GetDiskPartitionsVariant,
-    'exception', GetLastExceptions(10)]);
+    'diskfree',  GetDiskPartitionsVariant]);
   Stats.Lock; // TLightLock
   try
     Info.AddNameValuesToObject([
@@ -6942,7 +6973,7 @@ begin
     Stats.Unlock;
   end;
   if Assigned(OnInternalInfo) then
-    OnInternalInfo(Ctxt, Info);
+    OnInternalInfo(Ctxt, Info); // e.g. to include GetLastExceptions(10)
 end;
 
 procedure TRestServer.InternalStat(Ctxt: TRestServerUriContext; W: TJsonWriter);
@@ -7112,7 +7143,7 @@ begin
      Assigned(event) then
     ERestException.RaiseUtf8(
       '%.OnNotifyCallback(%) set twice: only a single WS server can be assigned',
-      [self, ClassNameShort(TObject(TMethod(event).Data))^]);
+      [self, PClass(TMethod(event).Data)^]);
   fOnNotifyCallback := event;
 end;
 
@@ -8185,7 +8216,7 @@ begin
     begin
       if name = '' then
         name := 'Stats'; // output as <Stats> .. </Stats>
-      JsonBufferToXML(pointer(json), XMLUTF8_HEADER, Join(['<', name, '>']), xml);
+      JsonBufferToXml(pointer(json), XMLUTF8_HEADER, Join(['<', name, '>']), xml);
       Ctxt.Returns(xml, 200, XML_CONTENT_TYPE_HEADER);
       exit;
     end;

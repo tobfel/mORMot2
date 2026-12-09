@@ -167,6 +167,7 @@ const
   SO_MAXDG                 = $7009;
   SO_MAXPATHDG             = $700a;
   SO_UPDATE_ACCEPT_CONTEXT = $700b;
+  SO_UPDATE_CONNECT_CONTEXT = $7010;
   SO_CONNECT_TIME          = $700c;
 
   SOMAXCONN       = $7fffffff;
@@ -1119,6 +1120,16 @@ var
   tmp: RawByteString;
 begin
   result := nil;
+  if getAD then
+  begin
+    dom := WinPrimaryAdDomainName;
+    if dom <> '' then
+    begin
+      SetLength(result, 1);
+      result[0] := dom;
+      exit;
+    end;
+  end;
   siz := 0;
   if not DelayedProc(GetNetworkParams, iphlp, iphlpapi, 'GetNetworkParams') or
      (GetNetworkParams(nil, @siz) <> ERROR_BUFFER_OVERFLOW) then
@@ -1368,6 +1379,8 @@ type
     // reference values prepared for Select() call
     fRead: TFDSet;
     fWrite: TFDSet;
+    function ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+      mode: TPollSocketsSubscribeMode): boolean; override;
   public
     constructor Create(aOwner: TPollSockets); override;
     function Subscribe(socket: TNetSocket; events: TPollSocketEvents;
@@ -1377,12 +1390,52 @@ type
       timeoutMS: integer): boolean; override;
   end;
 
+function NewPollWakePair(out rd, wr: TNetSocket): boolean;
+var
+  listener: TNetSocket;
+  addr, peer: TNetAddr;
+  port: RawUtf8;
+begin
+  result := false;
+  rd := nil;
+  wr := nil;
+  if NewSocket('127.0.0.1', '0', nlTcp, true, 0, 0, 0, 0, listener) <> nrOk then
+    exit;
+  try
+    if listener.GetName(addr) <> nrOk then
+      exit;
+    addr.PortText(port);
+    if NewSocket('127.0.0.1', port, nlTcp, false, 1000, 0, 0, 0, wr) <> nrOk then
+      exit;
+    if (listener.MakeAsync <> nrOk) or
+       (listener.Accept(rd, peer, true) <> nrOk) or
+       (wr.GetName(addr) <> nrOk) or (peer.Port <> addr.Port) or
+       not peer.IPEqual(addr) or (wr.MakeAsync <> nrOk) then
+      exit;
+    wr.SetNoDelay(true);
+    result := true;
+  finally
+    listener.Close;
+    if not result then
+    begin
+      if rd <> nil then
+        rd.Close;
+      if wr <> nil then
+        wr.Close;
+      rd := nil;
+      wr := nil;
+    end;
+  end;
+end;
+
 constructor TPollSocketSelect.Create(aOwner: TPollSockets);
 begin
   inherited Create(aOwner);
   fMaxSockets := FD_SETSIZE; // 512 in our unit!
   SetLength(fTagSocket, FD_SETSIZE);
   SetLength(fTagTag, FD_SETSIZE);
+  if (aOwner <> nil) and (aOwner.fWakeRead <> nil) then
+    Subscribe(aOwner.fWakeRead, [pseRead], 0); // reserve one slot in each group
 end;
 
 function TPollSocketSelect.Subscribe(socket: TNetSocket;
@@ -1402,7 +1455,37 @@ begin
     FD_SET(socket, fWrite);
   fTagSocket[fCount] := socket;
   fTagTag[fCount] := tag;
+  if fReadOnce <> nil then
+    fReadOnce[fCount] := 0;
   inc(fCount);
+  result := true;
+end;
+
+function TPollSocketSelect.ArmRead(socket: TNetSocket; tag: TPollSocketTag;
+  mode: TPollSocketsSubscribeMode): boolean;
+var
+  i: PtrInt;
+begin
+  result := false;
+  if (self = nil) or
+     (socket = nil) or
+     fTerminated then
+    exit;
+  if fReadOnce = nil then
+    SetLength(fReadOnce, fMaxSockets);
+  if (mode = psmReadOnce) and
+     not Subscribe(socket, [pseRead], tag) then
+    exit;
+  i := PtrUIntScanIndex(pointer(fTagSocket), fCount, PtrUInt(socket));
+  if (i < 0) or
+     (fTagTag[i] <> tag) or
+     FD_ISSET(socket, fWrite) then
+    exit;
+  fReadOnce[i] := 1;
+  if mode = psmReadPause then
+    FD_CLR(socket, fRead)
+  else if not FD_ISSET(socket, fRead) then
+    FD_SET(socket, fRead);
   result := true;
 end;
 
@@ -1425,6 +1508,8 @@ begin
     begin
       MoveFast(fTagSocket[i + 1], fTagSocket[i], n * SizeOf(fTagSocket[i]));
       MoveFast(fTagTag[i + 1], fTagTag[i], n * SizeOf(fTagTag[i]));
+      if fReadOnce <> nil then
+        MoveFast(fReadOnce[i + 1], fReadOnce[i], n);
     end;
     result := true;
   end;
@@ -1464,6 +1549,14 @@ begin
   end
   else
     wrp := nil;
+  if (rdp = nil) and
+     (wrp = nil) then
+  begin
+    // all registered reads consumed: select() with no fd would fail instantly
+    if timeoutMS > 0 then
+      SleepHiRes(timeoutMS);
+    exit;
+  end;
   SetTimeVal(timeoutMS, tv);
   if select({ignored=}0, rdp, wrp, nil, @tv) <= 0 then
     exit;
@@ -1487,7 +1580,18 @@ begin
       include(ev, pseClosed)
     else
   *)
+    begin
+      if (fOwner <> nil) and (sock = fOwner.fWakeRead) then
+      begin
+        fOwner.DrainWake;
+        result := true;
+        continue;
+      end;
       include(ev, pseRead);
+      if (fReadOnce <> nil) and
+         (fReadOnce[i] <> 0) then
+        FD_CLR(sock, fRead); // keep fTagSocket/fTagTag for rearm or unsubscribe
+    end;
     if (wrp <> nil) and
        FD_ISSET(sock, wr{%H-}) then
       include(ev, pseWrite);
@@ -1588,7 +1692,8 @@ type
     over: array[wieRecv .. wieConnect] of TOverlappedEvent;
     tag: TPollSocketTag;
     socket: TSocket;
-    owner: TWinIocp; // owns fOne, including events forwarded to another IOCP
+    owner: TWinIocp;  // owns fOne, including events forwarded to another IOCP
+    sendbuf: pointer; // manually allocated immutable WSASend storage
     pending: integer; // active I/O, posting calls and dispatched callbacks
     recvclosing: boolean;
     retired: boolean; // Unsubscribe() accepted; don't dispatch new callbacks
@@ -1644,6 +1749,15 @@ end;
 
 { TWinIocp }
 
+procedure IocpFreeSub(one: PIocpSubscription);
+begin
+  if (one = nil) or
+     not Assigned(one^.sendbuf) then
+    exit;
+ FreeMem(one^.sendbuf); // actual I/O, not a forwarded event
+ one^.sendbuf := nil;
+end;
+
 // discard an IOCP completion without invoking the application callback
 // - used when GetNext() races Terminate
 // - for Enqueue(), ov is directly the subscription. For Winsock completions,
@@ -1668,6 +1782,8 @@ begin
     dec(PByte(one), PtrUInt(@PIocpSubscription(nil)^.over[event].event));
     if pointer(one^.head.sequence) <> completionkey then
       exit; // stale completion: do not release a recycled slot
+    if event = wieSend then
+      IocpFreeSub(one); // actual I/O, not a forwarded event
   end;
   one^.owner.FinishNext(pointer(one)); // may be forwarded to another IOCP
   result := true;
@@ -1682,9 +1798,22 @@ begin
     RaiseLastError('TWinIocp: CreateIoCompletionPort', EWinIocp);
   fMaxWait := processing;
   fOptions := options;
-  fOne.Init(SizeOf(TIocpSubscription));
+  fOne.Init(SizeOf(TIocpSubscription), FreeSubscription);
   if Assigned(fOnLog) then
     fOnLog(sllDebug, 'Create maxwait=%', [fMaxWait], self);
+end;
+
+procedure TWinIocp.FreeSubscription(one: PLockedListOne);
+begin
+  // TLockedList reuses untyped zero-filled memory, so finalize managed fields
+  IocpFreeSub(pointer(one));
+end;
+
+function TWinIocp.WakeUp: boolean;
+begin
+  // non-nil key + nil OVERLAPPED: no subscription and no fPosted ownership
+  result := (self <> nil) and not fTerminated and
+            IocpPostQueuedStatus(fIocp, 0, pointer(1), nil);
 end;
 
 procedure TWinIocp.Terminate;
@@ -1700,11 +1829,11 @@ end;
 
 destructor TWinIocp.Destroy;
 var
-  tix, endtix, tmp, err: cardinal;
-  tmplen: integer;
+  tix, endtix, bytes: cardinal;
   res: TNetResult;
-  txt: PAnsiChar;
   sub: PIocpSubscription;
+  ov, completionkey: pointer;
+  deadline: Int64;
 begin
   if Assigned(fOnLog) then
     fOnLog(sllDebug, 'Destroy count=% posted=%', [fOne.Count, fPosted], self);
@@ -1725,47 +1854,19 @@ begin
       else if tix > endtix then
         break; // never wait forever
     until fWaiting = 0;
-  // delete the queue
-  if fIocp <> 0 then
-    CloseHandle(fIocp);
-  // close and/or log remainining sockets
-  if Assigned(fOnLog) or
-     (wioUnsubscribeShutdownSocket in fOptions) then
+  // close owned sockets BEFORE closing the completion port: Winsock can
+  // still access the OVERLAPPED storage until the canceled I/O completes
+  if wioUnsubscribeShutdownSocket in fOptions then
   begin
     sub := fOne.Head;
     while sub <> nil do
     begin
-      if Assigned(fOnLog) then
+      if not sub^.closed then
       begin
-        tmplen := 0;
-        err := NO_ERROR;
-        if sub^.recvclosing then  // expected behavior - not a leak
-          txt := 'eventual close' // shutdown() was made: no recv()
-        else
-        begin
-          if wioUnsubscribeShutdownSocket in fOptions then
-            txt := 'close'
-          else
-            txt := 'leak';
-          // check the socket state
-          tmplen := mormot.net.sock.recv(sub^.socket, @tmp, tmplen, 0);
-          // return usually recv=-1 + WSAEWOULDBLOCK so not recoverable
-          if tmplen < 0 then
-            err := RawSocketErrNo;
-        end;
-        if (err = NO_ERROR) or
-           (err = WSAEWOULDBLOCK) then
-          fOnLog(sllTrace, 'Destroy: % sock=%', [txt, pointer(sub^.socket)], self)
-        else
-          fOnLog(sllWarning, 'Destroy: % sock=% unexpected recv=% %', [txt,
-            pointer(sub^.socket), tmplen, WinErrorShort(err)], self);
-      end;
-      if (wioUnsubscribeShutdownSocket in fOptions) and
-         not sub^.closed then
-      begin
+        sub^.closed := true; // FinishNext must not close a reused handle
         res := TNetSocket(sub^.socket).Close;
         if Assigned(fOnLog) and
-           (res <> nrOk) then // brutal abort
+           (res <> nrOk) then
           fOnLog(sllWarning, 'Destroy: Close(%) failed as %',
             [pointer(sub^.socket), _NR[res]], self);
       end;
@@ -1773,9 +1874,53 @@ begin
     end;
   end;
   if fAcceptSocket <> nil then
+  begin
     fAcceptSocket^.Close;
-  // release all memory slots
-  fOne.Done;
+    fAcceptSocket := nil;
+  end;
+  // GetNext() stops dispatching on Terminate(), but the queued completions
+  // still own references (including Enqueue() from the recv/send port)
+  deadline := GetTickCount64 + 5000;
+  while (fIocp <> 0) and
+        (fPosted > 0) and
+        (GetTickCount64 < deadline) do
+  begin
+    ov := nil;
+    completionkey := nil;
+    IocpGetQueuedStatus(fIocp, bytes, completionkey, ov, 50);
+    // failed/canceled I/O also returns its OVERLAPPED and completion key
+    // Terminate() wake-ups have neither and own no reference
+    if (ov = nil) or
+       (completionkey = nil) then
+      continue;
+    LockedDec32(@fPosted);
+    if not IocpFinishDiscarded(ov, completionkey) and
+       Assigned(fOnLog) then
+      fOnLog(sllWarning, 'Destroy: invalid completion % %',
+        [ov, completionkey], self);
+  end;
+  if fIocp <> 0 then
+    CloseHandle(fIocp);
+  // active subscriptions need not have been Unsubscribe()'d, but no
+  // posting, kernel I/O, or forwarded callback may still own their storage
+  sub := fOne.Head;
+  while (sub <> nil) and
+        (sub^.pending = 0) do
+    sub := sub.head.next;
+  if (fPosted = 0) and
+     (sub = nil) then
+    fOne.Done
+  else
+  begin
+    // exceptional shutdown timeout: do not free an OVERLAPPED still owned
+    // by Winsock. Retain the active slots and AcceptEx buffer rather than
+    // risking a use-after-free; recycled slots have no outstanding I/O
+    if Assigned(fOnLog) then
+      fOnLog(sllError, 'Destroy: incomplete I/O drain posted=% count=%',
+        [fPosted, fOne.Count], self);
+    fOne.EmptyBin;
+    pointer(fAcceptExBuf) := nil;
+  end;
   inherited Destroy;
 end;
 
@@ -1821,8 +1966,10 @@ const
   ACCEPTEX_SIZE = SOCKADDR_SIZE + 16;
 
 function TWinIocp.PrepareNext(const ctxt: ShortString; one: PWinIocpSubscription;
-  event: TWinIocpEvent; buf: pointer; buflen: integer; netsock: TNetSocket): boolean;
+  event: TWinIocpEvent; buf: pointer; buflen: integer; netsock: TNetSocket;
+  copySend: boolean): boolean;
 var
+  local: TNetAddr;
   bytes, flags, err: cardinal;
   o: PIocpSubscription absolute one;
   oe: POverlappedEvent;
@@ -1854,6 +2001,9 @@ begin
       raise EWinIocp.CreateFmt('TWinIocp.PrepareNext: unexpected %s on %x',
         [IOCP_EVENT[event], integer(o^.socket)]); // fatal logic error
     oe := @o^.over[event]; // each event has its own TOverlappedEvent buffer
+    if (event = wieSend) and
+       (o^.sendbuf <> nil) then
+      raise EWinIocp.Create('TWinIocp.PrepareNext: send still pending');
     if (wioLockEvent in fOptions) and
        not oe^.prepared.TryLock then
       raise EWinIocp.CreateFmt('TWinIocp.PrepareNext: concurrent %s on %x',
@@ -1867,6 +2017,21 @@ begin
       buf := nil; // ensure consistent TWsaBuf
       buflen := 0;
     end;
+    if copySend and
+       (event = wieSend) and
+       (buflen > 0) then
+      try
+        if buf = nil then
+          raise EWinIocp.Create('TWinIocp.PrepareNext: no send buffer');
+        // allocate a copy before WSASend can complete on another thread
+        GetMem(o^.sendbuf, buflen);
+        MoveFast(buf^, o^.sendbuf^, buflen);
+        buf := o^.sendbuf; // use sendbuf from now on
+      except
+        if wioLockEvent in fOptions then
+          oe^.prepared.UnLock;
+        raise;
+      end;
     oe^.buf.pBuffer := buf;
     oe^.buf.cLength := buflen;
     LockedInc32(@o^.pending); // before the call - may complete at once
@@ -1908,10 +2073,14 @@ begin
           if Assigned(buf) and
              (PNetAddr(buf)^.Size = buflen) then
             if Assigned(netsock) then
-              // connectex() requires an explicit bind (implicit in plain connect)
-              DoCheck((bind(TSocket(netsock), PSockAddr(buf), buflen) = NO_ERROR) and
+            begin
+              // bind a wildcard local address of the remote address family
+              FillCharFast(local, SizeOf(local), 0);
+              PSockAddr(@local)^.sa_family := PSockAddr(buf)^.sa_family;
+              DoCheck((bind(TSocket(netsock), @local, buflen) = NO_ERROR) and
                        connectex(TSocket(netsock), PSockAddr(buf), buflen,
-                         nil, 0, bytes, @oe^.overlapped))
+                         nil, 0, bytes, @oe^.overlapped));
+            end
             else
               fatal := 'no supplied netsock'
           else
@@ -1926,6 +2095,8 @@ begin
     else
     begin
       LockedDec32(@o^.pending); // no completion will come
+      if event = wieSend then
+        IocpFreeSub(o);
       if wioLockEvent in fOptions then // release lock on failure
         oe^.prepared.UnLock;
     end;
@@ -2016,7 +2187,8 @@ begin
 end;
 
 function TWinIocp.GetNext(timeoutms: cardinal;
-  out event: TWinIocpEvent; out bytes: cardinal): PWinIocpSubscription;
+  out event: TWinIocpEvent; out bytes: cardinal;
+  wakeup: PTerminated): PWinIocpSubscription;
 var
   ov, completionkey, sock, seq: pointer;
   e: PtrUInt;
@@ -2026,6 +2198,8 @@ var
   oe: POverlappedEvent;
 begin
   result := nil;
+  if wakeup <> nil then
+    wakeup^ := false;
   if (self = nil) or
      fTerminated then
     exit;
@@ -2038,11 +2212,22 @@ begin
     LockedInc32(@fWaiting);
     err := NO_ERROR;
     if not IocpGetQueuedStatus(fIocp, bytes, completionkey, ov, timeoutms) then
-      if ov <> nil then
+      if ov = nil then
+        completionkey := nil // unspecified on timeout or port closure
+      else
         err := GetLastError; // decoded by WSAGetOverlappedResult() below
     LockedDec32(@fWaiting);
-    if (ov = nil) or // timeout or wake-up from Terminate()
-       (completionkey = nil) then
+    if ov = nil then // timeout, Terminate() or WakeUp()
+    begin
+      if (completionkey = pointer(1)) and not fTerminated then
+      begin
+        if wakeup = nil then
+          continue; // legacy consumer ignores owner-control notifications
+        wakeup^ := true;
+      end;
+      exit;
+    end;
+    if completionkey = nil then
       exit;
     LockedDec32(@fPosted);
     if fTerminated then
@@ -2101,6 +2286,8 @@ begin
         fOnLog(sllWarning, 'GetNext: %% returned % % bytes=%',
           [IOCP_EVENT[event], sock, err, WinErrorConstant(err)^, bytes], self);
       end;
+      if event = wieSend then
+        IocpFreeSub(one); // Winsock has finished with the payload
       if wioLockEvent in fOptions then
       begin
         oe := @one^.over[event];
@@ -2146,6 +2333,21 @@ begin
     fAcceptSocket := nil;
   end;
   fAcceptExUsed.UnLock;
+end;
+
+function TWinIocp.GetNextConnect(one: PWinIocpSubscription): boolean;
+var
+  o: PIocpSubscription absolute one;
+  bytes, flags: cardinal;
+begin
+  result := false;
+  if one = nil then
+    exit;
+  flags := 0;
+  if WSAGetOverlappedResult(o^.socket, @o^.over[wieConnect].overlapped,
+       bytes, {wait=}0, flags) <> 0 then
+    result := setsockopt(o^.socket, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT,
+                nil, 0) = NO_ERROR;
 end;
 
 function TWinIocp.GetNextAccept(one: PWinIocpSubscription;
@@ -2232,7 +2434,7 @@ begin
     if wioUnsubscribeShutdownSocket in fOptions then
     begin
       // preserve graceful shutdown: FIN first, then drain pending receive I/O
-      shutdown(o^.socket, SHUT_WR); // = SD_SEND
+      TNetSocket(o^.socket).ShutdownSend;
       o^.recvclosing := true;
     end;
     o^.retired := true; // no new completion may be dispatched to a caller
@@ -2346,7 +2548,8 @@ type
     procedure AddClientCa(const Encoded: RawByteString); overload;
     procedure AddClientCa(Cert: pointer; const Origin: ShortString); overload;
     procedure ValidateClientCertificate(Socket: TNetSocket;
-      var Context: TNetTlsContext; Ctxt: PSecHandle; CallAfter: boolean);
+      var Context: TNetTlsContext; Ctxt: PSecHandle; CallAfter: boolean;
+      var VerifiedDer: RawByteString);
   public
     constructor Create(Socket: TNetSocket; var Context: TNetTlsContext);
     destructor Destroy; override;
@@ -2372,15 +2575,18 @@ type
     fAccept: boolean;
     fAcceptFirst: boolean;
     fCredAcquired: boolean; // an outbound SSPI credential is owned by this client
+    fHandshakeDeadline: Int64;
     fClientCertificate: mormot.core.os.security.PCCERT_CONTEXT; // owned duplicate for outbound mTLS
     fServerContext: TSChannelServerContext;
     fServerContextRef: IInterface; // thread-safe shared sever-side credentials
     fAcceptContext: TNetTlsContext; // private mTLS policy for SEC_I_RENEGOTIATE
     fPeerInfo: TWinCertInfo;
+    fVerifiedClientCertificate: RawByteString;
     procedure ESChannelRaiseError(const ctx: ShortString; res: cardinal);
     procedure CheckOK(const ctx: ShortString; res: integer);
       {$ifdef HASINLINE} inline; {$endif}
     procedure ResetState(Socket: TNetSocket);
+    procedure CheckHandshakeDeadline;
     procedure WaitRawRetry(const ctx: ShortString; events: TNetEvents;
       var endtix: Int64; timeout: integer);
     function SendOutput: TNetResult;
@@ -2405,6 +2611,7 @@ type
     function GetCipherName: RawUtf8;
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
+    function VerifiedClientCertificate: RawByteString;
     function Receive(Buffer: pointer; var Length: integer): TNetResult;
     function ReceivePending: integer;
     function Send(Buffer: pointer; var Length: integer): TNetResult;
@@ -2626,7 +2833,8 @@ begin
 end;
 
 procedure TSChannelServerContext.ValidateClientCertificate(Socket: TNetSocket;
-  var Context: TNetTlsContext; Ctxt: PSecHandle; CallAfter: boolean);
+  var Context: TNetTlsContext; Ctxt: PSecHandle; CallAfter: boolean;
+  var VerifiedDer: RawByteString);
 var
   res: cardinal;
   peer: mormot.core.os.security.PCCERT_CONTEXT;
@@ -2639,19 +2847,23 @@ var
   simple: PCERT_SIMPLE_CHAIN;
   element: PCERT_CHAIN_ELEMENT;
   info: TWinCertInfo;
-  callback: TNetTlsContext;
   i, j: PtrInt;
   wasok, accepted: boolean;
+  callback: TNetTlsContext;
 begin
+  VerifiedDer := '';
   peer := nil;
   chain := nil;
   res := QueryContextAttributesW(Ctxt, SECPKG_ATTR_REMOTE_CERT_CONTEXT, @peer);
-  if res = SEC_E_NO_CREDENTIALS then
-    AcceptError('Missing required client certificate', Context);
+  if (res = SEC_E_NO_CREDENTIALS) or
+     ((res = SEC_E_OK) and (peer = nil)) then
+  begin
+    if Context.ClientCertificateAuthentication then
+      AcceptError('Missing required client certificate', Context);
+    exit;
+  end;
   if res <> SEC_E_OK then
     CheckRes('AfterAccept: QueryContextAttributesW', res, Context);
-  if peer = nil then
-    AcceptError('Missing required client certificate', Context);
   try
     FillCharFast(para, SizeOf(para), 0);
     para.cbSize := SizeOf(para);
@@ -2667,8 +2879,8 @@ begin
     ssl.dwAuthType := AUTHTYPE_CLIENT;
     FillCharFast(policypara, SizeOf(policypara), 0);
     policypara.cbSize := SizeOf(policypara);
-    // match the SChannel client policy: check revocation when available, but
-    // do not fail solely because an issuer publishes no reachable CRL/OCSP
+    // server-side policy: check revocation when available, but do not fail
+    // solely because an issuer publishes no reachable CRL/OCSP
     policypara.dwFlags := CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS;
     policypara.pvExtraPolicyPara := @ssl;
     FillCharFast(policy, SizeOf(policy), 0);
@@ -2774,6 +2986,8 @@ begin
         callback.PeerCert := nil;
       end;
     end;
+    if policy.dwError = 0 then
+      FastSetRawByteString(VerifiedDer, peer^.pbCertEncoded, peer^.cbCertEncoded);
   finally
     if chain <> nil then
       CertFreeCertificateChain(chain);
@@ -2786,9 +3000,12 @@ constructor TSChannelServerContext.Create(Socket: TNetSocket;
   var Context: TNetTlsContext);
 var
   flags: cardinal;
+  clientauth: boolean;
 begin
   inherited Create;
-  if Context.ClientCertificateAuthentication and
+  clientauth := Context.ClientCertificateAuthentication or
+                Context.ClientCertificateOptional;
+  if clientauth and
      (OSVersion < wSeven) then // no TLS 1.2 available before Windows Seven
   begin
     Context.LastError := 'SChannel mTLS requires Windows 7 or later';
@@ -2796,10 +3013,10 @@ begin
   end;
   LoadCertificate(Socket, Context);
   // keep both credential layouts and their referenced TLS_PARAMETERS stable
-  if Context.ClientCertificateAuthentication then
+  if clientauth then
     LoadClientTrust(Context);
   flags := SCH_CRED_CACHE_ONLY_URL_RETRIEVAL_ON_CREATE; // no blocking OS calls
-  if Context.ClientCertificateAuthentication then
+  if clientauth then
     flags := flags or SCH_CRED_NO_SYSTEM_MAPPER;
   CredInit(fParameters, Context, flags, @fCertificate, fClientRootStore);
   CheckRes('AfterBind: AcquireCredentialsHandleW',
@@ -2841,17 +3058,29 @@ begin
     ESChannelRaiseError(ctx, res);
 end;
 
+procedure TSChannelNetTls.CheckHandshakeDeadline;
+begin
+  if (fHandshakeDeadline <> 0) and
+     (GetTickCount64 >= fHandshakeDeadline) then
+    raise ESChannel.Create('TLS handshake timeout');
+end;
+
 procedure TSChannelNetTls.WaitRawRetry(const ctx: ShortString;
   events: TNetEvents; var endtix: Int64; timeout: integer);
 var
   tix: Int64;
 begin
   tix := GetTickCount64;
-  if endtix = 0 then
-    endtix := tix + timeout // never loop forever
-  else if tix > endtix then
+  if fHandshakeDeadline <> 0 then
+    endtix := fHandshakeDeadline
+  else if endtix = 0 then
+    endtix := tix + timeout; // never loop forever
+  if tix >= endtix then
     raise ESChannel.CreateFmt('%s timeout', [ctx]);
-  fSocket.WaitFor(100, events);
+  if endtix - tix < 100 then
+    fSocket.WaitFor(integer(endtix - tix), events)
+  else
+    fSocket.WaitFor(100, events);
 end;
 
 function TSChannelNetTls.SendOutput: TNetResult;
@@ -2894,6 +3123,7 @@ begin
   endtix := 0;
   while len > 0 do
   begin
+    CheckHandshakeDeadline;
     sent := mormot.net.sock.Send(fSocket.Socket, buf, len, MSG_NOSIGNAL);
     if sent > 0 then
     begin
@@ -2926,6 +3156,7 @@ var
 begin
   endtix := 0;
   repeat
+    CheckHandshakeDeadline;
     result := mormot.net.sock.recv(fSocket.Socket, buf, len, 0);
     if result > 0 then
       exit;
@@ -3028,6 +3259,7 @@ begin
   fAcceptFirst := true;
   fSizeMaxRecord := 0;
   fCipherName := '';
+  fVerifiedClientCertificate := '';
   fInputCount := 0;
   fOutputPos := 0;
   fOutputCount := 0;
@@ -3063,8 +3295,12 @@ begin
   if Context.IgnoreCertificateErrors then
     f := f or SCH_CRED_MANUAL_CRED_VALIDATION
   else
+  begin
     f := f or SCH_CRED_REVOCATION_CHECK_CHAIN or
               SCH_CRED_IGNORE_REVOCATION_OFFLINE;
+    if Context.IgnoreNoRevocationCheck then
+      f := f or SCH_CRED_IGNORE_NO_REVOCATION_CHECK;
+  end;
   // paCred is an array of PCCERT_CONTEXT, not the context itself
   if fClientCertificate = nil then
     CredInit(cred, Context, f, nil, nil)
@@ -3124,6 +3360,17 @@ procedure TSChannelNetTls.AfterAccept(Socket: TNetSocket;
   const BoundContext: TNetTlsContext; LastError, CipherName: PRawUtf8);
 var
   ctx: TObject;
+
+  procedure InitialHandshake;
+  begin
+    fHandshakeDeadline := GetTickCount64 + 5000;
+    try
+      HandshakeLoop;
+    finally
+      fHandshakeDeadline := 0;
+    end;
+  end;
+
 begin
   // prepare execution context
   ResetState(Socket);
@@ -3135,10 +3382,11 @@ begin
   fServerContext := ctx as TSChannelServerContext;
   fServerContextRef := fServerContext; // increment RefCount
   fFlags := ASC_REQ_FLAGS;
-  if not BoundContext.ClientCertificateAuthentication then
+  if not (BoundContext.ClientCertificateAuthentication or
+          BoundContext.ClientCertificateOptional) then
   begin
     // preserve the lightweight historical path for ordinary TLS/HTTPS
-    HandshakeLoop;
+    InitialHandshake;
     if CipherName <> nil then
       CipherName^ := GetCipherName;
     exit;
@@ -3148,10 +3396,10 @@ begin
   ResetNetTlsContext(fAcceptContext);
   fFlags := fFlags or ASC_REQ_MUTUAL_AUTH;
   try
-    HandshakeLoop;
+    InitialHandshake;
     fAcceptContext.CipherName := GetCipherName;
     fServerContext.ValidateClientCertificate(
-      Socket, fAcceptContext, @fCtxt, {callafter=}true);
+      Socket, fAcceptContext, @fCtxt, {callafter=}true, fVerifiedClientCertificate);
     if fAcceptContext.ClientVerifyOnce then
       // keep the authenticated identity without requesting a replacement
       // certificate during later renegotiation/post-handshake processing
@@ -3186,6 +3434,11 @@ begin
   result := TlsCertRaw(fCtxt, @oid);
   if SignHashName <> nil then
     SignHashName^ := CertAlgoHash(oid);
+end;
+
+function TSChannelNetTls.VerifiedClientCertificate: RawByteString;
+begin
+  result := fVerifiedClientCertificate;
 end;
 
 function TSChannelNetTls.HandshakeStep(buf: PByteArray; var len: integer): cardinal;
@@ -3248,6 +3501,7 @@ begin
   // NeedRecv=true for initial handshake - wait for the peer before ISC/ASC
   // NeedRecv=false for SEC_I_RENEGOTIATE/post-handshake processing
   repeat
+    CheckHandshakeDeadline;
     if NeedRecv then
     begin
       EnsureLength(fInput, fInputCount, TLS_IN_MIN, 0);
@@ -3281,6 +3535,7 @@ begin
     end;
   until (res <> SEC_I_CONTINUE_NEEDED) and
         (res <> SEC_E_INCOMPLETE_MESSAGE);
+  CheckHandshakeDeadline;
   // fInputCount is intentionally NOT reset here
   CheckOK('HandshakeStep', res);
   // on SEC_E_OK, SChannel may return SECBUFFER_EXTRA containing application
@@ -3507,7 +3762,8 @@ begin
               ResetNetTlsContext(fAcceptContext); // new validation round
               fAcceptContext.CipherName := GetCipherName;
               fServerContext.ValidateClientCertificate(
-                fSocket, fAcceptContext, @fCtxt, {CallAfter=}false);
+                fSocket, fAcceptContext, @fCtxt, {CallAfter=}false,
+                fVerifiedClientCertificate);
             end;
           finally
             fSspiSafe.UnLock; // Lock was done in DecryptInput

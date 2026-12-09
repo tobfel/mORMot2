@@ -2054,6 +2054,15 @@ type
     // - this default implementation will release all cached statements: so it
     // should be called in overridden methods BEFORE actual disconnection
     procedure Disconnect; virtual;
+    /// release all statements of the NewStatementPrepared() cache
+    // - statements still in use are not freed: they will be released with
+    // their last ISqlDBStatement reference, but won't be reused any more
+    // - is called by NewStatementPrepared() when the connection was lost without
+    // any Disconnect, e.g. TSqlDBZeosConnection after a "server has gone away":
+    // the cached statements belong to the broken connection and should not be
+    // reused once NewStatement or Connect reopened this same instance
+    // - returns the number of statements removed from the cache
+    function ClearStatementCache: integer; virtual;
     /// return TRUE if Connect has been already successfully called
     function IsConnected: boolean; virtual; abstract;
     /// initialize a new SQL query statement for the given connection
@@ -7469,13 +7478,53 @@ begin
   end;
   if InTransaction then
   try
-    if RollbackOnDisconnect then
+    if RollbackOnDisconnect and
+       IsConnected then       // cannot rollback a broken connection
     begin
       fTransactionCount := 1; // flush transaction nesting level
       Rollback;
     end;
   finally
-    fTransactionCount := 0; // flush transaction nesting level
+    fTransactionCount := 0;   // flush transaction nesting level
+  end;
+end;
+
+function TSqlDBConnection.ClearStatementCache: integer;
+var
+  cache: TRawUtf8List;
+  obj: PPointerArray;
+  stmt: TSqlDBStatement;
+  i: PtrInt;
+begin
+  result := 0;
+  if fCache = nil then
+    exit;
+  InternalProcess(speActive);
+  fCacheSafe.Lock; // protect fCache access
+  try
+    cache := fCache;
+    fCache := nil; // the next NewStatementPrepared() will create a new list
+    fCacheLast := '';
+    fCacheLastIndex := 0;
+  finally
+    fCacheSafe.UnLock;
+    InternalProcess(speNonActive);
+  end;
+  if cache = nil then
+    exit;
+  try
+    cache.Flags := cache.Flags - [fObjectsOwned]; // follow the RefCount
+    obj := cache.ObjectPtr;
+    if obj <> nil then
+      for i := 0 to cache.Count - 1 do
+      begin
+        stmt := obj[i];
+        exclude(stmt.fCache, scOnClient);
+        stmt._Release; // owned by the cache: freed now unless still in use
+        inc(result);
+      end;
+  finally
+    cache.Free;
   end;
 end;
 
@@ -7590,6 +7639,7 @@ var
         if iscacheable then
           include(stmt.fCache, scPossible);
         stmt.Prepare(aSql, ExpectResults);
+        result := stmt; // acquire our reference before publishing to the cache
         if tocache then
         begin
           fCacheSafe.Lock; // protect fCache access
@@ -7612,7 +7662,6 @@ var
             fCacheSafe.UnLock;
           end;
         end;
-        result := stmt;
       finally
         InternalProcess(speNonActive);
       end;
@@ -7628,7 +7677,8 @@ var
           SynDBLog.Add.LogLines(sllSQL, pointer(cachedsql), self, '--');
         end;
         {$endif SYNDB_SILENCE}
-        stmt.Free;
+        if result = nil then
+          stmt.Free; // no interface reference acquired if Prepare failed
         result := nil;
         ExceptionUtf8(E, fErrorMessage);
         fErrorException := PPointer(E)^;
@@ -7644,6 +7694,12 @@ begin
   fErrorException := nil;
   if length(aSql) < 5 then
     exit;
+  // statements prepared on a lost connection are invalid: e.g. Zeos clears
+  // their bound parameters positions, so "select ... where id=?" executed
+  // as "1select ... where id=?" once NewStatement reopened this instance
+  if (fCache <> nil) and
+     not IsConnected then
+    ClearStatementCache;
   // first check if could be retrieved from cache
   cachedsql := aSql;
   stmt := nil;

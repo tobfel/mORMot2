@@ -213,6 +213,9 @@ const
   // - could be used e.g. with IdemPChar() to retrieve the Content-Type value
   HEADER_CONTENT_TYPE_UPPER = 'CONTENT-TYPE: ';
 
+  /// HTTP header name including the colon, without assuming whitespace
+  HEADER_CONTENT_TYPE_NAME_UPPER = 'CONTENT-TYPE:';
+
   /// HTTP header name for the client IP, in upper case
   // - as defined in our HTTP server classes
   // - could be used e.g. with IdemPChar() to retrieve the remote IP address
@@ -2361,35 +2364,35 @@ type
     /// disable whole ICU library loading and force regular RTL iconv usage
     Disabled: boolean;
     /// Initialize an ICU text converter for a given encoding
-    ucnv_open: function (converterName: PAnsiChar; var err: SizeInt): pointer; cdecl;
+    ucnv_open: function(converterName: PAnsiChar; var err: SizeInt): pointer; cdecl;
     /// finalize the ICU text converter for a given encoding
-    ucnv_close: procedure (converter: pointer); cdecl;
+    ucnv_close: procedure(converter: pointer); cdecl;
     /// reset the ICU text converter for a given encoding
-    ucnv_reset: procedure (converter: pointer); cdecl;
+    ucnv_reset: procedure(converter: pointer); cdecl;
     /// customize the ICU text converter substitute char
-    ucnv_setSubstChars: procedure (converter: pointer;
+    ucnv_setSubstChars: procedure(converter: pointer;
       subChars: PAnsiChar; len: byte; var err: SizeInt); cdecl;
     /// enable the ICU text converter fallback
-    ucnv_setFallback: procedure (cnv: pointer; usesFallback: LongBool); cdecl;
+    ucnv_setFallback: procedure(cnv: pointer; usesFallback: LongBool); cdecl;
     /// ICU text conversion from UTF-16 to a given encoding
-    ucnv_fromUChars: function (cnv: pointer; dest: PAnsiChar; destCapacity: cardinal;
+    ucnv_fromUChars: function(cnv: pointer; dest: PAnsiChar; destCapacity: cardinal;
       src: PWideChar; srcLength: cardinal; var err: SizeInt): cardinal; cdecl;
     /// ICU text conversion from a given encoding to UTF-16
-    ucnv_toUChars: function (cnv: pointer; dest: PWideChar; destCapacity: cardinal;
+    ucnv_toUChars: function(cnv: pointer; dest: PWideChar; destCapacity: cardinal;
       src: PAnsiChar; srcLength: cardinal; var err: SizeInt): cardinal; cdecl;
     /// ICU UTF-16 text conversion to uppercase
-    u_strToUpper: function (dest: PWideChar; destCapacity: cardinal;
+    u_strToUpper: function(dest: PWideChar; destCapacity: cardinal;
       src: PWideChar; srcLength: cardinal; locale: PAnsiChar;
       var err: SizeInt): cardinal; cdecl;
     /// ICU UTF-16 text conversion to lowercase
-    u_strToLower: function (dest: PWideChar; destCapacity: cardinal;
+    u_strToLower: function(dest: PWideChar; destCapacity: cardinal;
       src: PWideChar; srcLength: cardinal; locale: PAnsiChar;
       var err: SizeInt): cardinal; cdecl;
     /// ICU UTF-16 text comparison
-    u_strCompare: function (s1: PWideChar; length1: cardinal;
+    u_strCompare: function(s1: PWideChar; length1: cardinal;
       s2: PWideChar; length2: cardinal; codePointOrder: LongBool): cardinal; cdecl;
     /// ICU UTF-16 text comparison with options, e.g. for case-insensitivity
-    u_strCaseCompare: function (s1: PWideChar; length1: cardinal;
+    u_strCaseCompare: function(s1: PWideChar; length1: cardinal;
       s2: PWideChar; length2: cardinal; options: cardinal;
       var err: SizeInt): cardinal; cdecl;
     /// get the ICU data folder
@@ -2398,6 +2401,10 @@ type
     u_setDataDirectory: procedure(directory: PAnsiChar); cdecl;
     /// initialize the ICU library
     u_init: procedure(var status: SizeInt); cdecl;
+    /// ICU simple (single code point) uppercase mapping
+    u_toupper: function(c: integer): integer; cdecl;
+    /// ICU simple (single code point) lowercase mapping
+    u_tolower: function(c: integer): integer; cdecl;
     /// try to initialize a specific version of the ICU library
     // - first finalize any existing loaded instance
     // - returns true if was successfully loaded and setup
@@ -2511,9 +2518,23 @@ var
   // - this unit will make sd.Done in its finalization section
   sd: TSystemD;
 
+/// a wrapper to the Linux getrandom() syscall
+// - returns false if the kernel is unsupported (before 3.17) or if the
+// platform is not validated yet (only Linux i386, x86_64 and aarch64 by now)
+// - used e.g. by function FillSystemRandom() if available, since it makes a
+// single syscall, and /dev/urandom may be not available from some chroot
+function LinuxGetRandom(buf: pointer; len: PtrInt): boolean;
+
+/// a wrapper to the Linux prctl(PR_SET_NAME) syscall
+// - returns false if the kernel is unsupported (before 2.6.9) or on failure
+function LinuxSetProcessName(const NewName: RawUtf8): boolean;
+
+{$endif OSLINUX}
+
+{$ifdef OSLINUXANDROID}
 /// a wrapper to the Linux eventfd() syscall
 // - returns 0 if the kernel does not support eventfd2 (before 2.6.27) or if the
-// platform is not validated yet (only Linux i386/x86_64/aarch64 by now)
+// platform is not validated yet (only FPC Linux i386/x86_64/aarch64 by now)
 // - returns a file descriptor handle on success, to be eventually closed
 function LinuxEventFD(nonblocking, semaphore: boolean): integer;
 
@@ -2530,19 +2551,7 @@ procedure LinuxEventFDWrite(fd: integer; count: QWord);
 /// wrapper to wait for a eventfd() file read
 // - return true if was notified for reading, or false on timeout
 function LinuxEventFDWait(fd: integer; ms: integer): boolean; inline;
-
-/// a wrapper to the Linux getrandom() syscall
-// - returns false if the kernel is unsupported (before 3.17) or if the
-// platform is not validated yet (only Linux i386, x86_64 and aarch64 by now)
-// - used e.g. by function FillSystemRandom() if available, since it makes a
-// single syscall, and /dev/urandom may be not available from some chroot
-function LinuxGetRandom(buf: pointer; len: PtrInt): boolean;
-
-/// a wrapper to the Linux prctl(PR_SET_NAME) syscall
-// - returns false if the kernel is unsupported (before 2.6.9) or on failure
-function LinuxSetProcessName(const NewName: RawUtf8): boolean;
-
-{$endif OSLINUX}
+{$endif OSLINUXANDROID}
 
 var
   /// allow runtime-binding of complex OS API calls
@@ -2683,6 +2692,11 @@ type
 // - on Win32, reset the FPU flags after load as required with some libraries
 // - consider inheriting TSynLibrary if you want to map a set of API functions
 function LibraryOpen(const LibraryName: TFileName): TLibHandle;
+
+/// return an application-local candidate for a shared library bare name
+// - on Android, use the native module folder, not the writable data folder
+// - if not found, also try the bare name via the system library loader
+function LibraryLocalName(const LibraryName: TFileName): TFileName;
 
 /// raw cross-platform library unloading function
 // - alternative to FreeLibrary() Windows API and FPC RTL
@@ -2826,7 +2840,7 @@ type
   /// some minimal cross-platform error values (maybe merged) as enumerate
   TSystemError = (
     seSuccess,           // No error
-    seInvalidParameter,  // EINVAL, ERROR_INVALID_PARAMETER, ERROR_INVALID_FUNCTION, etc.
+    seInvalidParameter,  // EINVAL, ERROR_INVALID_PARAMETER, ERROR_INVALID_FUNCTION, etc
     seFileNotFound,      // ENOENT, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
     seAlreadyExists,     // EEXIST, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS
     seAccessDenied,      // EACCES, EPERM, ERROR_ACCESS_DENIED
@@ -2834,8 +2848,8 @@ type
     seOutOfMemory,       // ENOMEM, ERROR_NOT_ENOUGH_MEMORY
     seInvalidHandle,     // EBADF, ERROR_INVALID_HANDLE
     sePermissionDenied,  // EPERM, ERROR_WRITE_PROTECT, ERROR_CANNOT_MAKE
-    seBusy,              // EBUSY, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, etc.
-    seIOError,           // EIO, ERROR_READ_FAULT, ERROR_WRITE_FAULT, etc.
+    seBusy,              // EBUSY, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION, etc
+    seIOError,           // EIO, ERROR_READ_FAULT, ERROR_WRITE_FAULT, etc
     seDirectoryNotEmpty, // ENOTEMPTY, ERROR_DIR_NOT_EMPTY
     seNameTooLong,       // ENAMETOOLONG, ERROR_FILENAME_EXCED_RANGE
     seNotADirectory,     // ENOTDIR, ERROR_DIRECTORY
@@ -2942,11 +2956,11 @@ function SetSystemTime(utctime: TUnixTime): boolean;
 function GetDesktopWindow: PtrUInt;
   {$ifdef OSWINDOWS} stdcall; {$else} inline; {$endif}
 
-/// returns the curent system code page for AnsiString types
+/// returns the effective code page for plain AnsiString values
 // - as used to initialize CurrentAnsiConvert in mormot.core.unicode unit
-// - calls GetACP() Win32 API value on Delphi, or DefaultSystemCodePage on FPC -
-// i.e. GetSystemCodePage() on POSIX (likely to be CP_UTF8) or the value used
-// by the LCL for its "string" types (also typically be CP_UTF8 even on Windows)
+// - follows the RTL DefaultSystemCodePage, including any override
+// - falls back to GetACP() on Delphi Windows if needed
+// - typically CP_UTF8 on POSIX, or with the Lazarus LCL on Windows
 function Unicode_CodePage: integer;
   {$ifdef FPC} inline; {$endif}
 
@@ -3936,16 +3950,17 @@ type
   TProcessInfo = object
   {$endif USERECORDWITHMETHODS}
   private
-    {$ifdef OSWINDOWS}
+    {$ifndef OSBSDDARWIN}
     fSysPrevIdle, fSysPrevKernel, fSysPrevUser,
     fDiffIdle, fDiffKernel, fDiffUser, fDiffTotal: Int64;
-    {$endif OSWINDOWS}
+    {$endif OSBSDDARWIN}
   public
     /// initialize the system/process resource tracking
     function Init: boolean;
     /// to be called before PerSystem() or PerProcess() iteration
     function Start: boolean;
     /// percent of current Idle/Kernel/User CPU usage for all processes
+    // - on POSIX, returns the values since boot if Start was never called
     function PerSystem(out Idle, Kernel, User: single): boolean;
     /// retrieve CPU and RAM usage for a given process
     function PerProcess(PID: cardinal; Now: PDateTime;
@@ -4069,7 +4084,10 @@ procedure DebuggerBreak;
 
 /// return the time and memory usage information about a given process
 // - under Windows, is a wrapper around GetProcessTimes/GetProcessMemoryInfo
-// - on POSIX, is not implemented yet, and return false
+// - on Linux, will parse /proc/[pid]/stat with WorkKB = RSS and VirtualKB = VSZ
+// - KernelTime and UserTime are in the same unit than RetrieveSystemTimes(),
+// i.e. 100ns on Windows and clock ticks on Linux
+// - on BSD and Mac, is not implemented yet, and return false
 function RetrieveProcessInfo(PID: cardinal; out KernelTime, UserTime: Int64;
   out WorkKB, VirtualKB: cardinal): boolean;
 
@@ -4140,16 +4158,15 @@ function GetDiskPartitions: TDiskPartitions;
 // - consider TAesPrng.GetEntropy() from mormot.crypt.core instead
 procedure XorOSEntropy(var e: THash512Rec);
 
-/// low-level function returning some random binary from the Operating System
+/// low-level function returning entropy material from the Operating System
 // - on Windows, calls ProcessPrng() since Windows 8 or fallback to RtlGenRandom()
-// - on POSIX, following "man urandom", only up to 256 bytes (2048-bits) are
-// retrieved from /dev/urandom or /dev/random or Linux 3.17+ getrandom syscall,
-// then any Len > 256 will be padded with "L'Ecuyer" gsl_rng_taus2 - so you
-// may consider that the output Buffer is always filled with randomness
-// - AllowBlocking=false would try /dev/random if /dev/urandom did fail
-// - you should not have to call this low-level procedure, but faster and broader
-// TAesPrng from mormot.crypt.core - also consider the TSystemPrng class or
-// TAesPrng.FillRandomTrusted() wrapper method if you require an audited source
+// - on POSIX, retrieves at most 256 bytes from getrandom() or /dev/urandom,
+// or 16 bytes from /dev/random; any tail is non-cryptographic L'Ecuyer padding
+// - the complete buffer is entropy material, not necessarily CSPRNG output
+// - AllowBlocking=true permits /dev/random if /dev/urandom cannot be opened;
+// even with false, getrandom() or a BSD random device may block at startup
+// - returns false on OS failure, with a non-cryptographic fallback buffer
+// - use TAesPrng.Fill() from mormot.crypt.core for cryptographic random bytes
 // - if you need some entropy source, consider TAesPrng.GetEntropy() instead
 function FillSystemRandom(Buffer: PByteArray; Len: integer; AllowBlocking: boolean): boolean;
 
@@ -4338,6 +4355,14 @@ function PosixFileNames(const Folder: TFileName; Recursive: boolean;
 // directly in the process memory - which is somehow supported by some tools
 // - Windows does not allow to change the process name at all
 function PosixSetProcessName(const Name: RawUtf8): boolean;
+
+/// change POSIX file permissions, e.g. $1ed for octal 0755
+function PosixFileSetMode(const FileName: TFileName;
+  Mode: cardinal): boolean;
+
+/// check if a POSIX process group with ID > 1 still exists
+// - an inaccessible group is considered to exist
+function PosixProcessGroupExists(GroupID: integer): boolean;
 
 {$ifdef OSLINUXANDROID}
 var
@@ -4639,7 +4664,7 @@ type
       {$ifdef HASINLINE} inline; {$endif}
     /// leave an exclusive reentrant lock
     procedure UnLock;
-      {$ifdef HASINLINE} inline; {$endif}
+      {$ifdef HASSAFEINLINE} inline; {$endif}
     /// wait until any Lock in another thread is released
     // - don't wait when called from a the main re-entrant Lock thread
     procedure WaitUnlocked;
@@ -6254,13 +6279,16 @@ function HandleCtrlC(const OnClose: TThreadMethod): boolean;
 /// define a Windows Job with the flags to close associated processes together
 // - warning: parent process should include the CREATE_BREAKAWAY_FROM_JOB flag
 // - will create a new Job with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and
-// JOB_OBJECT_LIMIT_BREAKAWAY_OK
+// (by default) JOB_OBJECT_LIMIT_BREAKAWAY_OK
+// - allowBreakaway=false disables explicit CREATE_BREAKAWAY_FROM_JOB;
+// use both options=false for strict process-tree containment
 // - allowSilentBreakaway=true will set JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
 // to avoid any unexpected behavior in sensitive child process (which may not
 // include CREATE_BREAKAWAY_FROM_JOB themselves, e.g. ServiceUI.exe)
 // - you should later call CloseHandle() on the returned handle, if not 0 
 function CreateJobToClose(parentpid: cardinal; const ctxt: ShortString;
-  allowSilentBreakaway: boolean = false): THandle;
+  allowSilentBreakaway: boolean = false;
+  allowBreakaway: boolean = true): THandle;
 
 /// associate a process to a Windows Job created by CreateJobToClose()
 // - is called usually just after CreateJobToClose()
@@ -6594,18 +6622,20 @@ type
   // instance is released - and on Windows, when the current process ends:
   // on Linux, FreeBSD and MacOS, the ended process is then not reaped
   // before this instance is released, so that its process group is kept
+  // - on Windows, Start() fails if roCloseChildren cannot be enforced,
+  // and explicit/silent breakaway from its job is disabled
   // - RunRedirect() is implemented over this class on POSIX, from the calling
   // thread, but still uses RunCommandWin() on Windows
   TExternalProcess = class(TSynPersistent)
   protected
-    fSafe: TLightLock;                // protect fState/fExitCode/fInternalFlags
+    fSafe: TLightLock;                // protect fState/fExitCode
     fOutputSafe: TLightLock;          // protect fOutput/fError
-    fState: TExternalProcessState;               // 8-bit
-    fInternalFlags: set of TExternalProcessFlag; // 8-bit
-    fOptions: TRunOptions;                       // 16-bit
+    fState: TExternalProcessState;    // 8-bit
+    fOptions: TRunOptions;            // 16-bit
     fThreadDone: integer;             // set by the background thread when done
     fPid: cardinal;
     fExitCode: integer;
+    fInternalFlags: cardinal;         // 32-bit atomic bitmask
     // POSIX descriptors are signed, but THandle is unsigned on Delphi POSIX
     {$ifdef OSWINDOWS}
     fStdin, fStdout, fStderr, fWakeUpRead, fWakeUpWrite, fProcess, fJob: THandle;
@@ -6614,9 +6644,12 @@ type
     {$endif OSWINDOWS}
     fOnOutput, fOnError: TOnRedirect;
     fOutput, fError: RawUtf8;
+    fStdinContent: RawByteString;
+    fStdinPosition: PtrInt; // one-based while the pump owns stdin
     fStdinSafe: TOSLightLock;         // Write() may block: use an OS lock
     procedure SetFlag(f: TExternalProcessFlag; v: boolean = true);
     function IsSet(f: TExternalProcessFlag): boolean;
+      {$ifdef HASINLINE} inline; {$endif}
     // OS-specific methods
     function DoStart(const cmd: TRunArg; const args: array of TRunArg;
       const env: TRunArg; const wrkdir: TFileName; options: TRunOptions;
@@ -6628,7 +6661,11 @@ type
     procedure DoCloseStdin;
     procedure DoClose;
     procedure DoWakeUp;
+    function DoWriteSome(p: pointer; len: integer): integer;
     // cross-platform methods
+    procedure SetStdinContent(const data: RawByteString);
+    procedure EndStdinContent;
+    function PumpStdin: boolean;
     function StartThread: boolean;
     procedure DoOutput(p: pointer; len: PtrInt; iserror: boolean);
     function WaitExit(endtix: Int64): boolean;
@@ -6714,6 +6751,13 @@ type
     /// the options used by Start()
     property Options: TRunOptions
       read fOptions;
+    /// optional input to send while reading the process output
+    // - set before Start() with roStdinPipe, even for empty input, to close
+    // stdin after the last byte or when the output reaches EOF
+    // - the pump owns stdin until then: do not call Write(),
+    // WriteAndCloseStdin() or CloseStdin() with this property
+    property StdinContent: RawByteString
+      read fStdinContent write SetStdinContent;
     /// optional callback receiving the stdout content
     // - should be set before Start(), and is called from the background thread
     // - the content is not appended to the ReadAvailable buffer, and the
@@ -7634,13 +7678,17 @@ end;
 
 function Unicode_CodePage: integer;
 begin
-  {$ifdef FPC}
-  // = GetSystemCodePage on POSIX, Lazarus may override to be CP_UTF8 on Windows
+  {$ifdef WINDELPHI}
+  {$ifdef UNICODE}
+  // honor SetMultiByteConversionCodePage() code page override of Delphi RTL
   result := DefaultSystemCodePage;
+  if result = CP_ACP then
+  {$endif UNICODE}
+    result := GetACP; // resolve the actual Windows ANSI code page (even on ARM)
   {$else}
-  // Delphi always uses the main Windows System Code Page
-  result := GetACP;
-  {$endif FPC}
+  // RTL default code page, typically CP_UTF8 on POSIX or Lazarus
+  result := DefaultSystemCodePage;
+  {$endif WINDELPHI}
 end;
 
 function Unicode_CompareString(PW1, PW2: PWideChar; L1, L2: PtrInt;
@@ -9047,7 +9095,7 @@ var
 
 procedure SynRaiseExceptObj(P: PExceptionRecord);
 begin
-  // preserve SysUtils.Exception.RaisingException(), third-party hooks, etc.
+  // preserve SysUtils.Exception.RaisingException(), third-party hooks, etc
   if Assigned(OldRaiseExceptObjProc) then
     OldRaiseExceptObjProc(P);
   if (P <> nil) and
@@ -10013,7 +10061,7 @@ function TSynLibrary.TryLoadResolve(const aLibrary: array of TFileName;
   const Prefix: RawUtf8; ProcName: PPAnsiChar; Entry: PPointer;
   RaiseExceptionOnFailure: ExceptionClass; SilentError: PString): boolean;
 begin
-  result := TryLoadLibrary(aLibrary, RaiseExceptionOnFailure) and
+  result := TryLoadLibrary(aLibrary, RaiseExceptionOnFailure, SilentError) and
       ResolveAll(ProcName, Entry, Prefix, RaiseExceptionOnFailure, SilentError);
 end;
 
@@ -10029,6 +10077,15 @@ begin
     exit; // nothing to free
   LibraryClose(fHandle);
   fHandle := 0;
+end;
+
+function LibraryLocalName(const LibraryName: TFileName): TFileName;
+begin
+  {$ifdef OSANDROID}
+  result := ExtractFilePath(Executable.InstanceFileName) + LibraryName;
+  {$else}
+  result := Executable.ProgramFilePath + LibraryName;
+  {$endif OSANDROID}
 end;
 
 function TSynLibrary.TryLoadLibrary(const aLibrary: array of TFileName;
@@ -13870,20 +13927,19 @@ begin
 end;
 
 procedure TExternalProcess.SetFlag(f: TExternalProcessFlag; v: boolean);
+var
+  mask: cardinal;
 begin
-  fSafe.Lock;
+  mask := cardinal(1) shl ord(f);
   if v then
-    include(fInternalFlags, f)
+    LockedSet32(fInternalFlags, mask, 0)
   else
-    exclude(fInternalFlags, f);
-  fSafe.UnLock;
+    LockedSet32(fInternalFlags, 0, mask);
 end;
 
 function TExternalProcess.IsSet(f: TExternalProcessFlag): boolean;
 begin
-  fSafe.Lock;
-  result := f in fInternalFlags;
-  fSafe.UnLock;
+  result := LockedHas32(fInternalFlags, cardinal(1) shl ord(f));
 end;
 
 constructor TExternalProcess.Create;
@@ -13954,6 +14010,34 @@ begin
             (high(args) >= 0) and
             DoStart('', args, env, wrkdir, options, {withthread=}true) and
             StartThread;
+end;
+
+procedure TExternalProcess.SetStdinContent(const data: RawByteString);
+begin
+  fStdinContent := data;
+  fStdinPosition := 1;
+end;
+
+procedure TExternalProcess.EndStdinContent;
+begin
+  DoCloseStdin;
+  fStdinContent := '';
+  fStdinPosition := 0;
+end;
+
+function TExternalProcess.PumpStdin: boolean;
+var
+  n: PtrInt;
+begin
+  n := length(fStdinContent) - fStdinPosition + 1;
+  if n > 0 then
+    n := DoWriteSome(@fStdinContent[fStdinPosition], MinPtrInt(n, 4096));
+  result := n > 0;
+  if result then
+    inc(fStdinPosition, n);
+  if (n < 0) or
+     (fStdinPosition > length(fStdinContent)) then
+    EndStdinContent;
 end;
 
 procedure TExternalProcess.Pump;

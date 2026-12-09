@@ -41,12 +41,15 @@ procedure DoInitialization;
 begin
   FreeAndNil(sqlite3);
   try
-    sqlite3 := TSqlite3LibraryDynamic.Create(SQLITE_LIBRARY_DEFAULT_NAME);
-    sqlite3.ForceToUseSharedMemoryManager; // faster process
+    sqlite3 := TSqlite3LibraryDynamicSharedMM.Create(SQLITE_LIBRARY_DEFAULT_NAME);
   except
     on E: Exception do
+      {$ifdef OSANDROID}
+      raise; // no console: abort process startup if the library is not available
+      {$else}
       DisplayFatalError(SQLITE_LIBRARY_DEFAULT_NAME + ' initialization failed',
         RawUtf8(E.ClassName +  ': ' + E.Message));
+      {$endif OSANDROID}
   end;
 end;
 

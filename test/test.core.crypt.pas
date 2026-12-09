@@ -49,7 +49,20 @@ type
     function DigestUser(const User, Realm: RawUtf8;
       out HA0: THash512Rec): TAuthServerResult;
     procedure CatalogRunAsym(Context: TObject);
+    procedure CatalogKem(cka: TCryptKeyAlgo);
+    procedure CatalogPqcDer;
+    procedure CatalogCross(cka: TCryptKeyAlgo;
+      priv1: TCryptPrivateKeyClass; pub1: TCryptPublicKeyClass;
+      priv2: TCryptPrivateKeyClass; pub2: TCryptPublicKeyClass);
+    {$ifdef OSWINDOWS}
+    procedure CatalogCngMl;
+    procedure CatalogCngMlBad(cka: TCryptKeyAlgo; other: TCryptPrivateKeyClass);
+    {$endif OSWINDOWS}
     procedure CatalogRunCert(Context: TObject);
+    procedure CatalogRunCertMismatch(const Cert: ICryptCert;
+      Other: TCryptAsymAlgo);
+    procedure CatalogRunCertMixed(const Issuer: ICryptCert;
+      Leaf, Expected: TCryptAsymAlgo);
     procedure CatalogRunStore(Context: TObject);
     procedure RsaSlow(Context: TObject);
     procedure CrcSlow(Context: TObject); // 32-bit, 64-bit and 128-bit hash
@@ -118,6 +131,10 @@ type
     procedure _TKerberosKeyTab;
     /// High-Level Cryptography Catalog
     procedure Catalog;
+    {$ifdef OSANDROID}
+    /// focused Android regression for OpenSSL RSA-PSS certificates
+    procedure PssCertificates;
+    {$endif OSANDROID}
     /// compute some performance numbers, mostly against regression
     procedure Benchmark;
   end;
@@ -906,12 +923,28 @@ begin
 end;
 
 procedure TTestCoreCrypto._PRNG;
+const
+  SIZES: array[0..11] of integer = (1, 15, 16, 17, 128, 192,
+    255, 256, 257, 480, 512, 1024);
 var
   timer: TPrecisionTimer;
-  i: integer;
+  i, n: integer;
   big: RawByteString;
   gen: PLecuyer;
+  guard: array[0..1025] of byte;
 begin
+  // boundary and guard bytes, including bounded POSIX padding
+  for i := low(SIZES) to high(SIZES) do
+  begin
+    n := SIZES[i];
+    FillCharFast(guard, SizeOf(guard), $a5);
+    Check(FillSystemRandom(@guard[1], n, false), 'OS random');
+    CheckEqual(guard[0], $a5, 'leading guard');
+    CheckEqual(guard[n + 1], $a5, 'trailing guard');
+  end;
+  Check(not FillSystemRandom(nil, 16, false), 'nil buffer');
+  Check(not FillSystemRandom(@guard, 0, false), 'zero length');
+  FillZero(guard, SizeOf(guard));
   SetLength(big, 100000);
   // validate TAesPrgn (+ TAesPrngOsl) generators
   check(TAesPrng.IsAvailable);
@@ -1273,7 +1306,8 @@ procedure TTestCoreCrypto._JWT;
 
   procedure test(one: TJwtAbstract; nofree: boolean = false);
   var
-    t, sub, iss, hp: RawUtf8;
+    t, sub, iss, hp, sig: RawUtf8;
+    raw, der: RawByteString;
     jwt: TJwtContent;
     i: integer;
     exp: TUnixTime;
@@ -1325,6 +1359,17 @@ procedure TTestCoreCrypto._JWT;
     one.Verify(t, jwt);
     CheckUtf8(jwt.result = jwtValid, 'verify1=% %', [ToText(jwt.result)^, one]);
     checkEqual(jwt.reg[jrcIssuer], 'joe');
+    if (one is TJwtCrypt) and
+       not (TJwtCrypt(one).AsymAlgo in CAA_RAWSIGNATURE) then
+    begin
+      // a valid ECDSA signature in DER format is not a valid JWS signature
+      sig := copy(t, length(hp) + 2, maxInt);
+      Check(Base64UriToBin(pointer(sig), length(sig), raw));
+      der := SetSignatureSecurityRaw(TJwtCrypt(one).AsymAlgo, raw);
+      Check(der <> '');
+      one.Verify(hp + '.' + BinToBase64uri(pointer(der), length(der)), jwt);
+      Check(jwt.result = jwtInvalidSignature);
+    end;
     one.Options := one.Options - [joHeaderParse];
     one.CacheTimeoutSeconds := 60;
     checkEqual(one.CacheTimeoutSeconds, 60);
@@ -1394,6 +1439,61 @@ procedure TTestCoreCrypto._JWT;
     end;
   end;
 
+  procedure TestAudienceParsing;
+  var
+    j: TJwtAbstract;
+    jwt: TJwtContent;
+
+    procedure CheckAud(const Aud: RawUtf8; Expected: TJwtResult);
+    begin
+      j.Parse(
+        BinToBase64Uri('{"alg":"HS256","typ":"JWT"}') + '.' +
+        BinToBase64Uri('{"aud":' + Aud + ',"probe":"ok"}') + '.',
+        jwt);
+      Check(jwt.result = Expected);
+      if Expected = jwtValid then
+        CheckEqual(jwt.data.U['probe'], 'ok');
+    end;
+
+  begin
+    j := TJwtHS256.Create('secret', 0, [jrcAudience], ['svc']);
+    try
+      // existing valid behavior
+      CheckAud('"svc"', jwtValid);
+      Check(jwt.audience = [0]);
+      CheckAud('["svc"]', jwtValid);
+      Check(jwt.audience = [0]);
+      CheckAud('[ "svc" ]', jwtValid);
+      // existing rejection behavior
+      CheckAud('"other"', jwtUnknownAudience);
+      CheckAud('["other"]', jwtUnknownAudience);
+      CheckAud('["svc","other"]', jwtUnknownAudience);
+      // security regression tests
+      CheckAud('"[x"', jwtUnknownAudience);
+      CheckAud('"[]"', jwtUnknownAudience);
+      CheckAud('[]', jwtUnknownAudience);
+      CheckAud('"[\"svc\"]"', jwtUnknownAudience);
+      // preserve explicit permissive behavior
+      j.Options := [joAllowUnexpectedAudience];
+      CheckAud('"other"', jwtValid);
+      Check(jwt.audience = []);
+      CheckAud('["svc","other"]', jwtValid);
+      Check(jwt.audience = [0]);
+      CheckAud('[]', jwtUnknownAudience);
+      // preserve in-place JSON restoration
+      j.Options := [joAllClaimsInData];
+      CheckAud('["svc"]', jwtValid);
+      Check(jwt.audience = [0]);
+      CheckEqual(jwt.reg[jrcAudience], '["svc"]');
+      // preserve explicit disabling of audience validation
+      j.Options := [joNoAudienceCheck];
+      CheckAud('"other"', jwtValid);
+      Check(jwt.audience = []);
+    finally
+      j.Free;
+    end;
+  end;
+
 const
   JWT_RSA: array[0..5] of TJwtRsaClass = (
     TJwtRs256,
@@ -1423,9 +1523,13 @@ var
   j: TJwtAbstract;
   jwt: TJwtContent;
   secret: TEccCertificateSecret;
-  tok, priv, pub: RawUtf8;
+  tok, big, priv, pub: RawUtf8;
   a: TSignAlgo;
   caa: TCryptAsymAlgo;
+  {$ifdef USE_OPENSSL}
+  priv2, pub2, hp: RawUtf8;
+  sig: RawByteString;
+  {$endif USE_OPENSSL}
 begin
   test(TJwtNone.Create(
     [jrcIssuer, jrcExpirationTime], [], 60));
@@ -1461,6 +1565,30 @@ begin
     Check(jwt.result = jwtValid);
     check(jwt.reg[jrcSubject] = 'subject');
     check(jwt.data.U['uid'] = '{1CCA336D-A78F-4EB6-B701-1DB8E749BD1F}');
+    // JWT_MAXSIZE is the only size limit of both Compute() and Verify()
+    tok := j.Compute([], '', RawUtf8OfChar('s', 5000));
+    j.Verify(tok, jwt);
+    Check(jwt.result = jwtValid, 'payload > 4KB');
+    CheckEqual(length(jwt.reg[jrcSubject]), 5000);
+    i := 6000;
+    try
+      repeat
+        tok := j.Compute([], '', RawUtf8OfChar('s', i));
+        big := tok; // the longest token which Compute() did return
+        inc(i);
+      until i = JWT_MAXSIZE;
+    except
+      on E: Exception do
+        Check(E.InheritsFrom(EJwtException), 'oversize');
+    end;
+    Check(i < JWT_MAXSIZE, 'compute');
+    Check(length(big) <= JWT_MAXSIZE);
+    Check(length(big) >= JWT_MAXSIZE - 1); // base-64 has no length of 4n+1
+    j.Verify(big, jwt);
+    Check(jwt.result = jwtValid, 'maxsize');
+    CheckEqual(length(jwt.reg[jrcSubject]), i - 1);
+    j.Verify(big + 'AAAAA', jwt); // 43+5 chars are still a base-64 signature
+    Check(jwt.result = jwtWrongFormat, 'verify'); // not jwtInvalidSignature
   finally
     j.Free;
   end;
@@ -1538,7 +1666,61 @@ begin
       Benchmark(OSSL_JWT[i].Create(priv, pub, '', '',
         [jrcIssuer, jrcExpirationTime], [], 60), 'OpenSSL', 100);
     end;
+  // EdDSA and ML-DSA have no digest, so their keys should never be mixed
+  if TJwtEddsaOsl.IsAvailable and
+     TJwtCrypt.Supports(caaMlDsa44) then
+  begin
+    mormot.crypt.factory.Asym(CAA_JWT[caaMlDsa44]).GeneratePem(pub, priv, '');
+    TJwtEddsaOsl.GenerateKeys(priv2, pub2);
+    try
+      j := TJwtCrypt.Create(caaEdDSA, pub, [jrcIssuer], [], 60);
+      Check(false, 'ML-DSA as EdDSA');
+      j.Free;
+    except
+      on E: Exception do
+        Check(E.InheritsFrom(EJwtException));
+    end;
+    try
+      j := TJwtCrypt.Create(caaMlDsa44, pub2, [jrcIssuer], [], 60);
+      Check(false, 'EdDSA as ML-DSA');
+      j.Free;
+    except
+      on E: Exception do
+        Check(E.InheritsFrom(EJwtException));
+    end;
+    j := TJwtEddsaOsl.Create(priv2, pub2, '', '', [jrcIssuer], [], 60);
+    try
+      tok := j.Compute([], 'myself'); // genuine EdDSA token
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtValid);
+    finally
+      j.Free;
+    end;
+    // forge a token with an 'EdDSA' header and a ML-DSA signature
+    i := length(tok);
+    while (i > 0) and
+          (tok[i] <> '.') do
+      dec(i);
+    hp := copy(tok, 1, i - 1);
+    Check(mormot.crypt.factory.Asym(CAA_JWT[caaMlDsa44]).Sign(hp, priv, sig));
+    tok := Join([hp, '.', BinToBase64uri(sig)]);
+    j := TJwtEddsaOsl.Create(priv, pub, '', '', [jrcIssuer], [], 60);
+    try
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtInvalidSignature, 'forged');
+      try
+        tok := j.Compute([], 'myself');
+        Check(false, 'ML-DSA key in TJwtEddsaOsl');
+      except
+        on E: Exception do
+          Check(E.InheritsFrom(EJwtException));
+      end;
+    finally
+      j.Free;
+    end;
+  end;
   {$endif USE_OPENSSL}
+  TestAudienceParsing;
 end;
 
 type
@@ -2255,7 +2437,8 @@ begin
   // pure pascal and OpenSSL SCrypt implementation
   {$ifdef USE_OPENSSL}
   if OpenSslIsAvailable then
-    if OpenSslVersion >= OPENSSL3_VERNUM then
+    if OpenSslStatic or
+       (OpenSslVersion >= OPENSSL3_VERNUM) then
       TestSCript(@OpenSslSCrypt, 'OpenSslSCrypt');
   {$endif USE_OPENSSL}
   TestSCript(@RawSCrypt, 'RawSCrypt');
@@ -4201,14 +4384,48 @@ begin
   CheckEqual(realm, 'AD.TRANQUIL.IT');
 end;
 
+type
+  // to validate the default TCryptPublicKey.Verify and TCryptPrivateKey.Sign
+  TCryptPublicKeyDigest = class(TCryptPublicKeyEcc)
+  protected
+    function VerifyDigest(Sig: pointer; Dig: THash512Rec;
+      SigLen, DigLen: integer; Hash: THashAlgo): boolean; override;
+  end;
+  TCryptPrivateKeyDigest = class(TCryptPrivateKeyEcc)
+  protected
+    function SignDigest(const Dig: THash512Rec; DigLen: integer;
+      DigAlgo: TCryptAsymAlgo): RawByteString; override;
+  end;
+
+function TCryptPublicKeyDigest.VerifyDigest(Sig: pointer; Dig: THash512Rec;
+  SigLen, DigLen: integer; Hash: THashAlgo): boolean;
+begin
+  result := true;
+end;
+
+function TCryptPrivateKeyDigest.SignDigest(const Dig: THash512Rec;
+  DigLen: integer; DigAlgo: TCryptAsymAlgo): RawByteString;
+begin
+  result := 'digest';
+end;
+
 procedure TTestCoreCrypto.CatalogRunAsym(Context: TObject);
+const
+  // FIPS 204 public key and signature sizes in bytes, and security strength
+  MLDSA_PUB:  array[ckaMlDsa44 .. ckaMlDsa87] of integer = (1312, 1952, 2592);
+  MLDSA_SIG:  array[ckaMlDsa44 .. ckaMlDsa87] of integer = (2420, 3309, 4627);
+  MLDSA_BITS: array[ckaMlDsa44 .. ckaMlDsa87] of integer = (128, 192, 256);
 var
   asy: TCryptAsym absolute Context;
+  asy2: TCryptAsym;
   pk: ICryptPublicKey;
-  sk: ICryptPrivateKey;
-  pub, pub2, priv, priv2: RawUtf8;
-  n, s: RawByteString;
+  sk, sk2: ICryptPrivateKey;
+  pub, pub2, priv, priv2, pwd: RawUtf8;
+  n, s, t, raw: RawByteString;
   timer: TPrecisionTimer;
+  cka, other: TCryptKeyAlgo;
+  caa, caa2: TCryptAsymAlgo;
+  pem: boolean;
 begin
   Check(mormot.crypt.factory.Asym(asy.AlgoName) = asy);
   if (asy.KeyAlgo in CKA_RSA) and
@@ -4244,10 +4461,950 @@ begin
     Check(not pk.Load(ckaEcc256, priv), 'private as public');
     sk := CryptPrivateKey[ckaEcc256].Create;
     Check(not sk.Load(ckaEcc256, nil, pub, ''), 'public as private');
+    // the default methods hash the message, but not for a pure signature
+    pk := TCryptPublicKeyDigest.Create;
+    Check(pk.Verify(caaES256, n, s), 'hashed');
+    Check(not pk.Verify(caaEdDSA, n, s), 'pure1');
+    Check(not pk.Verify(caaMlDsa65, n, s), 'pure2');
+    sk := TCryptPrivateKeyDigest.Create;
+    Check(sk.Sign(caaES256, n) = 'digest', 'hashed');
+    Check(sk.Sign(caaEdDSA, n) = '', 'pure3');
+    Check(sk.Sign(caaMlDsa65, n) = '', 'pure4');
+  end;
+  // post-quantum ML-DSA have fixed sizes and no ASN1_SEQ in their signatures
+  cka := asy.KeyAlgo;
+  if not (cka in CKA_MLDSA) then
+    exit;
+  caa := TCryptAsymAlgo(ord(caaMlDsa44) + ord(cka) - ord(ckaMlDsa44));
+  Check(CAA_CKA[caa] = cka);
+  Check(caa in CAA_PURESIGNATURE);
+  Check(OidToCka(CKA_OID[cka], '') = cka, 'oid');
+  CheckEqual(MLDSA_PUBSIZE[caa], MLDSA_PUB[cka]);
+  CheckEqual(MLDSA_SIGSIZE[caa], MLDSA_SIG[cka]);
+  CheckEqual(MLDSA_SECURITY[caa], MLDSA_BITS[cka]);
+  CheckEqual(length(s), MLDSA_SIG[cka], 'sig');
+  CheckEqual(GetSignatureSecurityBits(caa, length(s)), MLDSA_BITS[cka]);
+  CheckEqual(GetSignatureSecurityBits(caa, length(s) - 1), 0);
+  CheckEqual(GetSignatureSecurityBits(caa, 64), 0);
+  // never converted from/to the fixed-size ECC signatures of JWS
+  CheckEqual(GetSignatureSecurityRaw(caa, s), BinToBase64uri(s), 'jws');
+  FastSetString(pub2, pointer(s), length(s));
+  Check(SetSignatureSecurityRaw(caa, pub2) = s, 'jws2');
+  sk := CryptPrivateKey[cka].Create;
+  Check(sk.Load(cka, nil, priv, ''), 'sk');
+  raw := sk.ToSubjectPublicKey; // raw FIPS 204 encoding
+  CheckEqual(length(raw), MLDSA_PUB[cka], 'pub');
+  pk := CryptPublicKey[cka].Create;
+  Check(pk.Load(cka, raw), 'pk');
+  Check(pk.Verify(caa, n, s), 'verify');
+  Check(pk.Verify(caa, n, sk.Sign(caa, n)), 'sign');
+  inc(n[1]);
+  Check(not pk.Verify(caa, n, s), 'tampered');
+  dec(n[1]);
+  // truncated or oversized signatures
+  t := copy(s, 1, length(s) - 1);
+  Check(not pk.Verify(caa, n, t), 'truncated1');
+  Check(not asy.Verify(n, pub, t), 'truncated2');
+  t := s + #0;
+  Check(not pk.Verify(caa, n, t), 'oversized1');
+  Check(not asy.Verify(n, pub, t), 'oversized2');
+  // the private key containers, bigger than 4KB for ML-DSA-87
+  pwd := '';
+  repeat
+    for pem := false to true do
+    begin
+      t := sk.Save(pem, pwd);
+      {$ifdef OSWINDOWS}
+      if sk.Instance.ClassType = TCryptPrivateKeyCngMl then
+        Check(length(t) < 500, 'seed') // Windows CNG saves its 32-byte seed
+      else
+      {$endif OSWINDOWS}
+      begin
+        Check(length(t) > 2500, 'save');
+        Check((cka <> ckaMlDsa87) or
+              (length(t) > 4096), 'big');
+      end;
+      sk2 := CryptPrivateKey[cka].Create;
+      Check(sk2.Load(cka, pk, t, pwd), 'reload');
+      Check(pk.Verify(caa, n, sk2.Sign(caa, n)), 'resign');
+      Check(sk2.ToSubjectPublicKey = raw, 'repub');
+    end;
+    if pwd <> '' then
+      break;
+    pwd := 'password';
+  until false;
+  // a key of another parameter set is rejected, whatever its format is
+  if cka = ckaMlDsa87 then
+    other := ckaMlDsa44
+  else
+    other := succ(cka);
+  caa2 := TCryptAsymAlgo(ord(caaMlDsa44) + ord(other) - ord(ckaMlDsa44));
+  pk := CryptPublicKey[other].Create;
+  Check(not pk.Load(other, raw), 'other raw');
+  Check(not pk.Load(other, pub), 'other pem');
+  Check(not pk.Load(other, PemToDer(pub)), 'other der');
+  Check(pk.KeyAlgo = ckaNone);
+  sk2 := CryptPrivateKey[other].Create;
+  Check(not sk2.Load(other, nil, priv, ''), 'other pem');
+  Check(not sk2.Load(other, nil, PemToDer(priv), ''), 'other der');
+  Check(sk2.KeyAlgo = ckaNone);
+  Check(sk2.Sign(caa2, n) = '');
+  asy2 := mormot.crypt.factory.Asym(CAA_JWT[caa2]);
+  if CheckFailed(asy2 <> nil, 'asy2') then
+    exit;
+  Check(not asy2.Sign(n, priv, t), 'other sign');
+  Check(t = '');
+  Check(not asy2.Verify(n, pub, s), 'other verify');
+  // a key can not be used as another parameter set
+  pk := CryptPublicKey[cka].Create;
+  Check(pk.Load(cka, pub), 'pem');
+  Check(pk.Verify(caa, n, s));
+  Check(not pk.Verify(caa2, n, s), 'verify as other');
+  Check(sk.Sign(caa2, n) = '', 'sign as other');
+  // EdDSA has no digest either, so is never mixed with ML-DSA
+  Check(not pk.Verify(caaEdDSA, n, s), 'verify as eddsa');
+  Check(sk.Sign(caaEdDSA, n) = '', 'sign as eddsa');
+  asy2 := mormot.crypt.factory.Asym(CAA_JWT[caaEdDSA]);
+  if asy2 = nil then
+    exit; // e.g. Windows CNG has ML-DSA but no Ed25519
+  Check(not asy2.Sign(n, priv, t), 'eddsa sign');
+  Check(t = '');
+  Check(not asy2.Verify(n, pub, s), 'eddsa verify');
+  pk := CryptPublicKey[ckaEdDSA].Create;
+  Check(not pk.Load(ckaEdDSA, pub), 'eddsa pem');
+  Check(not pk.Load(ckaEdDSA, PemToDer(pub)), 'eddsa der');
+  sk2 := CryptPrivateKey[ckaEdDSA].Create;
+  Check(not sk2.Load(ckaEdDSA, nil, priv, ''), 'eddsa priv');
+  asy2.GeneratePem(pub2, priv2, '');
+  Check(asy2.Sign(n, priv2, t), 'ed25519');
+  Check(asy2.Verify(n, pub2, t));
+  Check(not asy.Verify(n, pub2, t), 'ed25519 verify');
+  Check(not asy.Sign(n, priv2, t), 'ed25519 sign');
+  Check(t = '');
+  pk := CryptPublicKey[cka].Create;
+  Check(not pk.Load(cka, pub2), 'ed25519 pem');
+  Check(not pk.Load(cka, PemToDer(pub2)), 'ed25519 der');
+  sk2 := CryptPrivateKey[cka].Create;
+  Check(not sk2.Load(cka, nil, priv2, ''), 'ed25519 priv');
+end;
+
+procedure TTestCoreCrypto.CatalogRunCertMismatch(const Cert: ICryptCert;
+  Other: TCryptAsymAlgo);
+var
+  crt, crt2: TCryptCertAlgo;
+  ca, c: ICryptCert;
+  fmt: TCryptCertFormat;
+begin
+  // OpenSSL and mormot.crypt.x509 factories follow the same rules
+  crt := Cert.CertAlgo;
+  if crt = CryptCertOpenSsl[Cert.AsymAlgo] then
+    crt2 := CryptCertOpenSsl[Other]
+  else if crt = CryptCertX509[Cert.AsymAlgo] then
+    crt2 := CryptCertX509[Other]
+  else
+    crt2 := nil;
+  if crt2 = nil then
+    exit;
+  // both factories refuse to load the keys of each other
+  ca := crt2.New;
+  ca.Generate([cuCA, cuDigitalSignature, cuKeyCertSign], 'ca.test', nil);
+  for fmt := ccfBinary to ccfPem do
+  begin
+    c := crt2.New;
+    Check(not c.Load(Cert.Save(cccCertOnly, '', fmt)), 'cert');
+    Check(c.IsVoid);
+    Check(not c.Load(Cert.Save(cccCertWithPrivateKey, 'pwd', fmt),
+      cccCertWithPrivateKey, 'pwd'), 'cert+priv');
+    Check(c.IsVoid);
+    Check(not c.Load(Cert.Save(cccPrivateKeyOnly, '', fmt),
+      cccPrivateKeyOnly, ''), 'priv');
+    Check(not c.HasPrivateSecret);
+    c := crt.New;
+    Check(not c.Load(ca.Save(cccCertOnly, '', fmt)), 'cert2');
+    Check(c.IsVoid);
+    Check(not c.Load(ca.Save(cccCertWithPrivateKey, 'pwd', fmt),
+      cccCertWithPrivateKey, 'pwd'), 'cert+priv2');
+    Check(c.IsVoid);
+    Check(not c.Load(ca.Save(cccPrivateKeyOnly, '', fmt),
+      cccPrivateKeyOnly, ''), 'priv2');
+    Check(not c.HasPrivateSecret);
+  end;
+  // a certificate signed by an authority of another algorithm
+  CatalogRunCertMixed(ca, Cert.AsymAlgo, Cert.AsymAlgo);
+  CatalogRunCertMixed(Cert, Other, Other);
+  if Cert.AsymAlgo = caaEdDSA then
+    // an explicit factory selects the RSA digest, which defaults to SHA-256
+    CatalogRunCertMixed(Cert, caaRS384, caaRS256);
+end;
+
+procedure TTestCoreCrypto.CatalogRunCertMixed(const Issuer: ICryptCert;
+  Leaf, Expected: TCryptAsymAlgo);
+var
+  crt: TCryptCertAlgo;
+  c, loaded, wrong: ICryptCert;
+  x: TX509;
+  data, sig, der, csr: RawByteString;
+  priv: RawUtf8;
+  internal: boolean;
+
+  {$ifdef USE_OPENSSL}
+  procedure CheckRestrictedPss;
+  const
+    EVP_PKEY_CTRL_MD = 1; // EVP_PKEY_CTX_set_rsa_pss_keygen_md in OpenSSL 1.1
+  var
+    ctx: PEVP_PKEY_CTX;
+    key: PEVP_PKEY;
+    cert: PX509;
+    md: PEVP_MD;
+    restricted: ICryptCert;
+    bin, signeddata: RawByteString;
+  begin
+    ctx := EVP_PKEY_CTX_new_id(EVP_PKEY_RSA_PSS, nil);
+    if CheckFailed(ctx <> nil, 'restricted PSS ctx') then
+      exit;
+    key := nil;
+    try
+      md := OpenSslGetMd(caaPS384);
+      EOpenSsl.Check(EVP_PKEY_keygen_init(ctx));
+      EOpenSsl.Check(EVP_PKEY_CTX_ctrl(ctx, EVP_PKEY_RSA_PSS, EVP_PKEY_OP_KEYGEN,
+        EVP_PKEY_CTRL_RSA_KEYGEN_BITS, 2048, nil));
+      EOpenSsl.Check(EVP_PKEY_CTX_ctrl(ctx, EVP_PKEY_RSA_PSS, EVP_PKEY_OP_KEYGEN,
+        EVP_PKEY_CTRL_MD, 0, md));
+      EOpenSsl.Check(EVP_PKEY_CTX_ctrl(ctx, EVP_PKEY_RSA_PSS, EVP_PKEY_OP_KEYGEN,
+        EVP_PKEY_CTRL_RSA_MGF1_MD, 0, md));
+      EOpenSsl.Check(EVP_PKEY_CTX_ctrl(ctx, EVP_PKEY_RSA_PSS, EVP_PKEY_OP_KEYGEN,
+        EVP_PKEY_CTRL_RSA_PSS_SALTLEN, 48, nil));
+      EOpenSsl.Check(EVP_PKEY_keygen(ctx, @key));
+      // replace the unrestricted key of the generated ECC-issued leaf
+      cert := c.Handle;
+      EOpenSsl.Check(X509_set_pubkey(cert, key));
+      Check(cert.SetExtension(NID_subject_key_identifier, 'hash'));
+      c.Sign(Issuer);
+      bin := c.Save(cccCertOnly, '', ccfBinary);
+      restricted := OpenSslLoad(bin);
+      if CheckFailed(restricted <> nil, 'restricted PSS load') then
+        exit;
+      Check(restricted.AsymAlgo = caaPS384, 'restricted PSS algo');
+      Check(restricted.Verify(Issuer) = cvValidSigned, 'restricted PSS chain');
+      Check(restricted.SetPrivateKey(key.PrivateToDer('')), 'restricted PSS key');
+      signeddata := restricted.Sign(data);
+      Check(signeddata <> '', 'restricted PSS sign');
+      Check(restricted.Verify(signeddata, data) = cvValidSigned,
+        'restricted PSS verify');
+      Check(X509Load(bin) = nil, 'restricted PSS requires OpenSSL');
+    finally
+      key.Free;
+      EVP_PKEY_CTX_free(ctx);
+    end;
+  end;
+  {$endif USE_OPENSSL}
+
+begin
+  // OpenSSL and mormot.crypt.x509 factories follow the same rules
+  if Issuer.CertAlgo = CryptCertOpenSsl[Issuer.AsymAlgo] then
+    crt := CryptCertOpenSsl[Leaf]
+  else if Issuer.Instance.InheritsFrom(TCryptCertX509Abstract) then
+    crt := CryptCertX509[Leaf] // also from 'x509-rs256-int' as issuer
+  else
+    crt := nil;
+  if crt = nil then
+    exit;
+  internal := crt = CryptCertX509[Leaf];
+  c := crt.New;
+  if CheckFailed(c.Generate([cuDigitalSignature], 'leaf.test', Issuer) <> nil,
+       'mixed generate') then
+    exit;
+  if internal then
+    Check(TX509(c.Handle).SignatureAlgorithm = CAA_TO_XSA[Issuer.AsymAlgo],
+      'mixed issuer algorithm');
+  Check(c.Verify(Issuer) = cvValidSigned, 'mixed chain');
+  data := RandomAnsi7(100);
+  sig := c.Sign(data);
+  Check(sig <> '');
+  Check(c.Verify(sig, data) = cvValidSigned, 'mixed leaf');
+  der := c.Save(cccCertOnly, '', ccfBinary);
+  loaded := crt.New;
+  Check(loaded.Load(der), 'mixed explicit load');
+  Check(loaded.Verify(sig, data) = cvValidSigned, 'mixed explicit verify');
+  // a generic load follows the subject key
+  if internal then
+    loaded := X509Load(der)
+  {$ifdef USE_OPENSSL}
+  else
+    loaded := OpenSslLoad(der)
+  {$endif USE_OPENSSL};
+  if not CheckFailed(loaded <> nil, 'mixed generic load') then
+  begin
+    CheckUtf8(loaded.AsymAlgo = Expected, 'mixed % as %',
+      [loaded.CertAlgo.AlgoName, CAA_JWT[Expected]]);
+    Check(loaded.Verify(Issuer) = cvValidSigned, 'mixed loaded chain');
+    if Leaf = Expected then
+      Check(loaded.Verify(sig, data) = cvValidSigned, 'mixed loaded leaf');
+    Check(loaded.SetPrivateKey(c.GetPrivateKey), 'mixed setpriv');
+    Check(loaded.Verify(loaded.Sign(data), data) = cvValidSigned,
+      'mixed loaded sign');
+  end;
+  {$ifdef USE_OPENSSL}
+  // an OpenSSL version which does not know this key keeps the issuer algorithm
+  if internal and
+     (CryptCertOpenSsl[Leaf] = nil) and
+     (CryptCertOpenSsl[Issuer.AsymAlgo] <> nil) then
+  begin
+    loaded := OpenSslLoad(der);
+    if not CheckFailed(loaded <> nil, 'mixed unknown key') then
+      Check(loaded.AsymAlgo = Issuer.AsymAlgo, 'mixed unknown key algo');
+  end;
+  if not internal and
+     (Issuer.AsymAlgo = caaES256) and
+     (Leaf = caaPS256) then
+    CheckRestrictedPss;
+  {$endif USE_OPENSSL}
+  if [Issuer.AsymAlgo, Leaf] * CAA_PURESIGNATURE = [] then
+    exit; // RSA and ECC factories may still accept the keys of each other
+  // a factory of another algorithm with no digest can not use this key
+  if internal then
+  begin
+    x := TX509.Create;
+    try
+      Check(x.LoadFromDer(der), 'mixed raw load');
+      if Leaf = Expected then
+        Check(x.Verify(pointer(sig), pointer(data), length(sig), length(data)) =
+          cvValidSigned, 'mixed raw verify');
+      wrong := Issuer.CertAlgo.FromHandle(x);
+      if wrong <> nil then
+        x := nil; // FromHandle took ownership
+      Check(wrong = nil, 'mixed wrong handle');
+    finally
+      x.Free;
+    end;
+    priv := '';
+    csr := crt.CreateSelfSignedCsr('csr.test', '', priv, [cuDigitalSignature]);
+    Check(csr <> '', 'mixed csr');
+    wrong := Issuer.CertAlgo.New;
+    Check(wrong.GenerateFromCsr(csr, Issuer) = nil, 'mixed wrong csr');
+    Check(wrong.IsVoid);
+    loaded := crt.GenerateFromCsr(csr, Issuer);
+    if not CheckFailed(loaded <> nil, 'mixed signed csr') then
+      Check(loaded.Verify(Issuer) = cvValidSigned, 'mixed csr chain');
+  end
+  {$ifdef USE_OPENSSL}
+  else
+  begin
+    // OpenSSL accepts any handle, but won't use it with another algorithm
+    wrong := Issuer.CertAlgo.FromHandle(LoadCertificate(der));
+    Check(wrong.SetPrivateKey(c.GetPrivateKey), 'mixed wrong setpriv');
+    Check(wrong.Verify(sig, data) = cvInvalidSignature, 'mixed wrong verify');
+    Check(wrong.Sign(data) = '', 'mixed wrong sign');
+  end
+  {$endif USE_OPENSSL};
+end;
+
+procedure TTestCoreCrypto.CatalogKem(cka: TCryptKeyAlgo);
+const
+  // FIPS 203 encapsulation key and ciphertext sizes in bytes
+  MLKEM_PUB:    array[ckaMlKem512 .. ckaMlKem1024] of integer = (800, 1184, 1568);
+  MLKEM_CIPHER: array[ckaMlKem512 .. ckaMlKem1024] of integer = (768, 1088, 1568);
+  // NIST ACVP ML-KEM-encapDecap-FIPS203 decapsulation vector tcId=76
+  _mlkem512dk =
+    'bwi1heiAgGDPDWu8Y1EFS1Sf59eebluPhMQB0nkGfxJWtZJhXfOreXFhBcM5uYQVRhGTtFap' +
+    'EcFLiAW4fDJikRgZeqG6o0l0dZI7VPE37cUGApCQAVqm3ECOo+lETTQptkLMyEF4dWwYEdNd' +
+    'LWPEOhIbQ7WGwlhO0EgBkSMvdVGGh8iSpPdIqktCoGbKi3MdcKUeJkQdMtApXxjDtCPCIhUC' +
+    'TldFi9ORNSW/1dDNrXcsZyvC7hxnO9uuqfxOqam1/geWeCqKT1dUxvYrxoKB1Amy8MvAHSYB' +
+    'IWysnWe9MDUBF2cgvDY47ZOBNeESPpg88mogibshBMFE2naG1eIi6oMpjpc00sgtvIsU/OR1' +
+    'FluQUPWSY1go+fYruIOXfewLOGxBKupn5AR8VbysNBSHQftSk7tsctiDmGOPqpGFAHIUbNGK' +
+    '/Kiwl5K6UWenx8qgYsudZEGJdlS1+ONdstO2lCK97YE/DcFfsPkjPXuo9GGUcDkJ2ltWyog/' +
+    'ZQg1b3ocaWRvnGuT78t45kuJKCtYtEADHGJhmfNA00iEesmHDFU/ZDYglZo16GgS60SyhOMX' +
+    'ZqR2bIiQxeskQdsiM4J4CwM2qXI+wjh+w+MgcqANaFMwbPQoT9OhSQq5GjImPgiBsHHCEqo6' +
+    'aIC/KaSJfcPDMEoLjSYaZ6JqBDM7NME+X/ZUY+cPscaXGcZbHmg2OIMscFWRY/VeNsk8B6U2' +
+    'NCYcLWSkWER+ICh2zmIWwcEPmSIxC3QCwDB7SiM1agOL7TZ3wMFYg0s32HO/4sZZbqNv7Kmc' +
+    'efByQZkhotqBSMbLlDmkd8rP+GQQUby15aKg9wORC3oe8oeUFdN6vqU9UImZCzMoTwbI0Icw' +
+    'uEBTjoFIuFduliRizGxKgSll0as3xMqbFYhQ0LLG67vHAzVHSPgdxVda4tUXCYt26SaueKG5' +
+    'zbUHmkhJ9fAYSEVVodnIeUtN/pjENlwrQtQqhEWCBywLnKUdvUinBDezKMsbWgLB6KYl6qUK' +
+    'T6LIM6Q+dKWTJwLDEJqZ79MSjzKXJfWzjky/ecBViEatQBY+PxNndtOXfUqbtoSEUbiHBTaY' +
+    '60F6lsemnssop5uxDaQqZ9l9MEhX+ctgd4eCZvSUQVcONXEm3PFOmGvGV2SbEMoW74MablmG' +
+    'igjKGlRHa7nO+mdgokYpKqxg/FhmBIu4M4lp8JCaAOdpUhJyv0mwDSos45NzFXe92DtR2pky' +
+    'IFGLb2l3MPIf9CZ9Napq2dcSoxAAiSTEEJYy0xbMf5GWQ5oe9TFQd3SZHKpry3kfbREeonib' +
+    'jEaYHrVdQXe4Hcuw5upqNMaS+mdBQugfM3oAS8BTbzZ0PXZZpxyXBntevrKJq1oOIlbGCxrL' +
+    'gsMxdml7+YnJYvUH76d/W/Rtq6KyhIRVBQxXfUdOjzO0maK+zaBErKuKFMXH5VEudMyVrIyP' +
+    'mZyvBnCf+diggkiKnPC3wFi6B4QRYRglMsnIhhQh5ZUvTzURrKW5Dsq4glV82agfCiAQLEyu' +
+    'tWGg+rRuGiEej+UsHUWftTyDVXW3k2JUCqsMxnRYapVsqoyS/jgCTUspmTZcZ3gWfOm1NVlE' +
+    'LtS4POTJrIk25uzMluxIGAWVTdhnY0nHR9k/hdOZmiZBIZRgAya0e6SVCUO1I1FLslgJy8wC' +
+    'sjnEVDxVE/p2sXg7+gGmYQJ0jHKE+YQaJ1uOqfvLg+t+R5VbDTWMTivId4QzauVpGcsvS1tt' +
+    'ptVy/DmuDTuwkmu6HvqwcxLFH4yt+hoUItwgJBSnN0sQkAcV99NytxdUEdfBP5Y+MuVTCMml' +
+    'fCGyy+aiUEuyGWBY7paIVilrNZl74/q4JFQqD2K1inpbaQldrzc5wzIjWraEHgQWNDR9TZe4' +
+    'MQRzXbEhq4II6YworqdJpkwQo/PGDmtjNzN/RmRuUrCCooEbTxKWk+BYp5dH14wbEUGqEiUr' +
+    'erw5JPK+kGS+NzodyQa9CuY2/nKYKqPAFGSZXtk6XznGJCI7GCmIsNFSrNcm4RoK8Yagf8eL' +
+    '31amOlEplGo8BeA/gWciSJmk+mSJyWbN24jbEMUbjoV99hx1sJ8WQ2iEGxqBgtlqtlPDY+7U' +
+    'hJHn+EB+sDs9/NLn5JW/7Es9Tykygipm39Do8zTy4ISo/biTLfxbIXRxcd0IRuuMlFVHD/q/' +
+    'NawcGBL+E9QRYygn';
+  _mlkem512c =
+    'L7zm2HbNyb4+6v5AxdUzhF23aMfj9wrdAxmTGQ377llkPJj2L6EDcqPFIXJnIVfVrKZ/6BMa' +
+    'FBa/31GGV6piPgjckVcFJMZ+GEXUIs14tS+RCrI85H1aikuKWPWhQKUHm6ljodVY8aQRmP83' +
+    'uWAHVzNRLhSjFtpY6Tfcm5fIYZtDqBMsSQ+y+DluNaUNzaPbcm9gSDNs+YmagBu3MoBaG9YP' +
+    'PHOU2zLcm57zVdmb7vSh1QshqJcl2QLTYfPmwDZURkhTYGdzbke7R//3gRyFan21GtIZMNYQ' +
+    'M+YUhIKb2xMOKcUF2Uq78mwjlAbvaYTNChZ0P+EimKXFir52Gk09Lx2T651SEbiBUxrxX2wZ' +
+    '4C3CXCiVSM+ObXQEewEaRRTNYjyJgJr0aBLBqR9w/L07c6xM+6VjWs8rwZkT24E9aQM5UBYx' +
+    '2x4g9fHZSjN1iZ8n0qVBYp+DM/tMeEmd6BsY+spmS8l2TiK8JC2lgBMpZPpznvfu8TDPUnCY' +
+    'hKyYMRQIpThGRObRZPjPmDUqM2H/XksAagQXvQ8qx7gLLP6qqysHgIw7zhPhccW3ijnD0t1h' +
+    '4hVWvydbtxftGEj/SptC5gZY3gwRIm1gJTs6izNC5CbD6u6rMG28c3EYi1rfQ6s9tJV16A8I' +
+    'P8S6+Aed60PzXLF1xxNYELVumcnoyw9+kimzFN81y9Qua5FPTC0FM+w2wXghZuOmV4RJp243' +
+    '0gTau5FPnuakNA8MxNChRQEgfzgSM+7t9t5pOW26x8477z0eIPWZz+3ZAzoJarMYxSYtTcFz' +
+    'Rb89Db4TOsy1ntGNVTjR+cvs3W0rvxxCiNXYS4q8F6FSnA8qr7FnfXZ8Bsdfre/pm48M1Vud' +
+    '8Rsbp+8aHVmBGvFguQE6lWR7itoApdqsrwhJVbsy569EjcmUXF9oh8eSrRg0OXkC4DjFzXP4' +
+    'tf1a1qqBnn5EQeqC2c6rn7YfTWbBQDBV5jQ8rNGqdwG+sy168X+85uuT9M7TtRtnrHiHoNCf' +
+    'x+5KUSILb/p6CsjZ';
+  _mlkem512k =
+    'F09D5760C772973A8416EF530725D295ED038CC3A7F5688AFEA8DB20A0DE577B';
+var
+  pk, pk2: ICryptPublicKey;
+  sk, sk2: ICryptPrivateKey;
+  pub, pub2, c, c2, s, s2, t: RawByteString;
+  pwd: RawUtf8;
+  other: TCryptKeyAlgo;
+  caa: TCryptAsymAlgo;
+  pem: boolean;
+begin
+  if (CryptPublicKey[cka] = nil) or
+     (CryptPrivateKey[cka] = nil) or
+     (cka = ckaRsaPss) then // RSA generation is slow and tested elsewhere
+    exit;
+  if cka = ckaRsa then
+  begin
+    // reuse the RSA-2048 fixture: OpenSSL may support RSASVE, but not our API
+    pk := CryptPublicKey[cka].Create;
+    sk := CryptPrivateKey[cka].Create;
+    if CheckFailed(pk.Load(cka, _rsapub), 'rsa pk') or
+       CheckFailed(sk.Load(cka, pk, _rsapriv, ''), 'rsa sk') then
+      exit;
+    Check(not pk.Encapsulate(c, s), 'rsa encapsulate');
+    Check(c = '');
+    Check(s = '');
+    // a modulus-sized, in-range ciphertext for RSASVE (integer 2)
+    FastNewRawByteString(c, 256);
+    FillCharFast(pointer(c)^, 256, 0);
+    c[256] := #2;
+    Check(not sk.Decapsulate(c, s), 'rsa decapsulate');
+    Check(s = '');
+    exit;
+  end;
+  sk := CryptPrivateKey[cka].Create;
+  pub := sk.Generate(cka);
+  Check(pub <> '', 'generate');
+  Check(sk.KeyAlgo = cka);
+  Check(sk.ToSubjectPublicKey = pub);
+  Check(sk.Generate(cka) = '', 'generate twice');
+  pk := CryptPublicKey[cka].Create;
+  Check(not pk.Encapsulate(c, s), 'void pk');
+  if CheckFailed(pk.Load(cka, pub), 'pk') then
+    exit;
+  Check(pk.KeyAlgo = cka);
+  if not (cka in CKA_MLKEM) then
+  begin
+    // a signature key is generated from its first TCryptAsymAlgo
+    caa := low(caa);
+    while CAA_CKA[caa] <> cka do
+      inc(caa);
+    t := sk.Sign(caa, pub);
+    Check(t <> '', 'sign');
+    Check(pk.Verify(caa, pub, t), 'verify');
+    // and has no key encapsulation
+    Check(not pk.Encapsulate(c, s), 'no encapsulate');
+    Check(c = '');
+    Check(s = '');
+    Check(not sk.Decapsulate(pub, s), 'no decapsulate'); // pub = ECC point
+    Check(s = '');
+    exit;
+  end;
+  // ML-KEM: the public key is the raw FIPS 203 encapsulation key
+  CheckEqual(length(pub), MLKEM_PUB[cka], 'pub');
+  CheckEqual(MLKEM_PUBSIZE[cka], MLKEM_PUB[cka]);
+  CheckEqual(MLKEM_CIPHERSIZE[cka], MLKEM_CIPHER[cka]);
+  CheckEqual(MLKEM_SECRETSIZE, 32);
+  Check(OidToCka(CKA_OID[cka], '') = cka, 'oid');
+  if CheckFailed(pk.Encapsulate(c, s), 'encapsulate') then
+    exit;
+  CheckEqual(length(c), MLKEM_CIPHER[cka], 'cipher');
+  CheckEqual(length(s), 32, 'secret');
+  Check(pk.Encapsulate(c2, s2));
+  Check(c <> c2, 'randomized');
+  Check(s <> s2);
+  Check(sk.Decapsulate(c, s2), 'decapsulate');
+  Check(s2 = s, 'shared');
+  // a tampered encapsulation returns an unrelated secret
+  c2 := c;
+  c2[1] := AnsiChar(ord(c2[1]) xor 1);
+  Check(sk.Decapsulate(c2, s2));
+  Check(s2 <> s, 'tampered');
+  // unexpected lengths are rejected
+  Check(not sk.Decapsulate(copy(c, 2, maxInt), s2), 'truncated');
+  Check(s2 = '');
+  Check(not sk.Decapsulate(c + #0, s2), 'oversized');
+  Check(not sk.Decapsulate('', s2));
+  // raw KEM is not a signature, and distinct from Seal/Open and SharedSecret
+  Check(sk.Sign(caaES256, c) = '', 'sign1');
+  Check(sk.Sign(caaEdDSA, c) = '', 'sign2');
+  Check(sk.Sign(caaMlDsa65, c) = '', 'sign3');
+  Check(not pk.Verify(caaES256, c, c), 'verify1');
+  Check(not pk.Verify(caaEdDSA, c, c), 'verify2');
+  Check(not pk.Verify(caaMlDsa65, c, c), 'verify3');
+  Check(pk.Seal(c, 'aes-128-ctr') = '', 'seal');
+  Check(sk.Open(c, 'aes-128-ctr') = '', 'open');
+  Check(sk.SharedSecret(pk) = '', 'ecdh');
+  // the public key containers
+  t := X509PubKeyToDer(cka, pub);
+  pk2 := CryptPublicKey[cka].Create;
+  Check(pk2.Load(cka, t), 'der');
+  pk2 := CryptPublicKey[cka].Create;
+  Check(pk2.Load(cka, DerToPem(t, pemPublicKey)), 'pem');
+  Check(pk2.Encapsulate(c2, s2));
+  Check(sk.Decapsulate(c2, t));
+  Check(t = s2, 'reloaded pk');
+  // the private key containers
+  pwd := '';
+  repeat
+    for pem := false to true do
+    begin
+      t := sk.Save(pem, pwd);
+      Check(t <> '', 'save'); // PKCS#8 may contain only the seed
+      sk2 := CryptPrivateKey[cka].Create;
+      Check(not sk2.Decapsulate(c, s2), 'void sk');
+      Check(sk2.Load(cka, pk, t, pwd), 'reload');
+      Check(sk2.Decapsulate(c, s2));
+      Check(s2 = s, 'reloaded sk');
+      Check(sk2.ToSubjectPublicKey = pub, 'repub');
+      if pwd = '' then
+        continue;
+      sk2 := CryptPrivateKey[cka].Create;
+      Check(not sk2.Load(cka, nil, t, 'wrong'), 'wrong password');
+    end;
+    if pwd <> '' then
+      break;
+    pwd := 'password';
+  until false;
+  // another key of the same parameter set
+  sk2 := CryptPrivateKey[cka].Create;
+  pub2 := sk2.Generate(cka);
+  Check(pub2 <> pub);
+  Check(sk2.Decapsulate(c, s2));
+  Check(s2 <> s, 'another key');
+  t := sk.Save({pem=}false, '');
+  pk2 := CryptPublicKey[cka].Create;
+  Check(pk2.Load(cka, pub2));
+  sk2 := CryptPrivateKey[cka].Create;
+  Check(not sk2.Load(cka, pk2, t, ''), 'associated');
+  // a key of another parameter set is rejected, whatever its format is
+  if cka = ckaMlKem1024 then
+    other := ckaMlKem512
+  else
+    other := succ(cka);
+  pk2 := CryptPublicKey[other].Create;
+  Check(not pk2.Load(other, pub), 'other raw');
+  Check(not pk2.Load(other, X509PubKeyToDer(cka, pub)), 'other der');
+  Check(pk2.KeyAlgo = ckaNone);
+  Check(not pk2.Encapsulate(c2, s2));
+  sk2 := CryptPrivateKey[other].Create;
+  Check(not sk2.Load(other, nil, t, ''), 'other priv');
+  Check(sk2.KeyAlgo = ckaNone);
+  Check(not sk2.Decapsulate(c, s2));
+  // a ML-KEM key is not a signature key, and the other way round
+  for other := ckaRsa to ckaMlDsa87 do
+  begin
+    pk2 := CryptPublicKey[cka].Create;
+    Check(not pk2.Load(other, X509PubKeyToDer(cka, pub)), 'kem as sign pk');
+    sk2 := CryptPrivateKey[cka].Create;
+    Check(not sk2.Load(other, nil, t, ''), 'kem as sign sk');
+    if (other in CKA_RSA) or
+       (CryptPrivateKey[other] = nil) then
+      continue;
+    sk2 := CryptPrivateKey[other].Create;
+    pub2 := sk2.Generate(other);
+    Check(pub2 <> '');
+    pk2 := CryptPublicKey[cka].Create;
+    Check(not pk2.Load(cka, X509PubKeyToDer(other, pub2)), 'sign as kem pk');
+    pub2 := sk2.Save({pem=}false, '');
+    sk2 := CryptPrivateKey[cka].Create;
+    Check(not sk2.Load(cka, nil, pub2, ''), 'sign as kem sk');
+  end;
+  // the keys are the FIPS 203 ones
+  if cka <> ckaMlKem512 then
+    exit;
+  t := Asn(ASN1_SEQ, [ // PKCS#8 with the expandedKey format of the private key
+         Asn(0),
+         CkaToSeq(cka),
+         Asn(ASN1_OCTSTR, [
+           Asn(ASN1_OCTSTR, [Base64ToBin(_mlkem512dk)])
+         ])
+       ]);
+  sk2 := CryptPrivateKey[cka].Create;
+  if CheckFailed(sk2.Load(cka, nil, t, ''), 'acvp dk') then
+    exit;
+  Check(sk2.Decapsulate(Base64ToBin(_mlkem512c), s2), 'acvp');
+  CheckEqual(BinToHex(s2), _mlkem512k);
+end;
+
+procedure TTestCoreCrypto.CatalogPqcDer;
+var
+  cka: TCryptKeyAlgo;
+  pub, priv, raw, seed, choice, oid, alg, bits, oct: RawByteString;
+  pos, typ, siz: integer;
+begin
+  // container parsing should work even without any PQC provider
+  raw := RandomAnsi7(1312); // exercise long-form DER lengths
+  for cka := ckaMlDsa44 to ckaMlKem1024 do
+  begin
+    if cka in CKA_MLKEM then
+      seed := RandomAnsi7(MLKEM_SEEDSIZE)
+    else
+      seed := RandomAnsi7(MLDSA_SEEDSIZE);
+    choice := Asn(ASN1_CTX0, [seed]);
+    oid := AsnOid(pointer(CKA_OID[cka]));
+    alg := CkaToSeq(cka);
+    oct := AsnOctStr(choice);
+    bits := Asn(ASN1_BITSTR, [raw]);
+    pub := X509PubKeyToDer(cka, raw);
+    priv := Asn(ASN1_SEQ, [Asn(0), alg, oct]);
+    Check(SeqToEccPubKey(cka, pub) = raw, 'pqc spki');
+    Check(SeqToEccPrivKey(cka, priv) = choice, 'pqc pkcs8');
+    // no fields outside their declared outer or AlgorithmIdentifier sequence
+    Check(SeqToEccPubKey(cka, #48#0 + alg + bits) = '', 'spki outer');
+    Check(SeqToEccPubKey(cka, Asn(ASN1_SEQ, [#48#0, oid, bits])) = '',
+      'spki short alg');
+    Check(SeqToEccPubKey(cka, Asn(ASN1_SEQ, [Asn(ASN1_SEQ, [oid, bits])])) = '',
+      'spki long alg');
+    Check(SeqToEccPrivKey(cka, #48#0 + Asn(0) + alg + oct) = '', 'pkcs8 outer');
+    Check(SeqToEccPrivKey(cka, Asn(ASN1_SEQ, [Asn(0), #48#0, oid, oct])) = '',
+      'pkcs8 short alg');
+    Check(SeqToEccPrivKey(cka, Asn(ASN1_SEQ, [Asn(0),
+      Asn(ASN1_SEQ, [oid, oct])])) = '', 'pkcs8 long alg');
+    Check(SeqToEccPubKey(cka, pub + #0) = '', 'spki trailing');
+    Check(SeqToEccPrivKey(cka, priv + #0) = '', 'pkcs8 trailing');
+    // PQC AlgorithmIdentifier parameters MUST be absent
+    Check(SeqToEccPubKey(cka, Asn(ASN1_SEQ, [
+      Asn(ASN1_SEQ, [oid, #5#0]), bits])) = '', 'spki params');
+    Check(SeqToEccPrivKey(cka, Asn(ASN1_SEQ, [Asn(0),
+      Asn(ASN1_SEQ, [oid, #5#0]), oct])) = '', 'pkcs8 params');
+    // exact DER version, definite and minimal lengths
+    Check(SeqToEccPrivKey(cka, Asn(ASN1_SEQ, [#2#0, alg, oct])) = '',
+      'empty version');
+    Check(SeqToEccPrivKey(cka, Asn(ASN1_SEQ, [#2#2#0#0, alg, oct])) = '',
+      'nonminimal version');
+    Check(SeqToEccPrivKey(cka, HexToBin('3080') + Asn(0) + alg + oct + #0#0) = '',
+      'indefinite pkcs8');
+    Check(SeqToEccPrivKey(cka, HexToBin('3081') + AnsiChar(length(priv) - 2) +
+      copy(priv, 3, MaxInt)) = '', 'nonminimal pkcs8');
+    pos := 1;
+    if CheckFailed(AsnDecHeader(pos, bits, typ, siz), 'bit header') then
+      exit;
+    bits[pos] := #1; // non-zero unused bits in a raw public key
+    Check(SeqToEccPubKey(cka, Asn(ASN1_SEQ, [alg, bits])) = '', 'unused bits');
   end;
 end;
 
+procedure TTestCoreCrypto.CatalogCross(cka: TCryptKeyAlgo;
+  priv1: TCryptPrivateKeyClass; pub1: TCryptPublicKeyClass;
+  priv2: TCryptPrivateKeyClass; pub2: TCryptPublicKeyClass);
+var
+  pk, pk2: ICryptPublicKey;
+  sk, sk2: ICryptPrivateKey;
+  pub, c, s, s2: RawByteString;
+  caa: TCryptAsymAlgo;
+  pem: boolean;
+begin
+  // a ML-DSA or ML-KEM key pair generated by a first engine
+  sk := priv1.Create;
+  pub := sk.Generate(cka);
+  pk := pub1.Create;
+  Check(pk.Load(cka, pub), 'pk');
+  // is loaded by a second engine
+  pk2 := pub2.Create;
+  if CheckFailed(pk2.Load(cka, pub), 'pk2') then
+    exit;
+  for pem := false to true do
+  begin
+    sk2 := priv2.Create;
+    if CheckFailed(sk2.Load(cka, pk2, sk.Save(pem, ''), ''), 'sk2') then
+      continue;
+    Check(sk2.ToSubjectPublicKey = pub, 'repub');
+    if cka in CKA_MLKEM then
+    begin
+      // and each engine returns the shared secret of the other
+      Check(pk2.Encapsulate(c, s), 'encapsulate2');
+      Check(sk.Decapsulate(c, s2), 'decapsulate1');
+      Check(s2 = s, 'shared1');
+      Check(pk.Encapsulate(c, s), 'encapsulate1');
+      Check(sk2.Decapsulate(c, s2), 'decapsulate2');
+      Check(s2 = s, 'shared2');
+      continue;
+    end;
+    // and each engine verifies the signatures of the other
+    caa := TCryptAsymAlgo(ord(caaMlDsa44) + ord(cka) - ord(ckaMlDsa44));
+    Check(pk2.Verify(caa, pub, sk.Sign(caa, pub)), 'verify2');
+    Check(pk.Verify(caa, pub, sk2.Sign(caa, pub)), 'verify1');
+    Check(pk2.Verify(caa, '', sk.Sign(caa, '')), 'void2');
+    Check(pk.Verify(caa, '', sk2.Sign(caa, '')), 'void1');
+  end;
+  // a tampered private key is not loaded with this public key, either from its
+  // seed alone (as saved by Windows CNG) or with its expanded key (OpenSSL)
+  c := sk.Save({pem=}false, '');
+  if cka in CKA_MLKEM then
+    inc(c[length(c) - 32]) // the last 32 bytes are not part of the public key
+  else
+    inc(c[length(c)]);
+  sk2 := priv2.Create;
+  Check(not sk2.Load(cka, pk2, c, ''), 'tampered');
+end;
+
+{$ifdef OSWINDOWS}
+procedure TTestCoreCrypto.CatalogCngMlBad(cka: TCryptKeyAlgo;
+  other: TCryptPrivateKeyClass);
+const
+  // FIPS 204 / FIPS 203 public key, expanded private key and seed sizes
+  ML_PUB: array[ckaMlDsa44 .. ckaMlKem1024] of integer = (
+    1312, 1952, 2592, 800, 1184, 1568);
+  ML_PRIV: array[ckaMlDsa44 .. ckaMlKem1024] of integer = (
+    2560, 4032, 4896, 1632, 2400, 3168);
+  ML_SEED: array[ckaMlDsa44 .. ckaMlKem1024] of integer = (
+    32, 32, 32, 64, 64, 64);
+  ML_CIPHER: array[ckaMlKem512 .. ckaMlKem1024] of integer = (
+    768, 1088, 1568);
+  ASN_NULL: RawByteString = #5#0;
+var
+  sk, sk2: ICryptPrivateKey;
+  pk: ICryptPublicKey;
+  pub, der, seed, both, c, s, s2: RawByteString;
+  caa: TCryptAsymAlgo;
+  asy: TCryptAsym;
+  {$ifdef CPU64}
+  badlen: PtrInt;
+  {$endif CPU64}
+
+  function Pkcs8(const choice, attributes: RawByteString): RawByteString;
+  begin
+    result := Asn(ASN1_SEQ, [
+                Asn(0),
+                CkaToSeq(cka),
+                AsnOctStr(choice),
+                attributes]);
+  end;
+
+  procedure Bad(const priv: RawByteString; const msg: string);
+  begin
+    sk2 := TCryptPrivateKeyCngMl.Create;
+    try
+      Check(not sk2.Load(cka, nil, priv, ''), msg);
+    except
+      Check(false, msg); // a malformed key should never raise any exception
+    end;
+    Check(sk2.KeyAlgo = ckaNone, msg);
+    Check(sk2.ToSubjectPublicKey = '', msg);
+  end;
+
+  procedure BadPub(const saved: RawByteString; const msg: string);
+  begin
+    pk := TCryptPublicKeyCngMl.Create;
+    Check(not pk.Load(cka, saved), msg);
+    Check(pk.KeyAlgo = ckaNone, msg);
+  end;
+
+begin
+  sk := TCryptPrivateKeyCngMl.Create;
+  pub := sk.Generate(cka);
+  CheckEqual(length(pub), ML_PUB[cka], 'pubsize');
+  caa := low(MLDSA_PRIVSIZE);
+  if cka in CKA_MLKEM then
+  begin
+    CheckEqual(MLKEM_PRIVSIZE[cka], ML_PRIV[cka]);
+    CheckEqual(MLKEM_SEEDSIZE, ML_SEED[cka]);
+  end
+  else
+  begin
+    while CAA_CKA[caa] <> cka do
+      inc(caa);
+    CheckEqual(MLDSA_PRIVSIZE[caa], ML_PRIV[cka]);
+    CheckEqual(MLDSA_SEEDSIZE, ML_SEED[cka]);
+  end;
+  // a public key of another size, or with any unexpected field
+  BadPub('', 'pub0');
+  BadPub(copy(pub, 2, MaxInt), 'pub-1');
+  BadPub(pub + #0, 'pub+1');
+  BadPub(X509PubKeyToDer(cka, copy(pub, 2, MaxInt)), 'pubder-1');
+  BadPub(X509PubKeyToDer(cka, pub + #0), 'pubder+1');
+  BadPub(Asn(ASN1_SEQ, [
+           CkaToSeq(cka),
+           Asn(ASN1_BITSTR, [pub]),
+           ASN_NULL]), 'pubder field');
+  Check(pk.Load(cka, X509PubKeyToDer(cka, pub)), 'pubder'); // not left unusable
+  // a private key seed of another size, or with any unexpected field
+  der := sk.Save({pem=}false, '');
+  seed := SeqToEccPrivKey(cka, der);
+  if CheckFailed(length(seed) = ML_SEED[cka] + 2, 'seed') or
+     CheckFailed(ord(seed[1]) = ASN1_CTX0, 'ctx0') then
+    exit;
+  delete(seed, 1, 2); // trim its ASN.1 header
+  Bad(Pkcs8(Asn(ASN1_CTX0, [copy(seed, 2, MaxInt)]), ''), 'seed-1');
+  Bad(Pkcs8(Asn(ASN1_CTX0, [seed + #0]), ''), 'seed+1');
+  Bad(Pkcs8(HexToBin('8081') + AnsiChar(length(seed)) + seed, ''), 'seed nonminimal');
+  Bad(Pkcs8(Asn(ASN1_CTX0, [seed]) + ASN_NULL, ''), 'seed field');
+  Bad(Pkcs8(Asn(ASN1_CTX0, [seed]), HexToBin('a000')), 'attributes');
+  Bad(Pkcs8(Asn(ASN1_OCTSTR, [RandomAnsi7(ML_PRIV[cka] - 1)]), ''), 'priv-1');
+  Bad(Pkcs8(Asn(ASN1_OCTSTR, [RandomAnsi7(ML_PRIV[cka] + 1)]), ''), 'priv+1');
+  // a SEQ of both with a malformed length: -2^40 on a 64-bit system
+  Bad(Pkcs8(Asn(ASN1_SEQ, [
+              HexToBin('0488ffffff0000000000'),
+              seed,
+              Asn(ASN1_OCTSTR, [RandomAnsi7(ML_PRIV[cka])])]), ''), 'length');
+  if other <> nil then
+  begin
+    // the SEQ of its seed and expanded key, as saved by another engine
+    sk2 := other.Create;
+    if CheckFailed(sk2.Load(cka, nil, der, ''), 'other') then
+      exit;
+    both := SeqToEccPrivKey(cka, sk2.Save({pem=}false, ''));
+    sk2 := TCryptPrivateKeyCngMl.Create;
+    if CheckFailed(length(both) = ML_SEED[cka] + ML_PRIV[cka] + 10, 'both') or
+       CheckFailed(sk2.Load(cka, nil, Pkcs8(both, ''), ''), 'both load') then
+      exit;
+    Check(sk2.ToSubjectPublicKey = pub, 'both pub');
+    delete(both, 1, 4); // trim its ASN1_SEQ header
+    Bad(Pkcs8(Asn(ASN1_SEQ, [both, ASN_NULL]), ''), 'both field');
+    s := copy(both, 1, ML_SEED[cka] + 2) + // seed + truncated expanded key
+         Asn(ASN1_OCTSTR, [copy(both, ML_SEED[cka] + 7, ML_PRIV[cka] - 1)]);
+    Bad(Pkcs8(Asn(ASN1_SEQ, [s]), ''), 'both priv-1');
+    FillZero(s);
+    Bad(Pkcs8(Asn(ASN1_SEQ, [both]) + ASN_NULL, ''), 'both trailing');
+    Bad(Pkcs8(Asn(ASN1_SEQ, [both]), HexToBin('a000')), 'both attributes');
+    FillZero(both);
+  end;
+  Check(sk2.Load(cka, nil, der, ''), 'reload'); // was not left unusable
+  Check(sk2.ToSubjectPublicKey = pub, 'repub');
+  FillZero(seed);
+  if cka in CKA_MLKEM then
+  begin
+    // an encapsulation of another size
+    Check(pk.Encapsulate(c, s), 'encapsulate');
+    CheckEqual(length(c), ML_CIPHER[cka], 'cipher');
+    Check(sk.Decapsulate(c, s2), 'decapsulate');
+    Check(s2 = s, 'shared');
+    Check(not sk.Decapsulate(copy(c, 2, MaxInt), s2), 'cipher-1');
+    Check(s2 = '', 'no secret1');
+    Check(not sk.Decapsulate(c + #0, s2), 'cipher+1');
+    Check(s2 = '', 'no secret2');
+    exit;
+  end;
+  // a negative length is never passed to Windows as a huge 32-bit value
+  s := sk.Sign(caa, pub);
+  Check(pk.Verify(caa, pub, s), 'verify');
+  try
+    Check(sk.Sign(caa, pointer(pub), -1) = '', 'sign len');
+    Check(not pk.Verify(caa, pointer(pub), pointer(s), -1, length(s)), 'data len');
+    Check(not pk.Verify(caa, pointer(pub), pointer(s), length(pub), -1), 'sig len');
+    Check(sk.Sign(caa, nil, 1) = '', 'nil sign data');
+    Check(not pk.Verify(caa, nil, pointer(s), 1, length(s)), 'nil verify data');
+    Check(not pk.Verify(caa, pointer(pub), nil, length(pub), length(s)), 'nil sig');
+    asy := mormot.crypt.factory.Asym(CAA_JWT[caa] + '-cng');
+    if not CheckFailed(asy <> nil, 'cng asym') then
+    begin
+      Check(not asy.Sign(nil, pointer(pub), -1, der, s2, ''), 'asym sign len');
+      Check(s2 = '', 'asym no sig');
+      Check(not asy.Verify(nil, pointer(pub), -1, pub, s), 'asym verify len');
+      {$ifdef CPU64}
+      // this would narrow to length(pub), i.e. a valid message, on Win64
+      badlen := PtrInt(Int64(high(cardinal)) + 1) + length(pub);
+      Check(not asy.Sign(nil, pointer(pub), badlen, der, s2, ''), 'asym big sign');
+      Check(s2 = '', 'asym no big sig');
+      Check(not asy.Verify(nil, pointer(pub), badlen, pub, s), 'asym big verify');
+      {$endif CPU64}
+    end;
+  except
+    Check(false, 'len'); // and never raises any exception
+  end;
+end;
+
+procedure TTestCoreCrypto.CatalogCngMl;
+var
+  cka: TCryptKeyAlgo;
+  overridden: set of TCryptKeyAlgo;
+  pub: array[ckaMlDsa44 .. ckaMlKem1024] of TCryptPublicKeyClass;
+  priv: array[ckaMlDsa44 .. ckaMlKem1024] of TCryptPrivateKeyClass;
+  sk: ICryptPrivateKey;
+  caa: TCryptAsymAlgo;
+  asy: TCryptAsym;
+begin
+  overridden := [];
+  for cka := low(pub) to high(pub) do
+  begin
+    pub[cka] := CryptPublicKey[cka];
+    priv[cka] := CryptPrivateKey[cka];
+    sk := TCryptPrivateKeyCngMl.Create;
+    if sk.Generate(cka) = '' then
+    begin
+      Check(priv[cka] <> TCryptPrivateKeyCngMl, 'none'); // before Windows 11 24H2
+      continue;
+    end;
+    CatalogCross(cka, TCryptPrivateKeyCngMl, TCryptPublicKeyCngMl,
+      TCryptPrivateKeyCngMl, TCryptPublicKeyCngMl);
+    if priv[cka] = TCryptPrivateKeyCngMl then
+    begin
+      Check(pub[cka] = TCryptPublicKeyCngMl, 'cng'); // the tests above ran on it
+      CatalogCngMlBad(cka, nil);
+      continue;
+    end;
+    CatalogCngMlBad(cka, priv[cka]);
+    // was overridden by RegisterOpenSsl: check that each engine accepts the
+    // keys, the signatures and the encapsulations of the other
+    CatalogCross(cka, TCryptPrivateKeyCngMl, TCryptPublicKeyCngMl,
+      priv[cka], pub[cka]);
+    CatalogCross(cka, priv[cka], pub[cka],
+      TCryptPrivateKeyCngMl, TCryptPublicKeyCngMl);
+    include(overridden, cka);
+  end;
+  if overridden = [] then
+    exit;
+  // and run the tests above on CNG
+  for cka := low(pub) to high(pub) do
+    if cka in overridden then
+    begin
+      CryptPublicKey[cka] := TCryptPublicKeyCngMl;
+      CryptPrivateKey[cka] := TCryptPrivateKeyCngMl;
+    end;
+  try
+    for cka := low(pub) to high(pub) do
+      if cka in overridden then
+      begin
+        CatalogKem(cka);
+        if cka in CKA_MLDSA then
+        begin
+          caa := low(MLDSA_SIGSIZE);
+          while CAA_CKA[caa] <> cka do
+            inc(caa);
+          asy := mormot.crypt.factory.Asym(CAA_JWT[caa] + '-cng');
+          if not CheckFailed(asy <> nil, 'cng asym') then
+            CatalogRunAsym(asy);
+        end;
+      end;
+  finally
+    for cka := low(pub) to high(pub) do
+    begin
+      CryptPublicKey[cka] := pub[cka];
+      CryptPrivateKey[cka] := priv[cka];
+    end;
+  end;
+end;
+{$endif OSWINDOWS}
+
 procedure TTestCoreCrypto.CatalogRunCert(Context: TObject);
+const
+  // RSA and ECC chains of another key or digest, as (issuer, leaf, algorithm
+  // of a generic load) - an RSA key keeps the digest of an RSA issuer
+  MIXED: array[0 .. 7, 0 .. 2] of TCryptAsymAlgo = (
+    (caaES256, caaES384, caaES384),
+    (caaES256, caaES256K, caaES256K),
+    (caaES256, caaPS256, caaPS256),
+    (caaES384, caaRS384, caaRS256),
+    (caaPS384, caaRS256, caaRS384),
+    (caaRS256, caaES256, caaES256),
+    (caaRS256, caaES512, caaES512),
+    (caaRS512, caaRS256, caaRS512));
 var
   crt: TCryptCertAlgo absolute Context;
   timer: TPrecisionTimer;
@@ -4263,6 +5420,8 @@ var
   fields: TCryptCertFields;
   cpe: TCryptCertPerUsage;
   eccpub: TEccPublicKey;
+  nfo: TX509Parsed;
+  i: PtrInt;
 begin
   timer.Start;
   check(PosEx(UpperCase(CAA_JWT[crt.AsymAlgo]), UpperCase(crt.AlgoName)) > 0);
@@ -4305,6 +5464,32 @@ begin
   cv := c1.Verify(c1);
   CheckUtf8(cv = cvValidSelfSigned, 'cvValidSelfSigned2=%', [ToText(cv)^]);
   Check(c1.GetSignatureInfo <> '');
+  if caa in CAA_MLDSA then
+  begin
+    // e.g. '192 id-ml-dsa-65' and 'ML-DSA-65' from a key with no legacy NID
+    Check(PosEx(LowerCase(CAA_JWT[caa]),
+      LowerCase(c1.GetSignatureInfo)) > 0, 'siginfo');
+    Check(X509Parse(c1.Save(cccCertOnly, '', ccfBinary), nfo), 'parse');
+    // 'ML-DSA-65' from OpenSSL 3.5+, '15616-bit ML-DSA-65' from mormot.crypt.x509
+    // with no OpenSSL, or '' from an older OpenSSL which does not know this key
+    if (CryptCertOpenSsl[caa] <> nil) or
+       not OpenSslIsAvailable then
+      Check(PosEx(CAA_JWT[caa], nfo.PubAlg) > 0, 'pubalg');
+    c2 := X509Load(c1.Save(cccCertOnly, '', ccfBinary));
+    if not CheckFailed(c2 <> nil, 'x509load') then
+      Check(c2.CertAlgo = CryptCertX509[caa], 'x509load algo');
+    // a factory rejects the keys of another algorithm with no digest
+    if caa = caaMlDsa87 then
+      CatalogRunCertMismatch(c1, caaMlDsa44)
+    else
+      CatalogRunCertMismatch(c1, succ(caa));
+    CatalogRunCertMismatch(c1, caaEdDSA);
+  end;
+  if caa in CAA_PURESIGNATURE then
+    CatalogRunCertMismatch(c1, caaES256); // or with a digest - also for EdDSA
+  for i := 0 to high(MIXED) do
+    if MIXED[i, 0] = caa then
+      CatalogRunCertMixed(c1, MIXED[i, 1], MIXED[i, 2]);
   Check(c1.HasPrivateSecret);
   jwt := c1.JwtCompute([], {iss=}'myself', {sub=}'me', '', 0, 10);
   check(jwt <> '');
@@ -4320,6 +5505,26 @@ begin
   check(c1.GetNotBefore <= NowUtc + CERT_DEPRECATION_THRESHOLD, 'nbef');
   check(c1.GetNotAfter > NowUtc - CERT_DEPRECATION_THRESHOLD, 'naft');
   check(c1.SetPrivateKey(c1.GetPrivateKey), 'in-place pk replace');
+  // mormot.crypt.x509 and OpenSSL should share their certificates
+  c2 := nil;
+  if crt = CryptCertOpenSsl[caa] then
+  begin
+    if CryptCertX509[caa] <> nil then
+      c2 := CryptCertX509[caa].New;
+  end
+  else if (crt = CryptCertX509[caa]) and
+          (CryptCertOpenSsl[caa] <> nil) then
+    c2 := CryptCertOpenSsl[caa].New;
+  if c2 <> nil then
+  begin
+    Check(c2.Load(c1.Save(cccCertOnly, '', ccfPem)), 'cross');
+    Check(c2.Verify(nil) = cvValidSelfSigned, 'cross self');
+    r := 'cross engine';
+    Check(c2.Verify(c1.Sign(r), r) = cvValidSelfSigned, 'cross verify');
+    Check(c2.Load(c1.Save(cccPrivateKeyOnly, '', ccfPem),
+      cccPrivateKeyOnly, ''), 'cross priv');
+    Check(c1.Verify(c2.Sign(r), r) = cvValidSelfSigned, 'cross sign');
+  end;
   jwk := c1.JwkCompute;
   if jwk <> '' then
   begin
@@ -4593,7 +5798,7 @@ begin
   check(csr <> '', 'csr');
   check(priv <> '', 'priv');
   c2 := crt.GenerateFromCsr(csr);
-  if Check(c2 <> nil, 'gen csr1') then
+  if CheckUtf8(c2 <> nil, 'gen csr1 %', [crt.AlgoName]) then
   begin
     if crt.AlgoName <> 'syn-es256-v1' then
       check(c2.GetUsage = [cuCA, cuDigitalSignature], 'csr usage1');
@@ -4745,6 +5950,7 @@ var
   crt: TCryptCertAlgo;
   str: TCryptStoreAlgo;
   alg: TCryptAlgos;
+  cka: TCryptKeyAlgo;
 
  procedure DoEcc(ecc: TCryptPublicKeyClass);
  var
@@ -4768,6 +5974,7 @@ var
  end;
 
 begin
+  CatalogPqcDer;
   // validate AesAlgoNameEncode / TAesMode
   FillZero(key);
   for k := 0 to 2 do
@@ -4904,6 +6111,18 @@ begin
     Run(CatalogRunAsym, asy, asy.AlgoName,
       {threaded=} (asy.KeyAlgo in CKA_RSA) and fCatalogAllGenerate);
   end;
+  // validate key generation from TCryptKeyAlgo, and ML-KEM key encapsulation
+  for cka := succ(low(cka)) to high(cka) do
+    CatalogKem(cka);
+  {$ifdef USE_OPENSSL}
+  if OpenSslIsAvailable and
+     (OpenSslVersion >= OPENSSL35_VERNUM) then
+    for cka := ckaMlKem512 to ckaMlKem1024 do
+      Check(CryptPrivateKey[cka] = TCryptPrivateKeyOpenSsl, 'ml-kem');
+  {$endif USE_OPENSSL}
+  {$ifdef OSWINDOWS}
+  CatalogCngMl; // Windows 11 CNG also has ML-DSA and ML-KEM
+  {$endif OSWINDOWS}
   // validate Cert() High-Level Algorithms Factory
   alg := TCryptCertAlgo.Instances;
   for a := 0 to high(alg) do
@@ -4921,6 +6140,27 @@ begin
   // wait for all background thread process
   RunWait;
 end;
+
+{$ifdef OSANDROID}
+procedure TTestCoreCrypto.PssCertificates;
+const
+  PS: array[0..3] of RawUtf8 = (
+    'x509-ps256', 'x509-ps384', 'x509-ps512',
+    'x509-ps256-int');
+var
+  i: integer;
+  crt: TCryptCertAlgo;
+begin
+  for i := 0 to high(PS) do
+  begin
+    crt := CertAlgo(PS[i]);
+    Check(crt <> nil, string(PS[i]));
+    if crt <> nil then
+      Run(CatalogRunCert, crt, crt.AlgoName, false);
+  end;
+  RunWait;
+end;
+{$endif OSANDROID}
 
 procedure TTestCoreCrypto._TBinaryCookieGenerator;
 var
@@ -5092,7 +6332,7 @@ begin
     if CheckFailed(c <> nil, 'TimeOut') then
       exit;
     CheckEqual(c.ModulusBits, RSA_DEFAULT_GENERATION_BITS);
-    CheckEqual(c.ModulusLen, 256);
+    CheckEqual(c.ModulusLen, c.ModulusBits shr 3);
     CheckEqual(c.E^.ToText, '65537');
     Check(c.HasPublicKey);
     Check(c.HasPrivateKey);
@@ -5116,7 +6356,7 @@ begin
   try
     Check(c.LoadFromPrivateKeyDer(bin));
     CheckEqual(c.ModulusBits, RSA_DEFAULT_GENERATION_BITS);
-    CheckEqual(c.ModulusLen, 256);
+    CheckEqual(c.ModulusLen, c.ModulusBits shr 3);
     Check(c.HasPublicKey);
     Check(c.HasPrivateKey);
     Check(c.CheckPrivateKey);
@@ -6011,7 +7251,7 @@ begin
   c := TRsaPss.Create;
   try
     Check(c.LoadFromPrivateKeyDer(bin));
-    CheckEqual(c.ModulusBits, RSA_DEFAULT_GENERATION_BITS);
+    CheckEqual(c.ModulusBits, 2048);
     CheckEqual(c.ModulusLen, 256);
     Check(c.HasPublicKey);
     Check(c.HasPrivateKey);
@@ -6117,6 +7357,147 @@ const
     'gBRR47U5GlhtqxVg6O/fdQGxLlgaqTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49'#13#10 +
     'BAMCA0gAMEUCIHJbTCZPNEvNhQ4vDmAJd5Vj8FDEjx/JBlRKvVxAr+yVAiEA4GaI'#13#10 +
     'siC94x9I5sQUdpYL9Py/IxiRxJzKSD2WlOsytKc='#13#10 +
+    '-----END CERTIFICATE-----'#13#10;
+
+  // P-384 CA, CSR and CRL generated with the same test key
+  _selfsigned384_pem =
+    '-----BEGIN CERTIFICATE-----'#13#10 +
+    'MIIB3TCCAWKgAwIBAgICQBEwCgYIKoZIzj0EAwMwJTEjMCEGA1UEAwwac3lub3Bz'#13#10 +
+    'ZS5pbmZvIFAtMzg0IHRlc3QgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEw'#13#10 +
+    'MDAwMDBaMCUxIzAhBgNVBAMMGnN5bm9wc2UuaW5mbyBQLTM4NCB0ZXN0IENBMHYw'#13#10 +
+    'EAYHKoZIzj0CAQYFK4EEACIDYgAEAPDPAT4/luA7WCf+yDprF2Z4FxpiCzC+Y/zu'#13#10 +
+    'yRxpfWPGGZV6WE+vjYHK4/k+mqgiqASTsCBxOMsHaD9c8GY/LncBqKIa8eKQz30B'#13#10 +
+    'q2FTeQLtR7iMd3RpMWIpbpLhkF3Po2MwYTAPBgNVHRMBAf8EBTADAQH/MB0GA1Ud'#13#10 +
+    'DgQWBBTvQZ9bf3qOM3AYiyk0TxGZDDq7gjAfBgNVHSMEGDAWgBTvQZ9bf3qOM3AY'#13#10 +
+    'iyk0TxGZDDq7gjAOBgNVHQ8BAf8EBAMCAYYwCgYIKoZIzj0EAwMDaQAwZgIxAMkL'#13#10 +
+    'vwLGKHr25nUOv5Ai+JV1F/e8YY4yrBB0FxZ1PE3SDgfsF1pph59rDGSuSiS9aAIx'#13#10 +
+    'AMRy7kPzrbhTtQaGxMMipPZNvR2oWw7xQOzJIJBuW0smap2UuLkSquigoNNIoALf'#13#10 +
+    '4g=='#13#10 +
+    '-----END CERTIFICATE-----'#13#10;
+
+  _csr384_pem =
+    '-----BEGIN CERTIFICATE REQUEST-----'#13#10 +
+    'MIIBHjCBpAIBADAlMSMwIQYDVQQDDBpzeW5vcHNlLmluZm8gUC0zODQgdGVzdCBD'#13#10 +
+    'QTB2MBAGByqGSM49AgEGBSuBBAAiA2IABADwzwE+P5bgO1gn/sg6axdmeBcaYgsw'#13#10 +
+    'vmP87skcaX1jxhmVelhPr42ByuP5PpqoIqgEk7AgcTjLB2g/XPBmPy53AaiiGvHi'#13#10 +
+    'kM99AathU3kC7Ue4jHd0aTFiKW6S4ZBdz6AAMAoGCCqGSM49BAMDA2kAMGYCMQDy'#13#10 +
+    'X+Bkxb7VZwVVrsJFZKp9MErsD53cfHpR/mlTEqJ9Itxyol1HKUUqVrUAOLQ1n1MC'#13#10 +
+    'MQCMBmNmN0Mdt1QC7bdiwNxjZkCZBXF1e2qlXEHz8GBuKoRiSRJc0Tfdt45fe8zb'#13#10 +
+    'Wwg='#13#10 +
+    '-----END CERTIFICATE REQUEST-----'#13#10;
+
+  _crl384_pem =
+    '-----BEGIN X509 CRL-----'#13#10 +
+    'MIH/MIGHAgEBMAoGCCqGSM49BAMDMCUxIzAhBgNVBAMMGnN5bm9wc2UuaW5mbyBQ'#13#10 +
+    'LTM4NCB0ZXN0IENBFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFqgLzAt'#13#10 +
+    'MB8GA1UdIwQYMBaAFO9Bn1t/eo4zcBiLKTRPEZkMOruCMAoGA1UdFAQDAgEBMAoG'#13#10 +
+    'CCqGSM49BAMDA2cAMGQCMBQItmu4uYQ/xwRteebxNpsChIwtA0UqXDJVriCWrSg8'#13#10 +
+    '/FoBMZ8GKd0NM62EGQiMgAIwGn5mlc7k0YtfWImsfJPuxWhCmt4M1s+MWeJfcB3y'#13#10 +
+    'TwgN1zdFuYn1H2mgcZOuTUEI'#13#10 +
+    '-----END X509 CRL-----'#13#10;
+
+  // P-384 subject signed by a P-256 issuer (KeyAgreement, EncipherOnly)
+  _mixed384_pem =
+    '-----BEGIN CERTIFICATE-----'#13#10 +
+    'MIIBujCCAWGgAwIBAgICQBMwCgYIKoZIzj0EAwIwJTEjMCEGA1UEAwwac3lub3Bz'#13#10 +
+    'ZS5pbmZvIFAtMjU2IHRlc3QgQ0EwIBcNMjAwMTAxMDAwMDAwWhgPMjEyMDAxMDEw'#13#10 +
+    'MDAwMDBaMCcxJTAjBgNVBAMMHHN5bm9wc2UuaW5mbyBQLTM4NCB0ZXN0IGxlYWYw'#13#10 +
+    'djAQBgcqhkjOPQIBBgUrgQQAIgNiAAQA8M8BPj+W4DtYJ/7IOmsXZngXGmILML5j'#13#10 +
+    '/O7JHGl9Y8YZlXpYT6+Ngcrj+T6aqCKoBJOwIHE4ywdoP1zwZj8udwGoohrx4pDP'#13#10 +
+    'fQGrYVN5Au1HuIx3dGkxYilukuGQXc+jYDBeMAwGA1UdEwEB/wQCMAAwHQYDVR0O'#13#10 +
+    'BBYEFO9Bn1t/eo4zcBiLKTRPEZkMOruCMB8GA1UdIwQYMBaAFFkoz7c4PZZT+nkS'#13#10 +
+    'UqhIpuXWiH56MA4GA1UdDwEB/wQEAwIACTAKBggqhkjOPQQDAgNHADBEAiBjF6yE'#13#10 +
+    '8RGaxA2/76crXcE2yFGHVnGRZ7nHnjQ3HhKo+QIgC9qDDLqZIgbMs0HJLAvq0Esl'#13#10 +
+    '1WSxhg3UDJ/5+nXcrO0='#13#10 +
+    '-----END CERTIFICATE-----'#13#10;
+
+  // ML-DSA-44 CA generated by the openssl 3.5 command line tool
+  _selfsignedmldsa44_pem =
+    '-----BEGIN CERTIFICATE-----'#13#10 +
+    'MIIPkjCCBgigAwIBAgICQCEwCwYJYIZIAWUDBAMRMCkxJzAlBgNVBAMMHnN5bm9w'#13#10 +
+    'c2UuaW5mbyBNTC1EU0EtNDQgdGVzdCBDQTAgFw0yMDAxMDEwMDAwMDBaGA8yMTIw'#13#10 +
+    'MDEwMTAwMDAwMFowKTEnMCUGA1UEAwwec3lub3BzZS5pbmZvIE1MLURTQS00NCB0'#13#10 +
+    'ZXN0IENBMIIFMjALBglghkgBZQMEAxEDggUhAAc/srISL4k69UsDL1PnzzX7Y9Pc'#13#10 +
+    'nWK9ft3w67p2JQKo3sRrmZfJOsVa8xzLdDAH2zJXfhIXPpugWvmXKln6NurZ6RWK'#13#10 +
+    '5FL+I2y/VefL607TdPnvnyAzpMAerwhG0wJlEFKCAxfE3ck7BH7WLreiFz25JB7n'#13#10 +
+    'UQQY5TWSdkD4Fov+5vKQkol5onoExQwgwuve2SsAiq350VSDxCraoWILBNfcV+T/'#13#10 +
+    'mJbMqwUBNbJMQjcvmSgF8RwKrmmsekdH7T86manc5EOsd9MhTKVvCZ4xzoWpCtbc'#13#10 +
+    'EhXLcZJfEV4zUsbBdPRm0qYPZKZqKgqKJDkTl509R2eyROffUo2YGtU3I9sd8xRq'#13#10 +
+    'OZSFDyyOALq9uHT8UrJusFP5X9U7pc4KESVpJRiKNcbXwpZ+/NRIJfggk5Ghr/PR'#13#10 +
+    'BKxtzKVlznKG1MGpnndVHZUPdmT7IT1oDrA+fFzna1YfoYhEjIHFchda8mCIYrhN'#13#10 +
+    'CrXiTnGKEbtGCl8RpSmbGmjn+TeTt8uGTjJisJSHV2UE4KGodSplFGjmFmqw+EVW'#13#10 +
+    '9OtEUt9/E+sMJry5AnWpeX7+gHu5ZIEebkH++hwMfY9ILvV/hD2bIaQ68fA6Bhq7'#13#10 +
+    '7BqfZUERKyWRZ7etY6mubPhvksZBD10zacz4RgNag2hWKZfJQDLMDWnuUCMDWpuw'#13#10 +
+    'P+bHZlKAzHy8PP7iW/E46Bz7SwyEH3kaouLwMF+G1ddkFKnF+D/zyT6AdL+z92/K'#13#10 +
+    'MXaqcJFLGRdPQkr+2Zcg6j3Uly9M0p2RSZiqnDeMTUjaIIdpt5/MiHLx6X2kya7g'#13#10 +
+    '1tUPgLh9OQYsgkgXHsf8pxqDjRdW0Yqsao1tGL5a8cgAfU6iy9MOUOvQvK2IRCQU'#13#10 +
+    'y0dmN6oH01zRsJ9uhc/smmMcrkDKeaUYEHeDJ2gNzdurhwyFBW4ufjCcr49FTQzo'#13#10 +
+    'M+u/9HxW53JHPewnBgZvs9snsRsxcLZlJwMcy5Npe5mDDbpEiikwO9F9G47Z1Vbl'#13#10 +
+    'DZMNDs8111B1CnmL7tBqFYZ4AaKsaFhxR1MoY8dbUNxUcHcBwHjGyEd9JYivHJV1'#13#10 +
+    'Evwj7OCkyM3qseV+MGSlEUvlzwI3GBqWiNnzcMZFYLXw53qeKBsH5suzj5gsv9xQ'#13#10 +
+    'zgfmb+NY5vAkyEZ7gWUZbIj/QjiBeK2dbXOaA7bSNrAwVNYFS2cYC3ohGiRQ6/vs'#13#10 +
+    '2xmX89EsXVTKbquaQ/o1IRm5nDtIh5OQBYDlwgwk+G9q3cIWWBos4/vof56+5k2a'#13#10 +
+    'j7xb+T+9mqPKcHfoGwwHyaomCAep7cUPnhATxDjtNJ2JRH+BUN3J/9xzYHqinMkA'#13#10 +
+    'MSvazIUydbvFR+j9yqkL+p8y99+T2yLQb/cP1pL+2k3l2j7aifqpF9HFd11d1gQ4'#13#10 +
+    '/YA6byT9xildDGrZPVqzMaBiJkwnezuVzQUa0vO7h966xDVvNKU3GIy04bATDyvq'#13#10 +
+    '4taC833WGkS0+oFcEGThCZJHMv6ifnPfMQVMi94ufWrzH5osX9mOYdbraeDtx9Zl'#13#10 +
+    'jZYBodbJMLe6NBs2g5y8ElEE8QG5okoZRMMUFPKySc2pzIeePiGxNgOjRzNuRCcP'#13#10 +
+    'mQPVmZI3MZ1eGKVjLUaDAK59EMjnLJeFHdx+wKj/bXBqO+UEyysf/WUwJiGg6s6m'#13#10 +
+    'vpMkIrbHNukqrzx4Kp9TcvQkr5T0TcdIteiCCKTWtgeREiajosMFFbfPpwP2y3b5'#13#10 +
+    'tWKO/cwgOVtS8Hg9bWUtTUJutp5pcZ9NrPpSk6o0SMEm69gcEYrqfWNulVmjQjBA'#13#10 +
+    'MA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0OBBYEFHG/zYMeCLSjTdfST6kZ3HAwAmBo'#13#10 +
+    'MA4GA1UdDwEB/wQEAwIBhjALBglghkgBZQMEAxEDggl1AFXG0D0b/ooFSP0N0yH5'#13#10 +
+    'oNykqFHRxzVdzg4PlbfwZ63FNsmGiKG2Mp9u/g1pQ5qhywsUycTSydLJvOkKeajr'#13#10 +
+    'p9PV2M5KJw9NhZRieCoiTRzEb1KcltoqrhyP9zyAVo94CZ+Qvqr8ZHR27I7HEJoO'#13#10 +
+    'LJUe8+kSM/0IrXv+/GpotqeBcxXSWrqHgXqfx0IptimoZ4Kh9NOyhwNGAhEZ9Yod'#13#10 +
+    'URv/zVdQLh2I86ScBCr8gO0Nf0fR3a7BUilGNzaQEp4C6lxoOEMEikXKFD70IN4m'#13#10 +
+    'TEQqB4u0hXNTyWgdFjOdnJt5aSt+zuTGvY34R7wzKFk8vUC7k15tvrelhY+Cu1my'#13#10 +
+    '2bHO9vVRs84qn4dS5baoEbmRKPWDkHSNQzWJTeVsiZh1wsck5bFhLInBg605qA2j'#13#10 +
+    '303lKsymHogZYkxDbFzLMyTSCAZJGCpfbtKDN0NTG/5lETw4XItE7zRJI7vDd3Yx'#13#10 +
+    'uYttfeluQmzKHA0JI7RN8g0YuiOKz74LsUCPOvdyv35wGae/WyfK3gtU0p/u0Q9t'#13#10 +
+    '+fbXBeO+ehxXoCjN1hQA/Gmxvalj0mQDgytlm/4WsPFgLaiWFtAFiufGM3CFZ59L'#13#10 +
+    'POjkLvtsWRrxx4g6lYWmLtovL5U5MKHixvfhBE3BMux9eExf8by+tG3mdB80t9En'#13#10 +
+    'KKk9YeVjh1+fwd7K2jrLhrGWIqz088wR4JCn4prtSY0iCi0wTJthRG1P0yTdza7H'#13#10 +
+    'pqOis1ySue9TCQwsv1+Kuc6EtKPRgNlUudQLM9MghJH6vprKQzkAjIjrTiZ+8+CG'#13#10 +
+    'NQiCXmY62Y0ioU/vD4vI5D6YmYnAzwOBUUcvU2WDwlcAy+oPQ56oclt9/xiMVCLW'#13#10 +
+    '1bJYSNOgtihVU5EALlz1j3lDmLX12VTzGnD0Pxp5UyX/5uROMa4QVwOrCq7wq/2Z'#13#10 +
+    'qBg7tBsUm9Kp6fXALzxaoSE7Lj+1zxnbRoLNLU59YmTiP23aKjLUM0mGPbiiyHOy'#13#10 +
+    'dyR+dtDWPpaSc6HJ8LnfIsh1vWsgqLjv+sTy/m8prWIYlWg4PnI34kJD0wn8N80W'#13#10 +
+    'vEWnJR4TX+NZDsrRfLJRQmmCJ8FVVMk1Hv/vOsOJN3LLH+reK7uRCyWZ5RHmkrRp'#13#10 +
+    'V8wsHoX/xJGujzfi9uLbmKbqOG+0TMhCbHECVUjUP2BqZT9lGJY56lkORxiOoRfZ'#13#10 +
+    '256v3DZiPDq7oioNtQz4HXsz0emUwctps7YzL+8dcRv2gnbwJy+rLzCcNP7gUG1e'#13#10 +
+    'hCOEtZVVGCFQ0JjhKWZIC890CRSam5Z5za3Qoo41OM8QZvNjgiEuxeVcptf6IZoq'#13#10 +
+    'e5fNP8x6NeWuXOUuqYLW6Zlm0oHmkXJp1bedH+FmeBikXNWiV9rzud0qEFPwC98I'#13#10 +
+    'q5P2xAVt6O/9Cy6gefThFG6226molrdXx3kHqmUjwkZ9YQgaOT1Oh44wIJp9e72G'#13#10 +
+    'Hevpa0x64d9Eo48s4F0Nykyv4UQavLKyVwvjx4hfnDc7toc8pz18PKpPp5OoDMI9'#13#10 +
+    'ahUnovPDDR79gJBHNK34oKIcsbvT8kB3y7OReMTk+VhJaNHaVWq3soRGIZjLMf9X'#13#10 +
+    'USHp7JEe9TNWTBAX4dJkg0PY96ZQ0R/p8LHG7LhENKgVVyNgetkM594hE/M+9g8/'#13#10 +
+    'VqC/xrOSW/vF4X1RAhtkHaBcEA1mAleo3BjNxmuUu/O+byHhfGLBdKKkxrOtlGck'#13#10 +
+    'VkFIurWUnGzATBL6LP3oQNBm+e3xgQkiedf+yGxG3f8xxcg3wcJ5RZ7j85kZXgXT'#13#10 +
+    'vAM/QGGkkZB4EzfD+Fa+Sem8FOfWdGyV7krtkZOkgg/RXLyBPtMgyIF7zzilmA4Q'#13#10 +
+    'Tvxc/1pB5DePakBvvCXCqaDwOpOG94qYbVyfYf59iAvOm9O0W9wEid76sNZ93Bw+'#13#10 +
+    'PD+0L8avv68el1MLCQ8W25acAfoaevKZBOOO50HBH9JAT36QtTP67Ttrg1gUhSr7'#13#10 +
+    'sqwITbiYmDffVE5bzDGifVg6VVHqXmocvo/HFoXZfkPkCUsMH6W8s3SG4cZ46vma'#13#10 +
+    'yQ5reASITqQbxApR0bSYo+yGajnV6TwJUJe3peHiNH59Ke3JIkJvXhp0C9rQPz16'#13#10 +
+    'oE81anLy4PQEm5simeXUnIqMMU9tRtcaw2dH51PdvOpDMGOrtNXX1JQbxSREJOQi'#13#10 +
+    'M/4M0WFTmgN5atvjJg0Gxk5OzeyAUnMfe9j3ExZhnpo8K4NAEM3bat/Eq4Ifx9ec'#13#10 +
+    'JhIkxO1NQ7xln/FTLOKrJ+z8x3J2UG9+nkzOHAHkSdVb8BREy8YxviJDm43Ceijb'#13#10 +
+    '8AzbYBVwEV3ANWiHHObtOfwMgMaMdo9Es8RrR8CpJmb679Is+lxOmPR11grvOovO'#13#10 +
+    'fUDJ8V6q1mKI9MclcmpRjIEhSY37PPcKt+Q9M2ydgephdhBtp9x8eNROQPfv6dgG'#13#10 +
+    'VkzvKO+kh0dZ/tav/0xTveyrdctyngMN3ZxlhES5jLuYHBNrn0o+euhHhrfROS8M'#13#10 +
+    '8cV+qSLQniRtr2i1y7gxASgTgb+bXtTq72wBa9nLzlyWHDlRB8jei4eCs3GC7/tu'#13#10 +
+    'B5DIFl+z3jX1ChhLg2PJw4E/BNkR/ROi6qGDjh89M7O4estAQK6cjHsfe/Bf2adK'#13#10 +
+    'Xs3Zsa5z3BUIzbSzZJmTCLvbvP5JbQhZbm3ejZMK/wwzMoFr7V212CEtC/RjU9or'#13#10 +
+    'BTyx8llWyfnVgxa+XR8FbY7ldb+VCfxZ/2T3fr/vfmekqwopw0S8EEeH5QPCvjyt'#13#10 +
+    'RBKX5us9K+AnbSq9ylR+e3/3LGSgZO/j/LqRF5nrgnw1yPPn6qNH4/HZCnoyFCjU'#13#10 +
+    'EnOxh/ZNlLNWoB/z1GvucG5M1hY1IysjWm26Elrf4fpryFLHkzqgBGElOA7DRwDR'#13#10 +
+    '/DCDOiuZQ8QlMUNemVyf3Jr6OhY9G27e4kBc3pg/J/OZNWueL094XwNjTOHzanHJ'#13#10 +
+    'aNtoHvIVKzD5vC63LKM2/TmYwtdkBoRbkzDmhuyiu9JtVlXcHkJzbbKVU5bqPdG0'#13#10 +
+    '0ofkIj+FD8IrpJQF3e45WbD5ETBvFgJv/U1OwYleu9TrxCqje+3BgSj6rz8o5Et9'#13#10 +
+    '7cu7NbZTIbeyx3tfC0RNNkgSQoIeMc5belHnZQWLATs/voYh7qDNHOqnps31sdKa'#13#10 +
+    'ZVYPwvmFrodGuXm8iZ5AO8vKDBssNUBBS3R4irjAxMzn6OrxGElca3iLl6Kqt72+'#13#10 +
+    'xMzX6fY1V15kkqvP4+T9AhIZJikzQE5XsMHDyurs7fsAAAAAAAAAAAAAAAAAAAAA'#13#10 +
+    'AAASIy0+'#13#10 +
     '-----END CERTIFICATE-----'#13#10;
 
   _crl_pem = // from http://crl3.digicert.com/CloudflareIncECCCA-3.crl
@@ -6236,8 +7617,49 @@ procedure TTestCoreCrypto._X509;
     CheckEqual(k1.ToDer, k2.ToDer, 'resave');
   end;
 
+  procedure CheckEdDsaOid;
+  const
+    // x509-eddsa-int self-signed by mORMot 2.4, which did use the X25519 OID
+    // (1.3.101.110) as signature algorithm
+    LEGACY =
+      '-----BEGIN CERTIFICATE-----'#13#10 +
+      'MIIBXDCCAQ6gAwIBAgIUfpJVBD/+lfXi5b1ebTP+wXct38UwBQYDK2VuMBwxGjAY'#13#10 +
+      'BgNVBAMTEWxlZ2FjeS5lZGRzYS50ZXN0MCAXDTI2MTIwNTEzNTMzOFoYDzIxMjYx'#13#10 +
+      'MTEyMTM1MzM4WjAcMRowGAYDVQQDExFsZWdhY3kuZWRkc2EudGVzdDAqMAUGAytl'#13#10 +
+      'cAMhAOZLaQyHGaLUoeekCQTQRDUurByVUBhCHL5xybd2ANjEo2AwXjAPBgNVHRMB'#13#10 +
+      'Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIAhDAdBgNVHQ4EFgQUHyU2iD0Av1ANTBAu'#13#10 +
+      'Mr9QpKK4ju0wHAYDVR0RBBUwE4IRbGVnYWN5LmVkZHNhLnRlc3QwBQYDK2VuA0EA'#13#10 +
+      'gklg3E7tIpCZSKQYBFqSxoy43btXmQdypQUCp3vhGWUuZ9K7FSZoPuPTTY5HH4NK'#13#10 +
+      'b4XMeu/O5qcqyUxlceWyDQ=='#13#10 +
+      '-----END CERTIFICATE-----'#13#10;
+  var
+    xsa: TXSignatureAlgorithm;
+    x5: TX509;
+    ed: ICryptCert;
+  begin
+    // RFC 8410 defines Ed25519 as 1.3.101.112 for both key and signature
+    CheckEqual(ASN1_OID_SIGNATURE[xsaSha512EdDSA], CKA_OID[ckaEdDSA]);
+    Check(OidToXsa(CKA_OID[ckaEdDSA], xsa), 'oid');
+    Check(xsa = xsaSha512EdDSA);
+    CheckEqual(CertAlgoName(CKA_OID[ckaEdDSA]), 'sha512EDDSA');
+    CheckEqual(CertAlgoHash(CKA_OID[ckaEdDSA]), 'SHA512');
+    // X25519 can not sign: the certificates generated with its OID as
+    // signature algorithm are rejected, and should be reissued
+    Check(not OidToXsa('1.3.101.110', xsa), 'x25519');
+    x5 := TX509.Create;
+    try
+      Check(not x5.LoadFromPem(LEGACY), 'legacy');
+    finally
+      x5.Free;
+    end;
+    if CryptCertX509[caaEdDSA] = nil then
+      exit; // no Ed25519 key, i.e. no OpenSSL
+    ed := CryptCertX509[caaEdDSA].New;
+    Check(not ed.Load(LEGACY), 'legacy load');
+  end;
+
 var
-  bin, der: RawByteString;
+  bin, der, px, py: RawByteString;
   pem, sav, sn: RawUtf8;
   x, a: TX509;
   a1: TXAttr;
@@ -6257,6 +7679,8 @@ var
 begin
   // validate standard PKCS#8 encrypted private keys
   CheckPkcs8;
+  // validate the Ed25519 signature OID
+  CheckEdDsaOid;
   // validate XName 500 normalization and escaping
   Check(TextToXa('') = xaNone);
   for a1 := succ(low(a1)) to high(a1) do
@@ -6530,6 +7954,90 @@ begin
   finally
     x.Free;
   end;
+  // an ECC384 certificate is always parsed, but its key needs e.g. OpenSSL
+  x := TX509.Create;
+  try
+    Check(x.LoadFromPem(_selfsigned384_pem), 'selfsigned384 pem');
+    Check(x.SignatureAlgorithm = xsaSha384Ecc384);
+    Check(x.Signed.SubjectPublicKeyAlgorithm = xkaEcc384);
+    CheckEqual(x.SubjectPublicKeyAlgorithm, '384-bit secp384r1 ECDSA');
+    crl := TX509Crl.Create;
+    try
+      Check(crl.LoadFromPem(_crl384_pem), 'crl 384');
+      CheckEqual(crl.AuthorityKeyIdentifier,
+        x.Signed.Extension[xeSubjectKeyIdentifier]);
+      if CryptPublicKey[ckaEcc384] = nil then
+        Check(crl.Verify(x) = cvInvalidSignature, 'no crl verify')
+      else
+        Check(crl.Verify(x) = cvValidSigned, 'crl verify 384');
+    finally
+      crl.Free;
+    end;
+    cc := X509Load(_selfsigned384_pem);
+    if CryptCertX509[caaES384] = nil then
+    begin
+      // with no registered algorithm, it is neither verified nor loaded
+      Check(x.PublicKey = nil, 'no key');
+      Check(x.Verify = cvInvalidSignature, 'no verify');
+      Check(cc = nil, 'no load');
+    end
+    else
+    begin
+      Check(x.Verify = cvValidSelfSigned, 'verify 384');
+      if CheckFailed(cc <> nil, 'load 384') then
+        exit;
+      Check(cc.CertAlgo = CryptCertX509[caaES384]);
+      Check(cc.Verify(nil) = cvValidSelfSigned, 'load verify 384');
+    end;
+  finally
+    x.Free;
+  end;
+  // a CSR must not dereference an unavailable public key
+  x := TX509.Create;
+  try
+    Check(x.LoadFromCsr(_csr384_pem) = (CryptPublicKey[ckaEcc384] <> nil),
+      'csr 384');
+  finally
+    x.Free;
+  end;
+  // a P-256 issuer with a P-384 subject can be loaded by X509Load
+  cc := X509Load(_mixed384_pem);
+  if CheckFailed(cc <> nil, 'mixed 384 load') then
+    exit;
+  Check(cuEncipherOnly in cc.GetUsage, 'mixed 384 usage');
+  Check(cc.GetKeyParams(px, py) = (CryptPublicKey[ckaEcc384] <> nil),
+    'mixed 384 params');
+  if CryptPublicKey[ckaEcc384] = nil then
+    CheckEqual(cc.Encrypt('test'), '', 'mixed 384 encrypt');
+  // a ML-DSA certificate is always parsed, but its key needs OpenSSL 3.5+
+  x := TX509.Create;
+  try
+    Check(x.LoadFromPem(_selfsignedmldsa44_pem), 'mldsa44 pem');
+    Check(x.SignatureAlgorithm = xsaMlDsa44);
+    Check(x.Signed.SubjectPublicKeyAlgorithm = xkaMlDsa44);
+    cc := X509Load(_selfsignedmldsa44_pem);
+    if CryptCertX509[caaMlDsa44] = nil then
+    begin
+      Check(x.PublicKey = nil, 'no mldsa44 key');
+      Check(x.Verify = cvInvalidSignature, 'no mldsa44 verify');
+      Check(cc = nil, 'no mldsa44 load');
+    end
+    else
+    begin
+      Check(x.Verify = cvValidSelfSigned, 'verify mldsa44');
+      if CheckFailed(cc <> nil, 'load mldsa44') then
+        exit;
+      Check(cc.CertAlgo = CryptCertX509[caaMlDsa44]);
+      Check(cc.Verify(nil) = cvValidSelfSigned, 'load verify mldsa44');
+    end;
+    // RFC 9881 forbids even NULL parameters in AlgorithmIdentifier.
+    Check(not x.LoadFromDer(Asn(ASN1_SEQ, [
+      x.Signed.ToDer,
+      Asn(ASN1_SEQ, [AsnOid(pointer(CKA_OID[ckaMlDsa44])), ASN1_NULL_VALUE]),
+      AsnBitStr(x.SignatureValue)])), 'mldsa44 NULL parameters');
+  finally
+    x.Free;
+  end;
   // validate our X.509 CRL class
   crl := TX509Crl.Create;
   try
@@ -6589,6 +8097,8 @@ begin
     cus := [];
     include(cus, cu);
     c[cu] := ca.CertAlgo.Generate(cus, ShortStringToUtf8(ToText(cu)^), cint);
+    sn := c[cu].GetSerial; // $40..$7f = positive with no DER padding
+    Check((sn <> '') and (sn[1] in ['4' .. '7']), 'serial');
     Check(c[cu].Verify(ca) = cvUnknownAuthority);
     Check(c[cu].Verify(cint) = cvValidSigned);
   end;

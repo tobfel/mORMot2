@@ -853,6 +853,7 @@ const
   POST_32    = ord('P') + ord('O') shl 8 + ord('S') shl 16 + ord('T') shl 24;
   DELE_32    = ord('D') + ord('E') shl 8 + ord('L') shl 16 + ord('E') shl 24;
   OPTI_32    = ord('O') + ord('P') shl 8 + ord('T') shl 16 + ord('I') shl 24;
+  TRAC_32    = ord('T') + ord('R') shl 8 + ord('A') shl 16 + ord('C') shl 24;
   NONE_32    = ord('N') + ord('O') shl 8 + ord('N') shl 16 + ord('E') shl 24;
   NOT_32     = ord('N') + ord('O') shl 8 + ord('T') shl 16 + ord(' ') shl 24;
   TEXT32     = ord('t') + ord('e') shl 8 + ord('x') shl 16 + ord('t') shl 24;
@@ -1474,6 +1475,7 @@ function GetCardinal(P: PUtf8Char): PtrUInt; overload;
 function GetCardinal(P, PEnd: PUtf8Char): PtrUInt; overload;
 
 /// get the unsigned 32-bit integer value stored in P^
+// - stops parsing at the first non-digit character
 // - if P if nil or not start with a valid numerical value, returns Default
 function GetCardinalDef(P: PUtf8Char; Default: PtrUInt): PtrUInt;
 
@@ -1559,14 +1561,13 @@ function Utf8ToInteger(const value: RawUtf8; min, max: PtrInt;
 
 /// get the signed 32-bit integer value stored in a RawUtf8 string
 // - returns TRUE if the supplied text was successfully converted into an integer
-function ToInteger(const text: RawUtf8; out value: integer): boolean;
-  {$ifdef HASINLINE}inline;{$endif}
+function ToInteger(const text: RawUtf8; out value: integer;
+  tolerant: boolean = false): boolean;
 
 /// get the unsigned 32-bit cardinal value stored in a RawUtf8 string
 // - returns TRUE if the supplied text was successfully converted into a cardinal
 function ToCardinal(const text: RawUtf8; out value: cardinal;
-  minimal: cardinal = 0): boolean;
-  {$ifdef HASINLINE}inline;{$endif}
+  minimal: cardinal = 0; tolerant: boolean = false): boolean;
 
 /// get the signed 64-bit integer value stored in a RawUtf8 string
 // - returns TRUE if the supplied text was successfully converted into an Int64
@@ -1800,9 +1801,9 @@ function PtrUIntScanExists(P: PPtrUIntArray; Count: PtrInt; Value: PtrUInt): boo
 /// fast search of an unsigned byte value position in a byte array
 // - Count is the number of byte entries in P^
 // - return index of P^[index]=Value, -1 if Value was not found
-// - is implemented with SSE2 asm on i386 and x86_64
-function ByteScanIndex(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
-  {$ifndef ASMINTEL} inline; {$endif}
+// - is implemented with SSE2 asm on i386 and x86_64, or pascal/RTL fallback
+// - on ARM/AARCH64 POSIX, mormot.core.os redirects to optimized libc memchr()
+var ByteScanIndex: function(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
 
 /// fast search of an unsigned Word value position in a Word array
 // - Count is the number of Word entries in P^
@@ -1813,7 +1814,6 @@ function WordScanIndex(P: PWordArray; Count: PtrInt; Value: word): PtrInt;
 
 // raw pascal (slow) functions defined here for redirection if HASNOSSE2 is set
 function ByteScanIndexPas(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
-  {$ifdef FPC} inline; {$endif}
 function WordScanIndexPas(P: PWordArray; Count: PtrInt; Value: word): PtrInt;
   {$ifdef FPC} inline; {$endif}
 function IntegerScanIndexPas(P: PCardinalArray; Count: PtrInt; Value: cardinal): PtrInt;
@@ -3122,6 +3122,18 @@ function LockedExc(var Target: PtrUInt; NewValue, Comperand: PtrUInt): boolean;
 // - Target should be aligned, which is the case when defined as a class field
 function LockedExc32(var Target: cardinal; NewValue, Comperand: cardinal): boolean;
   {$ifndef ASMINTELARM} inline; {$endif}
+
+/// check if all Mask bits are set in an aligned 32-bit value
+// - acquire-ordered snapshot: aligned load on Intel, CAS otherwise
+function LockedHas32(var Target: cardinal; Mask: cardinal): boolean;
+  {$ifdef HASINLINE} inline; {$endif}
+
+/// atomically set/clear bits of an aligned 32-bit value, returning its old value
+// - update only if all RequiredBits were set in the old value (0 = always)
+// - ClearBits take precedence over SetBits if they overlap
+// - uses LockedExc32() even if the resulting value is unchanged
+function LockedSet32(var Target: cardinal; SetBits, ClearBits: cardinal;
+  RequiredBits: cardinal = 0): cardinal;
 
 /// fast atomic addition operation on a pointer-sized integer value
 // - via Intel/AMD/ARM custom asm or FPC RTL InterlockedExchangeAdd()
@@ -6564,33 +6576,52 @@ begin
     result := false;
 end;
 
-function GetCardinalDef(P: PUtf8Char; Default: PtrUInt): PtrUInt;
+function GetCardinalValue(P: PByte; var value: PtrUInt; max10, maxdigit: PtrUInt;
+  const tolerant: boolean): boolean; {$ifdef HASINLINE}inline;{$endif}
 var
-  c: byte;
+  c, v: PtrUInt;
 begin
-  result := Default;
+  result := false;
   if P = nil then
     exit;
-  c := byte(P^);
+  c := P^;
   repeat
     if c = 0 then
       exit;
     if c > ord(' ') then
       break;
     inc(P);
-    c := byte(P^);
+    c := P^;
   until false;
   dec(c, 48);
   if c > 9 then
-    exit;
-  result := c;
+    exit; // need at least one digit
+  v := c;
   repeat
     inc(P);
-    c := byte(P^) - 48;
-    if c > 9 then
+    c := P^;
+    if c = 0 then
       break;
-    result := result * 10 + PtrUInt(c);
+    dec(c, 48);
+    if c > 9 then
+      if tolerant then
+        break // accept '12a' as 12
+      else
+        exit;
+    if (v > max10) or
+       ((v = max10) and (c > maxdigit)) then
+      exit;
+    v := v * 10 + PtrUInt(c);
   until false;
+  value := v;
+  result := true;
+end;
+
+function GetCardinalDef(P: PUtf8Char; Default: PtrUInt): PtrUInt;
+begin
+  if not GetCardinalValue(pointer(P), result,
+           high(PtrUInt) div 10, high(PtrUInt) mod 10, {tolerant=}true) then
+    result := Default;
 end;
 
 function GetCardinal(P: PUtf8Char): PtrUInt;
@@ -7191,22 +7222,46 @@ begin
   value^ := v;
 end;
 
-function ToInteger(const text: RawUtf8; out value: integer): boolean;
+function ToInteger(const text: RawUtf8; out value: integer; tolerant: boolean): boolean;
 var
-  v, err: integer;
+  P: PUtf8Char;
+  v, min: PtrUInt;
 begin
-  v := GetInteger(pointer(text), err);
-  result := err = 0;
-  if result then
-    value := v;
+  result := false;
+  P := pointer(text);
+  if P = nil then
+    exit;
+  while P^ in [#1 .. ' '] do
+    inc(P);
+  min := 0;
+  if P^ = '-' then
+  begin
+    inc(min);
+    inc(P);
+  end else if P^ = '+' then
+    inc(P);
+  if not GetCardinalValue(pointer(P), v,
+           high(integer) div 10, high(integer) mod 10 + min, tolerant) then
+     exit;
+  if min <> 0 then
+  {$ifdef CPU32}
+    if v = PtrUInt(high(integer)) + 1 then
+      value := low(integer)
+    else
+  {$endif CPU32}
+      value := -PtrInt(v)
+  else
+    value := PtrInt(v);
+  result := true;
 end;
 
-function ToCardinal(const text: RawUtf8; out value: cardinal; minimal: cardinal): boolean;
+function ToCardinal(const text: RawUtf8; out value: cardinal; minimal: cardinal;
+  tolerant: boolean): boolean;
 var
-  v: cardinal;
+  v: PtrUInt;
 begin
-  v := GetCardinalDef(pointer(text), cardinal(-1));
-  result := (v <> cardinal(-1)) and
+  result := GetCardinalValue(pointer(text), v,
+              high(cardinal) div 10, high(cardinal) mod 10, tolerant) and
             (v >= minimal);
   if result then
     value := v;
@@ -7575,7 +7630,13 @@ end;
 
 function ByteScanIndexPas(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
 begin
-  result := IndexByte(P^, Count, Value); // use FPC RTL
+  {$ifdef CPUARM3264}
+  if (P = nil) or
+     (Count <= 0) then
+    result := -1
+  else
+  {$endif CPUARM3264}
+    result := IndexByte(P^, Count, Value); // use FPC RTL
 end;
 
 function WordScanIndexPas(P: PWordArray; Count: PtrInt; Value: word): PtrInt;
@@ -10762,6 +10823,7 @@ begin
   PHash128(@gen)^ := src^;
   gen.SeedGenerator;
   gen.Fill(dest, destsize); // XOR dest
+  FillZero(THash128(gen));  // clear the temporary seed/state
 end;
 
 
@@ -11164,11 +11226,6 @@ end;
 {$else not ASMINTEL}
 
 // fallback to pure pascal (or FPC RTL) for non-Intel CPUs
-
-function ByteScanIndex(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
-begin
-  result := ByteScanIndexPas(P, Count, Value);
-end;
 
 function WordScanIndex(P: PWordArray; Count: PtrInt; Value: Word): PtrInt;
 begin
@@ -11879,6 +11936,33 @@ end;
 {$endif HASPAUSEOPCODE}
 
 {$endif ASMINTEL}
+
+function LockedHas32(var Target: cardinal; Mask: cardinal): boolean;
+var
+  current: cardinal;
+begin
+  {$ifdef CPUINTEL}
+  current := Target; // atomic aligned load on Intel
+  {$else}
+  repeat
+    current := Target;
+  until LockedExc32(Target, current, current);
+  {$endif CPUINTEL}
+  result := (current and Mask) = Mask;
+end;
+
+function LockedSet32(var Target: cardinal; SetBits, ClearBits,
+  RequiredBits: cardinal): cardinal;
+var
+  new: cardinal;
+begin
+  repeat
+    result := Target;
+    new := result;
+    if (result and RequiredBits) = RequiredBits then
+      new := (result or SetBits) and not ClearBits;
+  until LockedExc32(Target, new, result);
+end;
 
 function LockedReset32(Target: PInteger; New: integer): integer;
 begin
@@ -12805,6 +12889,7 @@ var
   dststart: PAnsiChar;
   v, m: PtrUInt;
 begin
+  result := 0; // indicates failure
   dststart := PAnsiChar(dst);
   inc(max, PtrUInt(dst));
   while (size > 0) and
@@ -12813,7 +12898,12 @@ begin
     v := src[0];
     if v = RLE_CW then
     begin
+      // a run must have a count and a value, with a non-zero count
+      if size < 3 then
+        exit;
       v := src[1];
+      if v = 0 then
+        exit;
       m := max - PtrUInt(dst);
       if v > m then
         v := m; // compile as cmov on FPC
@@ -14725,6 +14815,12 @@ begin
   MoveFast := @Move;
   FillCharFast := @_FillChar;
   {$endif ASMINTELNOTPIC}
+  ByteScanIndex := @ByteScanIndexPas;
+  {$ifdef ASMINTEL}
+  {$ifdef ASMSSE2}
+  ByteScanIndex := @ByteScanIndexAsm;
+  {$endif ASMSSE2}
+  {$endif ASMINTEL}
   // initialize CPU-specific asm
   TestCpuFeatures;
   {$ifndef ASMINTELNOTPIC}

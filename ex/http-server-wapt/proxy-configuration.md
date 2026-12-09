@@ -1,0 +1,745 @@
+# WAPT proxy configuration guide
+
+The `waptserver` sample terminates HTTPS, verifies WAPT client certificates,
+serves local files and forwards requests to an existing WAPT HTTP origin.
+It is a reverse proxy, not a replacement for the WAPT application server.
+
+This guide describes the command line and route settings available in
+this sample. HJSON is used throughout for human-edited configuration.
+See the [README](README.md) for build instructions and the
+[wapt-routes.example.hjson](wapt-routes.example.hjson) file for a six-route
+starting configuration.
+
+- [Tutorial](#tutorial)
+  - [Start and test the frontend](#1-start-and-test-the-frontend)
+  - [Serve files from a local repository](#2-serve-files-from-a-local-repository)
+  - [Forward requests to WAPT](#3-forward-requests-to-wapt)
+  - [Restrict access and deny a location](#4-restrict-access-and-deny-a-location)
+  - [Enable Socket.IO and tune request handling](#5-enable-socketio-and-tune-request-handling)
+  - [Add response headers](#6-add-response-headers)
+- [Reference](#reference)
+  - [Command line](#command-line)
+  - [Route file format](#route-file-format)
+  - [Routing and access control](#routing-and-access-control)
+  - [Source selection and transport](#source-selection-and-transport)
+  - [File serving and cached HTTP sources](#file-serving-and-cached-http-sources)
+  - [Cache objects](#cache-objects)
+  - [Route options flags](#route-options-flags)
+  - [CGI and FastCGI](#cgi-and-fastcgi)
+  - [Listener settings and limitations](#listener-settings-and-limitations)
+
+## Tutorial
+
+### 1. Start and test the frontend
+
+From the mORMot checkout, build the executable as described in the README.
+For these examples, assume:
+
+- the WAPT origin is listening on `127.0.0.1:8080`;
+- `server-cert.pem` and `server-key.pem` are the HTTPS listener certificate
+  and private key, with a certificate valid for `localhost`;
+- `client-ca.pem` contains the CA certificates used to verify WAPT clients;
+- `server-ca.pem` is the CA that issued the listener certificate;
+- `agent-cert.pem` and `agent-key.pem` are a valid WAPT client certificate
+  and its private key.
+
+Prepare the sample folders and make a working copy of the configuration:
+
+```sh
+mkdir -p wapt-static wapt-repository/wapt-host
+printf 'public file\n' > wapt-static/hello.txt
+printf 'protected file\n' > wapt-repository/wapt-host/hello.txt
+cp ex/http-server-wapt/wapt-routes.example.hjson wapt-routes.hjson
+```
+
+Start the proxy in the foreground:
+
+```sh
+ex/http-server-wapt/waptserver wapt-routes.hjson \
+  127.0.0.1:8443 server-cert.pem server-key.pem client-ca.pem
+```
+
+Use a second terminal to make requests:
+
+```sh
+# Public health check (the WAPT origin must answer /ping).
+curl -i --cacert server-ca.pem https://localhost:8443/ping
+
+# Public file: 200.
+curl -i --cacert server-ca.pem https://localhost:8443/static/hello.txt
+
+# Protected file without a certificate: 401.
+curl -i --cacert server-ca.pem https://localhost:8443/wapt-host/hello.txt
+
+# Same file with a verified certificate: 200.
+curl -i --cacert server-ca.pem --cert agent-cert.pem --key agent-key.pem \
+  https://localhost:8443/wapt-host/hello.txt
+
+# The explicit deny route: 403, even with a valid certificate.
+curl -i --cacert server-ca.pem --cert agent-cert.pem --key agent-key.pem \
+  https://localhost:8443/wapt-host/Packages
+```
+
+The listener requests a client certificate during the TLS handshake, but
+allows clients without one to reach public routes. A presented but
+untrusted certificate fails the TLS handshake instead of receiving an HTTP
+status. Keep server-certificate validation enabled in `curl`; the client CA
+and the server CA are not necessarily the same.
+
+Press Enter in the proxy terminal to stop it. Edit `wapt-routes.hjson` and
+restart to apply changes. There is no configuration reload command in this
+sample.
+
+The HJSON snippets below are individual route objects: add them to the
+array or replace the corresponding sample route. Do not append a second
+route with the same path pattern. Separate entries with newlines; no
+commas are needed between objects. Put specific and deny rules before
+broad rules; keep the `/*` fallback last.
+
+### 2. Serve files from a local repository
+
+To expose a public directory under `/static/`, use a subtree pattern and
+`strip-prefix` with an existing local directory as the source:
+
+```hjson
+{
+  path: /static/*
+  strip-prefix: /static
+  source: ./wapt-static
+  methods: [get, head]
+  require-client-certificate: false
+  options: [no-folder-html-index]
+}
+```
+
+`/static/hello.txt` serves `./wapt-static/hello.txt`. The route prefix is
+removed. Relative paths are resolved from the process working directory,
+not the location of the configuration file. Disable directory listings unless
+they are intentionally public.
+
+For a protected WAPT repository, keep the full request path by omitting
+`strip-prefix`:
+
+```hjson
+{
+  path: /wapt-host/*
+  source: ./wapt-repository
+  require-client-certificate: true
+  options: [no-folder-html-index]
+}
+```
+
+`/wapt-host/hello.txt` maps to `./wapt-repository/wapt-host/hello.txt`.
+Omitted `methods` defaults to GET and HEAD. Client certificate
+authentication is also enabled by default; it is written explicitly here for clarity.
+
+For a single fixed local file instead of a folder, use `serve-file`:
+
+```hjson
+{
+  path: /downloads/notice.txt
+  source: ./wapt-static/hello.txt
+  serve-file: true
+  require-client-certificate: false
+}
+```
+
+This sends the configured file for GET or HEAD. The path is not a directory
+alias, and directory/cache options for folder routes do not apply to this
+special handler. Only expose files intended for the selected audience.
+
+### 3. Forward requests to WAPT
+
+A public health check can be forwarded without a client certificate:
+
+```hjson
+{
+  path: /ping
+  methods: [get, head]
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
+  require-client-certificate: false
+  forward-ssl-auth: true
+}
+```
+
+For the rest of the WAPT application, use a protected fallback:
+
+```hjson
+{
+  path: "/*"
+  methods: [get, head, post, put, delete, patch, options]
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
+  require-client-certificate: true
+  forward-ssl-auth: true
+}
+```
+
+`reverse-proxy` selects the native reverse proxy. The full request path
+and query string are forwarded under the origin's base path by default.
+For example, `/ping?check=1` is sent to the origin as `/ping?check=1`.
+To mount an origin below a public prefix without passing that prefix on,
+set `strip-prefix` explicitly. For example:
+
+```hjson
+{
+  path: /api/*
+  strip-prefix: /api
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
+}
+```
+
+This sends `/api/status?check=1` to the origin as `/status?check=1`.
+The client certificate is still required by default.
+
+Every reverse route automatically sends forwarding headers derived from
+the frontend request, including the resolved remote address and original
+HTTP authority. The original User-Agent and Host are preserved. Set
+`rewrite-host: true` if the origin needs its configured authority instead.
+This does not change the dial address or TLS SNI.
+
+For WAPT application routes, enable `forward-ssl-auth` to send verified
+certificate identity. The backend should be reachable only by trusted
+components: direct access to an origin that trusts these headers could
+bypass frontend authentication.
+
+In this sample an async upstream must be plain HTTP over TCP, without
+credentials in the URL. The client-to-frontend connection remains HTTPS.
+Do not confuse `reverse-proxy: true` with the native cached HTTP source
+(`reverse-proxy: false`), which serves GET/HEAD resources rather than relaying
+WAPT API requests.
+
+### 4. Restrict access and deny a location
+
+Combine a verified client certificate with an IP allowlist for a private
+location. For example, allow only requests from IPv4 loopback or the
+specified management subnet (replace it with your own):
+
+```hjson
+{
+  path: /admin/*
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
+  require-client-certificate: true
+  forward-ssl-auth: true
+  allowed-ips: "127.0.0.1,192.0.2.0/24"
+  methods: [get, head, post]
+}
+```
+
+The IP check uses the actual TCP peer, not an incoming `X-Forwarded-For`
+header. If both restrictions are configured, both must pass. Test from an
+allowed address with and without a certificate; with no certificate the
+expected result is `401`. An address outside the allowlist gets `403`.
+
+For a location that must never be exposed, use a return handler, including
+all supported methods so that every such request receives the chosen status:
+
+```hjson
+{
+  path: /wapt-host/Packages*
+  methods: [get, head, post, put, delete, patch, options]
+  return-status: 403
+  require-client-certificate: false
+}
+```
+
+Put this rule before `/wapt-host/*`. Its pattern matches every path
+starting with `/wapt-host/Packages`. `require-client-certificate: false`
+allows anonymous requests to receive the same denial, instead of an earlier
+`401`. To deny only that exact path, remove the trailing `*`.
+
+Case-insensitive matching is useful when an origin treats names without
+regard to case. For example `(?i)/wapt-host/Packages*` also blocks
+`/WAPT-HOST/packages`. The `(?i)` prefix is a configuration marker, not
+part of the request URI. Keep access rules consistent with the origin's
+case-sensitivity policy.
+
+### 5. Enable Socket.IO and tune request handling
+
+A Socket.IO location must allow HTTP polling as well as WebSocket upgrades:
+
+```hjson
+{
+  path: /socket.io/*
+  methods: [get, post, options]
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
+  require-client-certificate: true
+  forward-ssl-auth: true
+  websocket: true
+}
+```
+
+If the origin supports the corresponding Engine.IO protocol version, you
+can check polling (this is not a WebSocket test):
+
+```sh
+curl -i --cacert server-ca.pem --cert agent-cert.pem --key agent-key.pem \
+  'https://localhost:8443/socket.io/?EIO=4&transport=polling'
+```
+
+Use a compatible Socket.IO client to test upgrades and application-level
+messages. The frontend permits the upgrade, but does not implement the
+Socket.IO protocol itself.
+
+On an async HTTP route, set `max-request-bytes` to bound request bodies and
+`allow-range` to permit forwarding range requests. For example, add these
+fields to the protected fallback from step 3:
+
+```hjson
+{
+  path: "/*"
+  methods: [get, head, post, put, delete, patch, options]
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
+  require-client-certificate: true
+  forward-ssl-auth: true
+  max-request-bytes: 10485760
+  allow-range: true
+}
+```
+
+The example limit is 10 MiB. An oversized body gets `413` when detected
+by the route policy (native server limits may reject it earlier). A Range
+header on an async route with `allow-range: false` gets `501`. With
+`allow-range: true`, the origin determines whether to return partial content.
+These settings do not control local-file range handling or cached downloads.
+Chunked uploads still use the native buffered path with its own limits;
+increasing `max-request-bytes` does not increase those limits.
+
+### 6. Add response headers
+
+Use `response-headers` for response policies such as disabling
+client-side caching of a health check or adding a security header. The
+following replaces the `/ping` route from step 3:
+
+```hjson
+{
+  path: /ping
+  source: http://127.0.0.1:8080
+  reverse-proxy: true
+  require-client-certificate: false
+  forward-ssl-auth: true
+  response-headers: {
+    Cache-Control: no-store
+    X-Content-Type-Options: nosniff
+  }
+}
+```
+
+Provide an object mapping HTTP header names to string values. Only the
+headers listed in the reference below are accepted; embedded control
+characters (including CR/LF) are rejected.
+The setting adds headers; it is not a general-purpose origin header
+replacement or removal facility. Avoid conflicting policies from the origin.
+Check the resulting headers with:
+
+```sh
+curl -i --cacert server-ca.pem https://localhost:8443/ping
+```
+
+## Reference
+
+The sample implements WAPT-specific fields in
+[`waptproxy.pas`](waptproxy.pas), on top of the published properties of
+`THttpProxyUrlSettings`, `THttpProxyMem` and `THttpProxyDisk` in
+[`mormot.net.proxy.pas`](../../src/net/mormot.net.proxy.pas). The reference
+includes all published native route and WAPT-specific settings.
+Availability depends on the selected source type.
+
+### Command line
+
+```text
+waptserver <routes.hjson> <address:port> <certificate.pem> <key.pem> <client-ca.pem>
+```
+
+All five positional arguments are required, in this order. There are no
+named switches, subcommands or dedicated `--help`/`--version` commands;
+calling the executable with a different number of arguments prints usage
+and exits with status `2`.
+
+| Argument | Description |
+| --- | --- |
+| `routes.hjson` | Path to the HJSON, JSON, JSON5 or JSONC route configuration file. |
+| `address:port` | Listener bind address and port, e.g. `127.0.0.1:8443` for testing or `0.0.0.0:443` for all IPv4 interfaces. Use an address appropriate for your network and firewall. |
+| `certificate.pem` | Listener certificate (with chain as needed). |
+| `key.pem` | Private key for the listener certificate. The sample has no private-key password argument. |
+| `client-ca.pem` | Trust anchors used by the listener to verify client certificates. |
+
+OpenSSL support and an available OpenSSL library are required. TLS client
+certificates are optional at the listener level; routes enforce whether a
+verified certificate is mandatory. A privileged port such as 443 may
+require additional OS privileges or capabilities.
+
+### Route file format
+
+The usual format is an HJSON array containing route objects. The underlying
+loader also accepts one object. At least one enabled route is required.
+HJSON allows comments, unquoted property names and string values, and
+omitted commas between newline-separated entries. mORMot also accepts
+compact unquoted arrays such as `[get, head]`. Use `#` for comments.
+Quote values that could be interpreted as syntax or a different type:
+for example, `path: "/*"` (otherwise a comment),
+`allowed-ips: "127.0.0.1,192.0.2.0/24"` (one CSV string, not separate
+values), or a string that looks like a number, boolean or `null`. Ordinary
+paths, URLs and enum names do not need quotes.
+The native `JsonNormalizeFromFile()` normalizes JSON, JSONC, JSON5 and
+HJSON regardless of extension before route validation. In this
+sample, property names and option flags use mORMot RTTI `scKebabCase`;
+HTTP method names are short strings. Unknown properties, methods and flags
+are rejected. Disabled entries are skipped. The old WAPT archive syntax is
+not accepted.
+
+Kebab-case is an application convention, not a default of the generic
+`mormot.net.proxy` unit. Native proxy settings retain their original Pascal
+RTTI names unless the application explicitly selects another convention.
+For human-edited configuration files, choosing a consistent naming style
+at application startup is good practice. The WAPT sample opts in from
+`waptproxy.pas`:
+
+```pascal
+Rtti.ByClass[TWaptRouteSettings].Props.NameChangeCase(
+  scKebabCase, {NestedClasses=}true, {NestedEnums=}true);
+```
+
+This includes inherited route properties, nested cache settings and set
+values (e.g. `hpoNoFolderHtmlIndex` becomes `no-folder-html-index`).
+Other applications can use their own settings class (or the native
+`THttpProxyUrlSettings` class) and select their preferred convention.
+Because nested class and enum/set RTTI is shared process-wide, perform
+this registration once, before loading settings or starting worker
+threads, and keep it consistent throughout the application. Without
+this opt-in, use Pascal property names such as `StripPrefix` and
+original RTTI set names such as `hpoNoFolderHtmlIndex`.
+
+For example, the following is a minimal file containing a single public
+static route (the directory must exist):
+
+```hjson
+[
+  {
+    path: /static/*
+    strip-prefix: /static
+    source: ./wapt-static
+    require-client-certificate: false
+    options: [no-folder-html-index]
+  }
+]
+```
+
+Use property names and enum values as listed below. An omitted setting
+retains its default; `[]` for a set means no flags or methods. Each route
+is independent. In particular, authentication, method lists and header
+policies are not inherited from the `/*` fallback. Listener-wide options
+are not accepted as top-level configuration in this sample.
+
+### Routing and access control
+
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `path` | String | Required | Exact or glob pattern on the normalized request path. See the table below. |
+| `strip-prefix` | String | Empty | Remove a literal leading path segment (or segments) before source dispatch. Empty retains the full request path. |
+| `methods` | String array | `[get, head]` | Allowed HTTP methods. Explicitly list all needed methods, including POST and OPTIONS for the relevant APIs. |
+| `require-client-certificate` | Boolean | `true` | Requires a verified TLS client certificate; anonymous requests receive `401`. The WAPT sample overrides the native default. |
+| `allowed-ips` | String (CSV) | Empty | Allows all TCP peers when empty; otherwise a comma-separated list of IPv4 addresses/CIDRs or `::1` (IPv6 loopback). A nonmatching peer receives `403`. Arbitrary IPv6 ranges and hostnames are not supported. |
+| `reject-csv` | String (CSV) | Empty | Rejects matching names/globs on the URI-decoded routed path with `403`; e.g. `"*.secret,*.tmp"`. Applies before the source handler. |
+| `disabled` | Boolean | `false` | Skip this route when loading the file. Other patterns may then match the path. |
+
+Supported `methods` values:
+
+| Value | HTTP method |
+| --- | --- |
+| `get` | GET |
+| `head` | HEAD |
+| `post` | POST |
+| `put` | PUT |
+| `delete` | DELETE |
+| `patch` | PATCH |
+| `options` | OPTIONS |
+
+Local folders, single-file handlers and cached HTTP sources only serve GET
+and HEAD; a broader method list does not add write support. The reverse
+proxy and CGI/FastCGI routes can dispatch the other configured methods.
+A return handler can deny any of the listed methods. Unsupported methods
+receive `405`.
+
+Path patterns use the native `TMatch` glob engine, not regular expressions:
+
+| Pattern | Matching behavior |
+| --- | --- |
+| `/ping` | Exactly `/ping`, without the query string. |
+| `/route/*` | `/route/` and its descendants; not `/route` or `/route2`. |
+| `/wapt-host/Packages*` | Any path starting with `/wapt-host/Packages`. |
+| `/wapt/*.json` | Paths starting with `/wapt/` and ending in `.json`. `*` can span slashes. |
+| `/file?.txt` | One byte in place of `?`, e.g. `/file1.txt`. |
+| `(?i)/wapt/*.json` | Same glob, ignoring ASCII letter case. `(?i)` also works on exact paths. |
+| `/*` | All paths, including `/`. |
+
+After the optional `(?i)` marker, patterns start with `/` and contain
+letters, digits, `/`, `.`, `_`, `-`, `~`, `*` (any sequence of bytes) or
+`?` (one byte). The marker is removed at configuration time; URL decoding
+never interprets it as a directive.
+
+The first matching rule in the array wins. Put exact paths, explicit denies
+and narrower rules before overlapping broader patterns, then `/*` last.
+There is no automatic longest-prefix or exact-match priority. Once a path
+matches, method and access checks apply to that rule: a denial or `405`
+never falls through to another rule. If no rule matches, the router
+returns `404`. Identical patterns are rejected at startup.
+
+When specified, `strip-prefix` must be a nonempty literal leading segment
+of the pattern
+(without wildcards or a trailing slash), matching its configured spelling.
+For example `/static` is valid for `/static/*`, but `/stat` is not. It may
+also equal an exact pattern. The prefix is removed only after selection;
+matching always uses the full normalized path. The remaining encoded
+request target and query are preserved for HTTP reverse forwarding.
+
+The router validates the request path before selection. Malformed request
+targets or invalid percent escapes return `400`; forbidden path components
+(e.g. traversal segments, repeated slashes, encoded separators or NUL bytes)
+return `403`. An encoded dot within an ordinary filename is decoded for
+matching, including `reject-csv` checks. Dot segments remain forbidden after
+decoding. Route access restrictions are checked before the request reaches
+its handler.
+
+### Source selection and transport
+
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `source` | String | Empty | Required except for a `return-status` handler. Existing local folder, HTTP(S) resource URL, CGI/FastCGI URI, or fixed file. Reverse WAPT routes accept only plain HTTP TCP origins without URL credentials. |
+| `reverse-proxy` | Boolean | `false` | Select the native reverse proxy for an HTTP origin instead of the cached GET/HEAD resource handler. |
+| `rewrite-host` | Boolean | `false` | Replace the original HTTP Host with the configured origin authority. By default the original Host is preserved when present. Does not change the connection address or TLS SNI. |
+| `stream-fixed-length` | Boolean | `false` (forced `true` on reverse routes) | Native streaming selector. The WAPT configuration overrides this field on every reverse route; setting it to `false` does not disable streaming here. |
+| `serve-file` | Boolean | `false` | With `reverse-proxy: false`, treat `source` as one fixed file, served on GET/HEAD. |
+| `return-status` | Integer | `0` | Return an HTTP error instead of using a source. Nonzero values must be in `400..599`; cannot be combined with `source`, `serve-file` or `reverse-proxy`. |
+| `forward-ssl-auth` | Boolean | `false` | On reverse routes, generate trusted WAPT certificate identity headers from the frontend connection. |
+| `websocket` | Boolean | `false` | Permit WebSocket upgrades on reverse routes. A disallowed or non-WebSocket upgrade gets `400`. The origin must support the upgrade. |
+| `allow-range` | Boolean | `false` | Allow Range request headers on reverse routes; otherwise a Range request gets `501`. Does not affect other source types. |
+| `max-request-bytes` | Integer (64-bit), bytes | `0` | Positive values enforce a per-route request body limit on reverse routes using the declared content length or buffered body length. Excess gets `413`. Zero/negative disables this extra check, not native limits. |
+| `response-headers` | Object | Empty | Add approved response headers, mapping header names to string values. See the allowlist below. |
+
+Source modes:
+
+| Configuration | Handler |
+| --- | --- |
+| `reverse-proxy: true`, `source: http://127.0.0.1:8080` | WAPT reverse proxy: forwards HTTP methods, supports streaming and optionally WebSocket upgrades. |
+| `source: ./wapt-static` | Serve files from a local folder (GET/HEAD). |
+| `source: https://repo.example.org/files` | Native cached HTTP(S) resource proxy (GET/HEAD). Uses separate cache settings, not the WAPT reverse transport policy. |
+| `serve-file: true`, `source: ./notice.txt` | Fixed file (GET/HEAD). |
+| `return-status: 403` | Immediate error response; method and access rules still apply. |
+| `source: fcgi://127.0.0.1:9000/var/www` | Native FastCGI application (see [CGI and FastCGI](#cgi-and-fastcgi)). |
+| `source: cgi:///var/www/cgi-bin` | Native CGI executable folder (see security warning below). |
+
+All native reverse routes generate the following upstream request headers,
+independently of `forward-ssl-auth`:
+
+| Header | Value |
+| --- | --- |
+| `X-Real-IP` | Resolved remote IP from the request context. |
+| `X-Forwarded-For` | The same resolved IP; no incoming chain is appended. |
+| `X-Forwarded-Proto` | `http` or `https` from the frontend connection. |
+| `X-Forwarded-Host` | Original HTTP Host, including an explicit port, when present. |
+| `X-Forwarded-Port` | Original authority port, defaulting to 80 or 443 for the frontend scheme. |
+| `X-Forwarded-Prefix` | Removed configured route mount, when nonempty. |
+
+The proxy preserves the original User-Agent when supplied. Incoming
+forwarding and identity headers are stripped. The default remote IP is
+the socket peer (including a loopback fallback for an empty local IP).
+If an application explicitly configures the native server's
+`RemoteIPHeader`, its resolved value is used instead. Configure such a
+header only behind a trusted ingress that replaces it with a single
+client IP; the header is not a trust or CIDR validation mechanism.
+The WAPT sample leaves it unset. IP ACLs continue checking the actual
+TCP peer.
+
+`forward-ssl-auth` adds only the following WAPT certificate headers:
+
+| Header | Value |
+| --- | --- |
+| `X-Ssl-Authenticated` | `SUCCESS` for a verified client certificate, `NONE` for an anonymous TLS peer. |
+| `X-Ssl-Client-Dn` | Verified certificate subject in nginx-compatible RFC 2253 form; only for verified clients. |
+| `X-Ssl-Client-Sha1` | SHA-1 fingerprint of the verified DER client certificate; only for verified clients. |
+
+The fingerprint identifies the client for WAPT compatibility; certificate
+verification itself is performed by the TLS provider. The native async
+proxy strips incoming identity assertions even when `forward-ssl-auth` is not
+enabled. By default the outbound `Host` is the original HTTP authority;
+`rewrite-host: true` substitutes the configured origin authority.
+
+Allowed `response-headers` names:
+`Cache-Control`, `Pragma`, `Strict-Transport-Security`,
+`X-Content-Type-Options`, `Content-Security-Policy`, `Referrer-Policy`,
+`X-Frame-Options`, `Permissions-Policy`. Invalid names or control
+characters in a header value fail configuration. Framing headers such as
+`Content-Length` and `Transfer-Encoding` cannot be set here. The async
+handler adds these policies when processing upstream response headers;
+non-async routes add them to locally dispatched responses. They are not a
+listener-wide policy (e.g. for TLS failures or unmatched requests).
+
+### File serving and cached HTTP sources
+
+The following native settings are inherited by the WAPT route loader. Most
+apply to the cached GET/HEAD resource handler or file serving, not to the
+async reverse proxy. Do not use the cache as a substitute for forwarding
+WAPT application requests or personalized/authenticated HTTP responses.
+
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `options` | Enum array | `[]` | Native flags listed in [Route options flags](#route-options-flags). |
+| `cache-control-max-age-sec` | Integer, seconds | `0` | Add a `Cache-Control: max-age=...` policy to native file responses; zero disables this setting. This is separate from the proxy's internal caches. |
+| `http-keep-alive` | Integer, seconds | `30` | Keep-alive value used by the cached HTTP origin client, not the async WAPT relay's inactivity timeout. |
+| `http-head-cache-sec` | Integer, seconds | `60` | Memory cache lifetime for cached HTTP origin HEAD metadata; zero disables it. |
+| `http-direct-get-kb` | Integer, KiB | `16` | Cached HTTP download threshold below which a blocking GET is used rather than a background file download. Unknown sizes or resources without a cache filename can also use direct GET. |
+| `http-limit-per-second` | Integer, bytes/second | `0` | Optional rate limit for background cached HTTP origin downloads; zero disables it. Not an async reverse proxy bandwidth limit. |
+| `mem-cache` | Object | Inherit | Per-route in-memory file/resource cache settings (see below). |
+| `disk-cache` | Object | Inherit | Per-route on-disk cached HTTP resource settings (see below). |
+
+### Cache objects
+
+`mem-cache` and `disk-cache` are nested objects, not booleans. The
+following settings belong to `THttpProxyMem` and are also published by its
+`THttpProxyDisk` subclass:
+
+| Member | Type | Default | Description |
+| --- | --- | --- | --- |
+| `max-size-kb` | Integer, KiB | `-1` | In-memory cache size threshold per resource (negative inherits the server default of 4 KiB; zero disables the route memory cache). Not an aggregate memory limit. See disk-cache caveat below. |
+| `timeout-sec` | Integer, seconds | `-1` | In-memory cache lifetime (negative inherits the server default of 900 seconds; zero disables the route memory cache). For disk cache, a nonpositive value inherits the configured default of 14400 seconds. |
+| `ignore-csv` | String (CSV) | Empty | File names/globs excluded from native in-memory file caching, e.g. `"*.tmp,*.log"`. |
+| `force-csv` | String (CSV) | Empty | File names/globs eligible for in-memory file caching regardless of the size threshold. An ignore match wins. |
+
+`disk-cache` additionally accepts:
+
+| Member | Type | Default | Description |
+| --- | --- | --- | --- |
+| `path` | String | Empty | Directory for cached HTTP downloads. Empty inherits `proxycache` under the executable directory. The native proxy creates the cache directory as needed; it must be writable. |
+
+Disk cache is only used for the native cached HTTP resource handler, not
+for local folders or async WAPT routes. Its inherited `max-size-kb`,
+`ignore-csv` and `force-csv` fields are accepted, but the native download
+path does not enforce them as disk quotas or disk-cache filters. Do not
+assume `disk-cache: {timeout-sec: 0}` disables disk caching. Size and protect
+cache storage separately; the same cached resource may be shared by clients.
+
+For example, a local public repository with a small memory cache and no
+folder listing could be configured as follows (adjust the folder and policy
+for your deployment):
+
+```hjson
+{
+  path: /static/*
+  strip-prefix: /static
+  source: ./wapt-static
+  require-client-certificate: false
+  options: [no-folder-html-index]
+  cache-control-max-age-sec: 60
+  mem-cache: {
+    max-size-kb: 64
+    timeout-sec: 60
+    ignore-csv: "*.tmp,*.log"
+  }
+}
+```
+
+### Route options flags
+
+Supply zero or more short kebab-case flag names in `options`, for example
+`options: [no-folder-html-index, publish-sha-256]`. The default
+empty set enables none of these modifiers. These flags are inherited from
+`THttpProxyUrlOption`; they do not enable WAPT reverse-proxy authentication
+or transport policies.
+
+| Flag | Applies to | Description |
+| --- | --- | --- |
+| `no-sub-folder` | Local folder, cached HTTP | Prevent access to subfolders of the routed path. |
+| `no-folder-html-index` | Local folder | Disable generated HTML directory listings. |
+| `disable-folder-html-index-cache` | Local folder | Do not cache generated HTML directory listings. Does not disable the listings themselves. |
+| `publish-md-5` | Local folder | Generate `.md5` hash resources for files. |
+| `publish-sha-1` | Local folder | Generate `.sha1` hash resources for files. |
+| `publish-sha-256` | Local folder | Generate `.sha256` hash resources for files. Prefer SHA-256 for integrity checking; these hashes are not signatures. |
+| `disable-304` | Local folder, cached HTTP | Disable native conditional file responses (`304 Not Modified`). |
+| `client-cache-sub-folder` | Cached HTTP | Partition cached files into subdirectories using the first hash character. |
+| `client-head-no-refresh` | Cached HTTP | Do not refresh the HEAD cache timeout on access. |
+| `client-ignore-tls-error` | Cached HTTPS | Ignore origin TLS certificate errors. Avoid using this; it disables an important verification control. Does not affect listener/client certificate verification. |
+| `client-allow-win-api` | Cached HTTP | Allow the native Windows API client implementation where available. |
+| `client-allow-redirect` | Cached HTTP | Permit the cached HTTP client to follow origin redirects (disabled by default). |
+| `client-no-cache-direct` | Cached HTTP | Disable memory caching of directly fetched content without a disk-cache filename (e.g. dynamic pages). |
+| `client-lower-case-uri` | Cached HTTP | Convert the routed remote URI path to lowercase. |
+| `client-normalize-case-hash` | Cached HTTP | Normalize URI case when computing the cache key; do not use for origins with case-sensitive resources unless appropriate. |
+| `no-x-proxy-name` | Cached HTTP | Suppress the native `X-Proxy-Name` response header. |
+| `no-x-cache` | Cached HTTP | Remove origin cache-related headers such as `X-Cache`, `X-Served-By`, `Via` and `Age`. |
+| `fast-cgi-wsgi` | FastCGI | Use WSGI `SCRIPT_NAME`/`PATH_INFO` mapping instead of locating a physical script. |
+
+### CGI and FastCGI
+
+These are inherited native proxy handlers, not required for WAPT. Keep
+`reverse-proxy` false for these sources. The WAPT client-certificate and route
+ACL defaults still apply, but async WAPT header forwarding, range policy,
+body-size policy and WebSocket options do not apply to them.
+
+| Property | Type | Default | Description |
+| --- | --- | --- | --- |
+| `fast-cgi-timeout-sec` | Integer, seconds | `60` | FastCGI upstream inactivity timeout; timeout gives `504`. |
+| `fast-cgi-index` | String | Empty | Optional FastCGI front controller, e.g. `index.php`: serves existing static files (GET/HEAD), routes scripts to FastCGI and falls back to the index script for other paths. The root must also be accessible locally. Ignored in WSGI mode. |
+| `cgi-interpreter` | String | Empty | Executable to invoke with the CGI script filename as its argument. Empty executes the script directly. |
+| `cgi-extensions` | String (CSV) | Empty | Allowlisted CGI script extensions, e.g. `"py,cgi"` (case-insensitive); empty accepts any extension. |
+| `cgi-timeout-sec` | Integer, seconds | `60` | Maximum CGI run time before a `504`; nonpositive disables this timeout. |
+| `cgi-max-processes` | Integer | `32` | Maximum simultaneous CGI processes per route; nonpositive resets to 32 at startup. Saturation gives `503`. |
+| `cgi-max-output-kb` | Integer, KiB | `16384` | Limit for buffered CGI output including headers; nonpositive resets to 16384 at startup. |
+
+FastCGI `source` can be e.g. `fcgi://127.0.0.1:9000/var/www` or
+`fcgi://unix:/run/php-fpm.sock:/var/www`. For a WSGI application, add
+`fast-cgi-wsgi` to the route's `options`.
+
+CGI `source` uses `cgi://` followed by an existing executable folder. CGI
+scripts run with the frontend's OS privileges and the handler follows
+symbolic links. Keep the executable directory and all its parents writable
+only by trusted users, separate from documents and upload directories.
+Do not expose a writable repository as a CGI source. The native server-wide
+CGI limits also apply (64 concurrent processes and 262144 KiB of reserved
+CGI buffer capacity by default); this sample does not expose them in the route file.
+
+### Listener settings and limitations
+
+The sample uses ordered path routing, requests optional client
+certificates at TLS handshake time, and sets a 60-second inactivity
+window. It takes the listener address and TLS file paths from the command
+line, not from individual routes. There is no route setting to change
+listener thread count, global cache defaults, log configuration, TLS key
+password, or native server flags (`pso...`). To customize such settings in
+an application, see `THttpProxyServerSettings` and
+`THttpProxyServerMainSettings` in the native proxy unit and the setup in
+[`waptserver.dpr`](waptserver.dpr).
+
+The WAPT async path forces native streaming for plain HTTP TCP upstreams.
+Fixed-length request bodies can be streamed; incoming chunked requests use
+the buffered fallback with an 8 MiB native body limit and no upgrade
+support. A route's `max-request-bytes` can impose an additional request
+limit, but cannot override native transport constraints. The sample does
+not implement WAPT daemon integration, the legacy `X-Remote-IP` response
+header, per-route spooling, per-route response limits, virtual hosts or
+per-route timeout tuning. These options from the old WAPT archive are not
+accepted as configuration fields.
+
+For diagnostics, check the exact configuration property names, source directory
+permissions, origin reachability, certificate chains, route precedence and
+HTTP method list. Common HTTP outcomes:
+
+| Status | Typical cause |
+| --- | --- |
+| `400` | Malformed request target, invalid percent escape or an upgrade forbidden by the async route. |
+| `401` | A verified client certificate is required but absent. |
+| `403` | IP allowlist, rejected resource, forbidden path components, unsafe file path or explicit deny handler. |
+| `404` | No matching route or requested resource does not exist. |
+| `405` | The method is unsupported or not allowed for the selected location/handler. |
+| `413` | Request body exceeds a configured or native limit. |
+| `501` | Range requests are disabled on the async route, or unsupported native transport behavior. |
+| `502` | Origin connection or response failure. |
+| `503` | Native CGI process/buffer admission limits reached. |
+| `504` | Upstream or CGI timeout. |
+
+An origin can also return its own error codes. Check which handler produced
+the response before changing ACLs or transport limits.

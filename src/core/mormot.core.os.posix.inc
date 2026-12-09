@@ -442,7 +442,7 @@ end;
 
 procedure TIcuLibrary.DoLoad(const LibName: TFileName; Version: string);
 const
-  NAMES: array[0..13] of string = (
+  NAMES: array[0..15] of string = (
     'ucnv_open',
     'ucnv_close',
     'ucnv_reset',
@@ -456,7 +456,9 @@ const
     'u_strCaseCompare',
     'u_getDataDirectory',
     'u_setDataDirectory',
-    'u_init');
+    'u_init',
+    'u_toupper',
+    'u_tolower');
   ICU_MAX = 80; // latest ICU 78 was released 2025-10-30
   {$ifdef OSANDROID}
   // https://developer.android.com/guide/topics/resources/internationalization
@@ -959,6 +961,67 @@ begin
     end;
 end;
 
+// mimics WinAPI CharUpperBuffW/CharLowerBuffW in-place UTF-16 conversion
+procedure Unicode_InPlaceCaseUtf16(W, WEnd: pointer; Upper: boolean);
+var
+  n: PtrInt;
+  c, mapped: PtrUInt;
+begin
+  while PtrUInt(W) < PtrUInt(WEnd) do
+  begin
+    c := PWord(W)^;
+    // pure ASCII fast path
+    if c <= $7f then
+    begin
+      if Upper then
+      begin
+        if AnsiChar(c) in ['a' .. 'z'] then
+          dec(c, 32);
+      end
+      else if AnsiChar(c) in ['A' .. 'Z'] then
+        inc(c, 32);
+      PWord(W)^ := c;
+      inc(PWord(W));
+      continue;
+    end;
+    // decode UTF-16 surrogate pair
+    n := 1;
+    if (c >= $d800) and
+       (c <= $dbff) then
+    begin
+      inc(PWord(W));
+      if W = WEnd then
+        exit;
+      mapped := PWord(W)^;
+      dec(PWord(W));
+      if (mapped >= $dc00) and
+         (mapped <= $dfff) then
+      begin
+        c := $10000 + ((c - $d800) shl 10) + mapped - $dc00;
+        n := 2;
+      end;
+    end;
+    // apply single code-point mapping to keep the original WideChar count
+    if Upper then
+      mapped := icu.u_toupper(c)
+    else
+      mapped := icu.u_tolower(c);
+    // in-place re-encoding, replacing only if matching input UTF-16 encoding
+    if n = 1 then
+    begin
+      if mapped <= $ffff then
+        PWord(W)^ := mapped;
+    end
+    else if (mapped >= $10000) and
+            (mapped <= $10ffff) then
+    begin
+      dec(mapped, $10000);
+      PCardinal(W)^ := $dc00d800 + (mapped shr 10) + (mapped and $3ff) shl 16;
+    end; // keep plain input W[] if converted codepoint is not the same
+    inc(PWord(W), n);
+  end;
+end;
+
 function Unicode_InPlaceUpper(W: PWideChar; WLen: integer): integer;
 var
   err, i: SizeInt;
@@ -968,6 +1031,15 @@ begin
     // call the more accurate ICU library
     err := 0;
     result := icu.u_strToUpper(W, WLen, W, WLen, nil, err);
+    // UErrorCode is signed 32-bit: negative warnings are successful
+    if (PInteger(@err)^ > 0) or
+       (result < 0) or
+       (result > WLen) then
+    begin
+      // ICU keeps the overlapping input unchanged on overflow -> u_toupper()
+      Unicode_InPlaceCaseUtf16(W, W + WLen, {upper=}true);
+      result := WLen;
+    end;
   end
   else
   begin
@@ -988,6 +1060,14 @@ begin
     // call the accurate ICU library
     err := 0;
     result := icu.u_strToLower(W, WLen, W, WLen, nil, err);
+    if (PInteger(@err)^ > 0) or
+       (result < 0) or
+       (result > WLen) then
+    begin
+      // ICU keeps the overlapping input unchanged on overflow -> u_tolower()
+      Unicode_InPlaceCaseUtf16(W, W + WLen, {upper=}false);
+      result := WLen;
+    end;
   end
   else
   begin
@@ -1741,11 +1821,10 @@ end;
 
 function ValidHandle(Handle: THandle): boolean;
 begin // FPC doc states THandle should be stated opaque
-  {$if SizeOf(THandle) = 8}
-  result := PtrInt(Handle) >= 0;
-  {$else}
-  result := integer(Handle) >= 0; // 32-bit integer even on POSIX 64-bit targets
-  {$ifend}
+  // POSIX file descriptors are 32-bit C int even on 64-bit targets, and the
+  // Delphi POSIX RTL returns INVALID_HANDLE_VALUE = DWORD(-1) = $ffffffff
+  // within its 64-bit NativeUInt THandle, so PtrInt(Handle) would be >= 0
+  result := integer(Handle) >= 0;
 end; // 0=StdIn is a valid POSIX file descriptor
 
 function FileHandleToUnixTimeUtc(F: THandle): TUnixTime;
@@ -2030,6 +2109,21 @@ begin
        (ctime > atime) then
       ctime := atime;
   FileCreateDateTime^ := ctime;
+end;
+
+function PosixFileSetMode(const FileName: TFileName;
+  Mode: cardinal): boolean;
+begin
+  result := (FileName <> '') and
+            (PosixChmod(FileName, mode_t(Mode)) = 0);
+end;
+
+function PosixProcessGroupExists(GroupID: integer): boolean;
+begin
+  result := false;
+  if GroupID > 1 then
+    result := (fpkill(-GroupID, 0) = 0) or
+              (fpgeterrno <> ESysESRCH);
 end;
 
 function FileIsExecutable(const FileName: TFileName): boolean;
@@ -2706,17 +2800,22 @@ begin
 end;
 
 function LinuxGetRandom(buf: pointer; len: PtrInt): boolean;
+var
+  n: PtrInt;
 begin
   result := false;
-  if not (fLinuxGetRandomFailed in _F0) then // KernelRevision checked at startup
-    if do_syscall(syscall_nr_getrandom, TSysParam(buf), len, 0) = len then
-    begin
-      if len >= SizeOf(SystemEntropy.LiveFeed) then
-        crcblock(@SystemEntropy.LiveFeed, buf); // quickly shuffle live state
-      result := true; // "man getrandom" states to read up to 256 bytes per call
-    end
-    else
-      include(_F0, fLinuxGetRandomFailed); // won't retry on syscall failure
+  if fLinuxGetRandomFailed in _F0 then // KernelRevision checked at startup
+    exit;
+  n := do_syscall(syscall_nr_getrandom, TSysParam(buf), len, 0);
+  if n = len then
+  begin
+    if len >= SizeOf(SystemEntropy.LiveFeed) then
+      crcblock(@SystemEntropy.LiveFeed, buf); // quickly shuffle live state
+    result := true; // "man getrandom" states to read up to 256 bytes per call
+  end
+  else if (n < 0) and
+          (fpgeterrno = ESysENOSYS) then
+    include(_F0, fLinuxGetRandomFailed); // won't retry on missing syscall
 end;
 {$else}
 function LinuxSetProcessName(const NewName: RawUtf8): boolean;
@@ -2729,6 +2828,10 @@ begin
   result := false;
 end;
 {$endif HASGETRANDOM}
+
+{$endif OSLINUX}
+
+{$ifdef OSLINUXANDROID}
 
 {$ifdef HASEVENTFD} // validated on Linux i386, x86_64 and aarch64
 const
@@ -2805,7 +2908,7 @@ begin
 end;
 {$endif HASEVENTFD}
 
-{$endif OSLINUX}
+{$endif OSLINUXANDROID}
 
 
 // we bypass crt.pp since this unit cancels the SIGINT signal
@@ -4185,6 +4288,125 @@ begin
   result := (UserTime + KernelTime) <> 0;
 end;
 
+function RetrieveProcessInfo(PID: cardinal; out KernelTime, UserTime: Int64;
+  out WorkKB, VirtualKB: cardinal): boolean;
+var
+  fn: ShortString; // avoid any memory allocation
+  tmp: TBuffer4K;
+  P: PAnsiChar;
+  i, l: PtrInt;
+begin
+  result := false;
+  KernelTime := 0;
+  UserTime := 0;
+  WorkKB := 0;
+  VirtualKB := 0;
+  if PID = 0 then
+    exit;
+  fn := '/proc/';
+  AppendShortCardinal(PID, fn);
+  AppendShort('/stat'#0, fn);
+  l := LoadProcFile(@fn[1], tmp);
+  // e.g. '1234 (my exe) S 1 1234 ...' - comm may contain spaces or ')'
+  while (l > 0) and
+        (tmp[l - 1] <> ')') do
+    dec(l);
+  if l = 0 then
+    exit;
+  P := @tmp[l];
+  // state letter is skipped by _GetNextCardinal: start from field 4=ppid
+  for i := 4 to 13 do
+    _GetNextCardinal(P); // a negative value is still parsed as one field
+  UserTime   := _GetNextCardinal(P); // 14=utime
+  KernelTime := _GetNextCardinal(P); // 15=stime
+  for i := 16 to 22 do
+    _GetNextCardinal(P);
+  VirtualKB := QWord(_GetNextCardinal(P)) shr 10;                     // 23=vsize
+  WorkKB := (QWord(_GetNextCardinal(P)) * SystemInfo.dwPageSize) shr 10; // 24=rss
+  result := true;
+end;
+
+function TProcessInfo.Init: boolean;
+var
+  krn, usr: Int64;
+  work, virt: cardinal;
+begin
+  FillCharFast(self, SizeOf(self), 0);
+  result := RetrieveProcessInfo(GetCurrentProcessId, krn, usr, work, virt);
+end;
+
+function TProcessInfo.Start: boolean;
+var
+  idl, krn, usr: Int64;
+begin
+  result := RetrieveSystemTimes(idl, krn, usr);
+  if not result then
+    exit;
+  fDiffIdle   := idl - fSysPrevIdle;
+  fDiffKernel := krn - fSysPrevKernel;
+  fDiffUser   := usr - fSysPrevUser;
+  fDiffTotal  := fDiffKernel + fDiffUser; // kernel time also includes idle time
+  dec(fDiffKernel, fDiffIdle);
+  fSysPrevIdle   := idl;
+  fSysPrevKernel := krn;
+  fSysPrevUser   := usr;
+end;
+
+function TProcessInfo.PerProcess(PID: cardinal; Now: PDateTime;
+  out Data: TSystemUseData; var PrevKernel, PrevUser: Int64): boolean;
+var
+  pkrn, pusr: Int64;
+begin
+  FillCharFast(Data, SizeOf(Data), 0);
+  result := RetrieveProcessInfo(PID, pkrn, pusr, Data.WorkKB, Data.VirtualKB);
+  if not result then
+    exit;
+  if Now <> nil then
+    Data.Timestamp := Now^;
+  if ((PrevKernel or PrevUser) <> 0) and // stime may stay at 0 on Linux
+     (fDiffTotal > 0) then
+  begin
+    Data.Kernel := ((pkrn - PrevKernel) * 100) / fDiffTotal;
+    Data.User   := ((pusr - PrevUser)   * 100) / fDiffTotal;
+  end;
+  PrevKernel := pkrn;
+  PrevUser := pusr;
+end;
+
+function TProcessInfo.PerSystem(out Idle, Kernel, User: single): boolean;
+var
+  I, K, U, S: Int64;
+begin
+  if fSysPrevKernel = 0 then
+  begin
+    // Start was never called: return the values since boot, as previously
+    result := RetrieveSystemTimes(I, K, U);
+    S := K + U; // kernel time also includes idle time
+    dec(K, I);
+  end
+  else
+  begin
+    result := true;
+    K := fDiffKernel;
+    U := fDiffUser;
+    S := fDiffTotal;
+  end;
+  result := result and
+            (S > 0);
+  if result then
+  begin
+    Kernel := {%H-}SimpleRoundTo2Digits((K * 100) / S);
+    User   := {%H-}SimpleRoundTo2Digits((U * 100) / S);
+    Idle   := 100 - Kernel - User; // ensure sum is always 100%
+  end
+  else
+  begin
+    Idle   := 0;
+    Kernel := 0;
+    User   := 0;
+  end;
+end;
+
 procedure __Fill256FromOs(out e: THash256Rec);
 var
   si: TSysInfo;
@@ -4455,6 +4677,7 @@ begin
     PosixInjectSmbiosInfo(info);
 end;
 
+{$ifdef OSBSDDARWIN}
 function RetrieveProcessInfo(PID: cardinal; out KernelTime, UserTime: Int64;
   out WorkKB, VirtualKB: cardinal): boolean;
 begin
@@ -4485,7 +4708,8 @@ begin
   result := false;
    if not RetrieveSystemTimes(I, K, U) then
     exit;
-  S := U + K + I;
+  S := U + K; // KernelTime includes IdleTime, as with GetSystemTimes() WinAPI
+  dec(K, I);
   if S = 0 then
     exit;
   Kernel := {%H-}SimpleRoundTo2Digits((K * 100) / S);
@@ -4493,6 +4717,7 @@ begin
   Idle   := 100 - Kernel - User; // ensure sum is always 100%
   result := true;
 end; { TODO : use a diff approach for TProcessInfo.PerSystem on Linux? }
+{$endif OSBSDDARWIN}
 
 const
   // FillSystemRandom() retrieves 256 bytes max (2048-bit) from the OS API
@@ -4503,43 +4728,71 @@ const
   // - "man getrandom" states that the Linux syscall can always return 256 bytes
   MAXFROMOS = 256;
 
+  // /dev/random may block on older Linux kernels due to entropy depletion, or
+  // on Linux/FreeBSD/NetBSD before initial seeding
+  // - on OpenBSD and macOS, /dev/random and /dev/urandom are equivalent
+  // - keep entropy acquisition small for legacy and embedded systems
+  MAXFROMRANDOM = 16;
+
 function FillSystemRandom(Buffer: PByteArray; Len: integer; AllowBlocking: boolean): boolean;
 var
-  rd, dev: integer;
+  rd, dev, n, got: integer;
 begin
   result := false;
-  if Len <= 0 then
+  if (Buffer = nil) or
+     (Len <= 0) then
     exit;
-  // retrieve up to MAXFROMOS=256 bytes max - as required by "man urandom"
-  rd := MinPtrInt(Len, MAXFROMOS);
+  // limit OS randomness consumption and stay within the Linux getrandom()
+  // small-read guarantees once the kernel entropy pool is initialized
+  rd := MinPtrInt(MAXFROMOS, Len);
   {$ifdef HASGETRANDOM} // a single syscall to rule them all on Linux
   result := LinuxGetRandom(Buffer, rd);
   if not result then
   {$endif HASGETRANDOM}
   begin
-    dev := 0;
+    dev := -1;
     if not (fNoURandom in _F0) then
       // /dev/urandom non blocking on Linux, but may block at boot time on BSD
       dev := FileOpenSequentialRead('/dev/urandom');
-    if dev <= 0 then
+    if dev < 0 then
     begin
-      include(_F0, fNoURandom); // don't try any more (may be a chroot system)
+      if (not (fNoURandom in _F0)) and
+         (fpgeterrno = ESysENOENT) then
+        include(_F0, fNoURandom); // device absent e.g. in a chroot
       if AllowBlocking and // paranoid: any decent POSIX system has /dev/urandom
          not (fNoRandom in _F0) then
       begin
-        if rd > 16 then
-          rd := 16; // better to get only 128-bit from raw blocking /dev/random
-        dev := FpOpen('/dev/random', O_RDONLY); // direct PAnsiChar syscall
-        if dev <= 0 then
-          include(_F0, fNoRandom); // not worth trying any more
+        rd := MinPtrInt(MAXFROMRANDOM, rd);     // avoid blocking /dev/random
+        repeat
+          dev := FpOpen('/dev/random', O_RDONLY); // direct PAnsiChar syscall
+        until (dev >= 0) or
+              (fpgeterrno <> ESysEINTR);
+        if (dev < 0) and
+           (fpgeterrno = ESysENOENT) then
+          include(_F0, fNoRandom);
       end;
     end;
-    if dev > 0 then // we can read some bytes from /dev/urandom or /dev/random
+    if dev >= 0 then // we can read some bytes from /dev/urandom or /dev/random
     begin
-      result := (fpRead(dev, pointer(Buffer), rd) = rd); // may block until entropy
-      FileClose(dev);
+      got := 0;
+      try
+        while got < rd do
+        begin
+          n := fpRead(dev, @Buffer[got], rd - got);
+          if n <= 0 then
+            if (n < 0) and
+               (fpgeterrno = ESysEINTR) then
+              continue
+            else
+              break;
+          inc(got, n);
+        end;
+      finally
+        FileClose(dev);
+      end;
+      result := got = rd;
       if result and
-         (rd >= SizeOf(SystemEntropy.LiveFeed)) then
+         (rd >= SizeOf(SystemEntropy.LiveFeed)) then // got at least 16 bytes
         crcblock(@SystemEntropy.LiveFeed, pointer(Buffer));
     end;
   end;
@@ -4548,13 +4801,16 @@ begin
     dec(Len, rd);
     if Len = 0 then
       exit;
-    // diffusion/padding of remaining bytes > rd=MAXFROMOS=256 (unlikely)
-    LecuyerDiffusion(@Buffer[MAXFROMOS], Len, pointer(Buffer)); // gsl_rng_taus2
+    // pad remaining bytes without consuming more OS entropy
+    FillCharFast(Buffer[rd], Len, 0);
+    LecuyerDiffusion(@Buffer[rd], Len, pointer(Buffer));
   end
   else
-    // on OS API call failure (paranoid): fallback to TLecuyer
-    // - keep result=false if the Buffer^ was not really filled from OS
+  begin
+    // on OS API failure, keep result=false: the fallback is not a CSPRNG
+    FillCharFast(Buffer^, Len, 0); // SharedRandom.Fill XORs its destination
     SharedRandom.Fill(Buffer, Len);
+  end;
 end;
 
 function GetDiskInfo(var aDriveFolderOrFile: TFileName;
@@ -5625,6 +5881,10 @@ const
   // same values on Linux, BSD and MacOS - not defined by the RTL on Linux
   FCNTL_DUPFD   = 0;
   FCNTL_CLOEXEC = 1;
+  {$ifdef DELPHIPOSIX}
+  F_SETFL = 4;
+  POLLOUT = 4;
+  {$endif DELPHIPOSIX}
 
 procedure CloseValid(var fd: cint);
 begin
@@ -5779,7 +6039,7 @@ function TExternalProcess.DoStart(const cmd: TRunArg; const args: array of TRunA
   withthread: boolean): boolean;
 var
   i: PtrInt;
-  pid, nul, maxfd, e: cint;
+  pid, nul, maxfd, e, childrep: cint;
   n: ssize_t;
   inp, outp, errp, rep, wake: TFilDes;
   err: TParseCommands;
@@ -5905,6 +6165,9 @@ begin
       (nul < 0)) or
      ((roStderrPipe in options) and
       not NewPipe(errp)) or
+     ((fStdinPosition <> 0) and
+      ((inp[1] < 0) or
+       (fpfcntl(inp[1], F_SETFL, O_NONBLOCK) < 0))) or
      not NewPipe(rep) or
      (withthread and
       not NewPipe(wake)) then
@@ -5917,11 +6180,17 @@ begin
   maxfd := ChildMaxDescriptor; // after all our own descriptors were opened
   fpsigemptyset(nomask);
   FillCharFast(dfl, SizeOf(dfl), 0); // SIG_DFL = nil handler on all systems
+  {$if defined(OSANDROID) and not defined(FPC)}
+  pid := fpvfork; // bionic fork() runs pthread_atfork() handlers - see fpvfork
+  {$else}
   pid := RunFork;
+  {$ifend}
   if pid = 0 then
   begin
     // we are in the child process: only low-level fork/vfork-safe syscalls
-    // until execve(), sending errno to the parent on any failure
+    // until execve(), sending errno to the parent on any failure - and no
+    // write to the parent variables, which are shared after vfork()
+    childrep := rep[1];
     if (fpsigprocmask(SIG_SETMASK, @nomask, nil) = 0) and // as RTL fpSystem
        (fpsigaction(SIGPIPE, @dfl, nil) = 0) and // as set by SigPipeIntercept
        (fpsetsid >= 0) and // new session/group, so the group can be signaled
@@ -5930,14 +6199,14 @@ begin
         ((fpdup2(rep[1], 3) >= 0) and
          (fpfcntl(3, F_SETFD, FCNTL_CLOEXEC) >= 0))) then
     begin
-      rep[1] := 3;
+      childrep := 3;
       CloseDescriptorsFrom(4, maxfd); // don't leak any descriptor of this process
       if (wdir = '') or
          (FpChdir(pointer(wdir)) = 0) then
         FpExecve(a[0], @a, envpp);
     end;
     e := fpgeterrno;
-    fpwrite(rep[1], @e, SizeOf(e));
+    fpwrite(childrep, @e, SizeOf(e));
     FpExit(127);
   end;
   // in the parent process: close the descriptors of the child
@@ -6053,7 +6322,7 @@ begin
       if r <> 0 then
       begin
         if r > 0 then
-          include(fInternalFlags, fZombie); // direct set within fSafe.Lock
+          SetFlag(fZombie);
         fState := epsExited; // r < 0 e.g. ECHILD if SIGCHLD = SIG_IGN
       end;
     end
@@ -6100,16 +6369,16 @@ end;
 
 function TExternalProcess.DoPump(timeoutms: integer): integer;
 var
-  p: array[0 .. 2] of TPollFD;
+  p: array[0 .. 3] of TPollFD;
   n, i: PtrInt;
   r: ssize_t;
   fd: cint;
   buf: TBuffer64K;
 
-  procedure Add(h: cint);
+  procedure Add(h: cint; events: integer = POLLIN or POLLPRI);
   begin
     p[n].fd := h;
-    p[n].events := POLLIN or POLLPRI;
+    p[n].events := events;
     p[n].revents := 0;
     inc(n);
   end;
@@ -6127,6 +6396,8 @@ begin
   end;
   if fWakeUpRead >= 0 then
     Add(fWakeUpRead);
+  if fStdinPosition <> 0 then
+    Add(fStdin, POLLOUT);
   result := 0;
   if FpPoll(@p, n, timeoutms) <= 0 then
     exit; // timeout or EINTR
@@ -6134,7 +6405,9 @@ begin
     if p[i].revents <> 0 then
     begin
       fd := p[i].fd;
-      if fd = fWakeUpRead then
+      if (fStdinPosition <> 0) and (fd = fStdin) then
+        PumpStdin
+      else if fd = fWakeUpRead then
         fpread(fd, @buf, 16) // from DoWakeUp: the caller checks fTerminated
       else
       begin
@@ -6158,10 +6431,20 @@ begin
   if (fStdout < 0) and
      (fStderr < 0) then
   begin
+    if fStdinPosition <> 0 then
+      EndStdinContent;
     SetFlag(fOutputEof);
     if result = 0 then
       result := -1;
   end;
+end;
+
+function TExternalProcess.DoWriteSome(p: pointer; len: integer): integer;
+begin
+  result := fpwrite(fStdin, p, len);
+  if (result < 0) and
+     (fpgeterrno in [ESysEAGAIN, ESysEINTR]) then
+    result := 0;
 end;
 
 function TExternalProcess.DoWrite(p: pointer; len: PtrInt): boolean;
@@ -6642,6 +6925,9 @@ function libc_memmove(dst, src: pointer; n: SizeInt): pointer;
 function libc_memset(dst: pointer; c: integer; n: SizeInt): pointer;
   cdecl external clib name 'memset';
 
+function libc_memchr(s: pointer; c: integer; n: SizeInt): pointer;
+  cdecl external clib name 'memchr';
+
 function StrLenLibc(s: PAnsiChar): SizeInt;
 begin
   if s = nil then
@@ -6662,6 +6948,19 @@ begin
   if (@dest <> nil) and
      (count > 0) then
     libc_memset(@dest, value, count);
+end;
+
+function ByteScanIndexLibC(P: PByteArray; Count: PtrInt; Value: byte): PtrInt;
+var
+  found: PByte;
+begin
+  result := -1;
+  if (P = nil) or
+     (Count <= 0) then
+    exit;
+  found := libc_memchr(P, Value, Count);
+  if found <> nil then
+    result := PAnsiChar(found) - PAnsiChar(P);
 end;
 
 {$endif CPUARM3264}
@@ -6726,6 +7025,7 @@ begin
   StrLen := @StrLenLibc; // libc version is faster than plain pascal or RTL code
   MoveFast := @MoveFastLibC;
   FillCharFast := @FillCharLibC;
+  ByteScanIndex := @ByteScanIndexLibC; // FPC RTL IndexByte() is a byte loop
   {$ifdef ARMV8STATIC}
   if ahcCrc32 in CpuFeatures then
     try

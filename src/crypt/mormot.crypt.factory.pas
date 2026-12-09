@@ -284,6 +284,10 @@ type
   /// the algorithms supported by a ICryptPublicKey/ICryptPrivateKey
   // - does not match TCryptAsymAlgo because ckaRsa/ckaRsaPss do not define the
   // hash algorithm needed, so dedicated caaRSxxx/caaPSxxx items are needed
+  // - ckaMlKem512, ckaMlKem768 and ckaMlKem1024 are the FIPS 203 ML-KEM
+  // post-quantum key encapsulation of OpenSSL 3.5+ (128, 192 and 256-bit of
+  // security): they can not sign, so have no TCryptAsymAlgo, and only support
+  // ICryptPublicKey.Encapsulate and ICryptPrivateKey.Decapsulate
   TCryptKeyAlgo = (
     ckaNone,
     ckaRsa,
@@ -292,7 +296,13 @@ type
     ckaEcc384,
     ckaEcc512,
     ckaEcc256k,
-    ckaEdDSA);
+    ckaEdDSA,
+    ckaMlDsa44,
+    ckaMlDsa65,
+    ckaMlDsa87,
+    ckaMlKem512,
+    ckaMlKem768,
+    ckaMlKem1024);
 
   /// asymmetric public-key cryptography parent class, as returned by Asym()
   TCryptAsym = class(TCryptAlgo)
@@ -345,10 +355,12 @@ type
   // - caaPS256, caaPS384 and caaPS512 match OpenSSL EVP_PKEY_RSA_PSS with
   // SHA-256, SHA-384 and SHA-512 digest method
   // - caaEdDSA match OpenSSL EVP_PKEY_ED25519 curve
+  // - caaMlDsa44, caaMlDsa65 and caaMlDsa87 match the FIPS 204 ML-DSA
+  // post-quantum signatures of OpenSSL 3.5+ (128, 192 and 256-bit of security)
   // - mormot.crypt.ecc unit implements caaES256 with native pascal
   // - mormot.crypt.rsa unit implements all caaRS256 .. caaPS512 algorithms
   // - mormot.crypt.openssl unit implements all those algorithms
-  // - our RSA wrappers generate with RSA_DEFAULT_GENERATION_BITS = 2048-bit,
+  // - our RSA wrappers generate with RSA_DEFAULT_GENERATION_BITS = 3072/2048,
   // but our units can read and manage any other size of existing certificates
   // generated e.g. by OpenSSL or our mormot.crypt.rsa unit
   TCryptAsymAlgo = (
@@ -362,7 +374,10 @@ type
     caaPS256,
     caaPS384,
     caaPS512,
-    caaEdDSA);
+    caaEdDSA,
+    caaMlDsa44,
+    caaMlDsa65,
+    caaMlDsa87);
 
   /// set of supported asymmetric algorithms
   TCryptAsymAlgos = set of TCryptAsymAlgo;
@@ -391,6 +406,12 @@ type
     /// use EciesSeal or RSA sealing, i.e. encryption with this public key
     function Seal(const Message: RawByteString;
       const Cipher: RawUtf8): RawByteString;
+    /// generate a new shared secret and its encapsulation for this public key
+    // - only for a Key Encapsulation Mechanism, e.g. ckaMlKem768
+    // - Cipher is to be sent to the owner of the associated private key
+    // - Secret should not be used directly as key, but through a KDF
+    // - returns false if this key or its provider does not support it
+    function Encapsulate(out Cipher, Secret: RawByteString): boolean;
     /// the high-level asymmetric algorithm used for this public key
     function KeyAlgo: TCryptKeyAlgo;
     /// direct access to the class instance implementing this interface
@@ -409,7 +430,13 @@ type
     /// create a new private / public key pair
     // - this instance should be void, i.e. just created with no prior Load
     // - returns the associated public key binary in X.509 SubjectPublicKey format
-    function Generate(Algorithm: TCryptAsymAlgo): RawByteString;
+    function Generate(Algorithm: TCryptAsymAlgo): RawByteString; overload;
+    /// create a new private / public key pair from its key algorithm
+    // - to be used e.g. for ckaMlKem768, which has no TCryptAsymAlgo
+    // - this instance should be void, i.e. just created with no prior Load
+    // - returns the associated public key binary in X.509 SubjectPublicKey
+    // format, which is the raw FIPS 203 encapsulation key for ML-KEM
+    function Generate(Algorithm: TCryptKeyAlgo): RawByteString; overload;
     /// return the private key as raw binary
     // - follow PKCS#8 PrivateKeyInfo encoding for RSA and prime256v1
     function ToDer: RawByteString;
@@ -431,6 +458,15 @@ type
     /// compute the shared-secret with another public key
     // - by design, ECDHE is only available for ECC
     function SharedSecret(const PeerKey: ICryptPublicKey): RawByteString;
+    /// retrieve the shared secret of an encapsulation with this private key
+    // - only for a Key Encapsulation Mechanism, e.g. ckaMlKem768
+    // - returns false e.g. if Cipher has not the expected length, or if this
+    // key or its provider does not support it
+    // - a tampered Cipher of the expected length is not detected by ML-KEM,
+    // but returns true with an unrelated Secret: both parties should confirm
+    // that they share the same key before using it
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean;
     /// the high-level asymmetric algorithm used for this private key
     function KeyAlgo: TCryptKeyAlgo;
     /// direct access to the class instance implementing this interface
@@ -464,6 +500,7 @@ type
     function GetParams(out x, y: RawByteString): boolean; virtual; abstract;
     function Seal(const Message: RawByteString;
       const Cipher: RawUtf8): RawByteString; virtual; abstract;
+    function Encapsulate(out Cipher, Secret: RawByteString): boolean; virtual;
   end;
 
   /// abstract public key metaclass, as stored by the CryptPublicKey[] factory
@@ -482,7 +519,10 @@ type
     // ICryptPrivateKey methods
     function Load(Algorithm: TCryptKeyAlgo; const AssociatedKey: ICryptPublicKey;
       const PrivateKeySaved: RawByteString; const Password: SpiUtf8): boolean; virtual;
-    function Generate(Algorithm: TCryptAsymAlgo): RawByteString; virtual; abstract;
+    function Generate(Algorithm: TCryptAsymAlgo): RawByteString;
+      overload; virtual; abstract;
+    function Generate(Algorithm: TCryptKeyAlgo): RawByteString;
+      overload; virtual;
     function ToDer: RawByteString; virtual; abstract;
     function ToSubjectPublicKey: RawByteString; virtual; abstract;
     function Save(AsPem: boolean; const Password: SpiUtf8): RawByteString; virtual;
@@ -494,6 +534,8 @@ type
       const Cipher: RawUtf8): RawByteString; virtual; abstract;
     function SharedSecret(
       const PeerKey: ICryptPublicKey): RawByteString; virtual;
+    function Decapsulate(const Cipher: RawByteString;
+      out Secret: RawByteString): boolean; virtual;
   end;
 
   /// abstract public key metaclass class, as stored by the CryptPrivateKey factory
@@ -671,15 +713,19 @@ type
     ccmIssuedBy);
 
 const
-  /// our units generate RSA keypairs with 2048-bit by default
-  // - anything lower than 2048-bit is unsafe and should not be used
-  // - 2048-bit is today's norm, creating 112-bit of security
-  // - 3072-bit is supposed to be supported up to 2030, with 128-bit of security
+  /// our units generate RSA keypairs with 3072-bit by default
+  // - 2048-bit provides 112-bit of security on slow pure pascal targets
+  // - 3072-bit provides 128-bit of security and is the new default when we
+  // supply some faster asm low-level routines (Intel and FPC aarch64)
   // - 4096-bit has no security advantage, just slower process
-  // - 7680-bit or 8192-bit are highly impractical (e.g. generation can be more
-  // than 30 secs) and offers only 192-bit of security
+  // - 7680-bit or 8192-bit are highly impractical (e.g. generation can be
+  // within minutes) and offers only 192-bit of security
   // - see also OpenSslDefaultRsaBits() and RSA_INTERNAL_DEFAULT_GENERATION_BITS
+  {$ifdef ASMINTELARM64}
+  RSA_DEFAULT_GENERATION_BITS = 3072;
+  {$else}
   RSA_DEFAULT_GENERATION_BITS = 2048;
+  {$endif ASMINTELARM64}
 
   /// the JWT algorithm names according to our known asymmetric algorithms
   // - as implemented e.g. by mormot.crypt.jwt
@@ -694,7 +740,10 @@ const
     'PS256',      // caaPS256
     'PS384',      // caaPS384
     'PS512',      // caaPS512
-    'EdDSA');     // caaEdDSA
+    'EdDSA',      // caaEdDSA
+    'ML-DSA-44',  // caaMlDsa44
+    'ML-DSA-65',  // caaMlDsa65
+    'ML-DSA-87'); // caaMlDsa87
 
   /// the JWS ECC curve names according to our known asymmetric algorithms
   // - see https://www.iana.org/assignments/jose/jose.xhtml#web-key-elliptic-curve
@@ -709,7 +758,10 @@ const
     '',          // caaPS256
     '',          // caaPS384
     '',          // caaPS512
-    'Ed25519');  // caaEdDSA
+    'Ed25519',   // caaEdDSA
+    '',          // caaMlDsa44
+    '',          // caaMlDsa65
+    '');         // caaMlDsa87
 
   /// the THashAlgo according to our known asymmetric algorithms
   CAA_HF: array[TCryptAsymAlgo] of THashAlgo = (
@@ -723,7 +775,10 @@ const
     hfSHA256,     // caaPS256
     hfSHA384,     // caaPS384
     hfSHA512,     // caaPS512
-    hfSHA512);    // caaEdDSA - SHA-512 is included in the algorithm
+    hfSHA512,     // caaEdDSA - SHA-512 is included in the algorithm
+    hfShake256,   // caaMlDsa44 - SHAKE-256 is included in the algorithm
+    hfShake256,   // caaMlDsa65
+    hfShake256);  // caaMlDsa87
 
   /// the TCryptKeyAlgo according to our known asymmetric algorithms
   CAA_CKA: array[TCryptAsymAlgo] of TCryptKeyAlgo = (
@@ -737,7 +792,10 @@ const
     ckaRsaPss,    // caaPS256
     ckaRsaPss,    // caaPS384
     ckaRsaPss,    // caaPS512
-    ckaEdDSA);    // caaEdDSA
+    ckaEdDSA,     // caaEdDSA
+    ckaMlDsa44,   // caaMlDsa44
+    ckaMlDsa65,   // caaMlDsa65
+    ckaMlDsa87);  // caaMlDsa87
 
   /// the known asymmetric algorithms which implement ECC cryptography
   CAA_ECC = [caaES256, caaES384, caaES512, caaES256K, caaEdDSA];
@@ -748,14 +806,67 @@ const
   /// the known asymmetric algorithms which implement RSA-PSS cryptography
   CAA_PSS = [caaPS256 .. caaPS512];
 
+  /// the known asymmetric algorithms which implement ML-DSA cryptography
+  CAA_MLDSA = [caaMlDsa44 .. caaMlDsa87];
+
+  /// the known asymmetric algorithms which sign the message itself, not its hash
+  // - CAA_HF[] is part of the algorithm, so the default TCryptPublicKey.Verify
+  // and TCryptPrivateKey.Sign won't call VerifyDigest/SignDigest for them
+  CAA_PURESIGNATURE = CAA_MLDSA + [caaEdDSA];
+
   /// the known asymmetric algorithms which expects no ASN1_SEQ in JWT/JWS
-  CAA_RAWSIGNATURE = CAA_RSA + [caaEdDSA];
+  CAA_RAWSIGNATURE = CAA_RSA + CAA_PURESIGNATURE;
+
+  /// the security strength in bits of each FIPS 204 ML-DSA parameter set
+  MLDSA_SECURITY: array[caaMlDsa44 .. caaMlDsa87] of word = (
+    128, 192, 256);
+
+  /// the size in bytes of each FIPS 204 ML-DSA raw public key
+  // - i.e. of the X.509 subjectPublicKey content, not of its DER/PEM container
+  MLDSA_PUBSIZE: array[caaMlDsa44 .. caaMlDsa87] of word = (
+    1312, 1952, 2592);
+
+  /// the size in bytes of each FIPS 204 ML-DSA signature
+  MLDSA_SIGSIZE: array[caaMlDsa44 .. caaMlDsa87] of word = (
+    2420, 3309, 4627);
+
+  /// the size in bytes of each FIPS 204 ML-DSA raw expanded private key
+  // - i.e. of the PKCS#8 expandedKey content, not of its DER/PEM container
+  MLDSA_PRIVSIZE: array[caaMlDsa44 .. caaMlDsa87] of word = (
+    2560, 4032, 4896);
+
+  /// the size in bytes of the FIPS 204 ML-DSA private seed
+  MLDSA_SEEDSIZE = 32;
 
   /// the known key algorithms which implement ECC cryptography
   CKA_ECC = [ckaEcc256, ckaEcc384, ckaEcc512, ckaEcc256k, ckaEdDSA];
 
   /// the known key algorithms which implement RSA cryptography
   CKA_RSA = [ckaRsa, ckaRsaPss];
+
+  /// the known key algorithms which implement ML-DSA cryptography
+  CKA_MLDSA = [ckaMlDsa44 .. ckaMlDsa87];
+
+  /// the known key algorithms which implement ML-KEM key encapsulation
+  CKA_MLKEM = [ckaMlKem512 .. ckaMlKem1024];
+
+  /// the size in bytes of each FIPS 203 ML-KEM raw public (encapsulation) key
+  MLKEM_PUBSIZE: array[ckaMlKem512 .. ckaMlKem1024] of word = (
+    800, 1184, 1568);
+
+  /// the size in bytes of each FIPS 203 ML-KEM raw private (decapsulation) key
+  MLKEM_PRIVSIZE: array[ckaMlKem512 .. ckaMlKem1024] of word = (
+    1632, 2400, 3168);
+
+  /// the size in bytes of each FIPS 203 ML-KEM encapsulation
+  MLKEM_CIPHERSIZE: array[ckaMlKem512 .. ckaMlKem1024] of word = (
+    768, 1088, 1568);
+
+  /// the size in bytes of the FIPS 203 ML-KEM private seed (d || z)
+  MLKEM_SEEDSIZE = 64;
+
+  /// the size in bytes of the FIPS 203 ML-KEM shared secret
+  MLKEM_SECRETSIZE = 32;
 
   /// such a Certificate could be used for anything
   CU_ALL = [low(TCryptCertUsage) .. high(TCryptCertUsage)];
@@ -1783,6 +1894,8 @@ function Decrypt(const name, hash, secret, salt: RawUtf8; rounds: integer): ICry
 // which are synonymous of our secp256r1 ECDSA and ECDHE pascal code
 // - mormot.crypt.openssl.pas will define 'es256' .. 'EdDSA' including
 // 'rs256' for the well known 2048-bit RSA + SHA256 digital signature
+// - with OpenSSL 3.5+, it will also define the 'ML-DSA-44', 'ML-DSA-65' and
+// 'ML-DSA-87' post-quantum digital signatures of FIPS 204
 // - the shared TCryptAsym of this algorithm is returned: caller should NOT free it
 function Asym(const name: RawUtf8): TCryptAsym;
 
@@ -1792,6 +1905,8 @@ function Asym(const name: RawUtf8): TCryptAsym;
 // limited Usage and Subjects support
 // - mormot.crypt.openssl.pas will define 'x509-es256' .. 'x509-eddsa' including
 // 'x509-rs256' for the well established 2048-bit RSA + SHA256 certificates
+// - with OpenSSL 3.5+, it will also define the 'x509-ml-dsa-44', 'x509-ml-dsa-65'
+// and 'x509-ml-dsa-87' post-quantum certificates
 // - the shared TCryptCertAlgo of this algorithm is returned: caller should
 // NOT free it
 function CertAlgo(const name: RawUtf8): TCryptCertAlgo;
@@ -1921,7 +2036,13 @@ const
     '1.3.132.0.34',           // ckaEcc384  (with ASN1_OID_X962_PUBLICKEY)
     '1.3.132.0.35',           // ckaEcc512  (with ASN1_OID_X962_PUBLICKEY)
     '1.3.132.0.10',           // ckaEcc256k (with ASN1_OID_X962_PUBLICKEY)
-    '1.3.101.112');           // ckaEdDSA
+    '1.3.101.112',            // ckaEdDSA
+    '2.16.840.1.101.3.4.3.17',  // ckaMlDsa44
+    '2.16.840.1.101.3.4.3.18',  // ckaMlDsa65
+    '2.16.840.1.101.3.4.3.19',  // ckaMlDsa87
+    '2.16.840.1.101.3.4.4.1',   // ckaMlKem512
+    '2.16.840.1.101.3.4.4.2',   // ckaMlKem768
+    '2.16.840.1.101.3.4.4.3');  // ckaMlKem1024
 
 /// cipher a PrivateKeyInfo DER binary into standard PKCS#8 encryptedPrivateKeyInfo
 function PrivateKeyToPkcs8(Algorithm: TCryptKeyAlgo;
@@ -1930,6 +2051,7 @@ function PrivateKeyToPkcs8(Algorithm: TCryptKeyAlgo;
 /// compute the number of security bits of a digital signature
 // - RSA security depends on the signature size, not the hash size
 // - ECC security size is half of its X,Y coordinates storage size
+// - ML-DSA security is MLDSA_SECURITY[] for a signature of MLDSA_SIGSIZE[]
 // - e.g. 112 for RSA-2048, 128 for ECC-256
 function GetSignatureSecurityBits(a: TCryptAsymAlgo; len: integer): integer;
 
@@ -1945,6 +2067,7 @@ function GetSignatureSecurityRaw(algo: TCryptAsymAlgo;
 // - incoming comes e.g. from base-64 decoded JSON Web Token/Signature (JWT/JWS)
 // - output is compatible e.g. with ICryptCert.Verify or ICryptPublicKey.Verify
 // - ECC are encoded from their raw x/y coordinates concatenation into ASN1_SEQ
+// - returns an empty string if the raw ECC signature length is invalid
 function SetSignatureSecurityRaw(algo: TCryptAsymAlgo;
   const rawsignature: RawUtf8): RawByteString;
 
@@ -1962,12 +2085,15 @@ function EccPrivKeyToSeq(cka: TCryptKeyAlgo; const rawecc: RawByteString): RawBy
 // - e.g. as generated by OpenSSL
 // - is also able to decode RFC 5915 Elliptic Curve key pair alternate format,
 // and its optional public key field
+// - for ML-DSA and ML-KEM, returns the private key CHOICE to be decoded, i.e.
+// the [0] seed, the OCTSTR expanded key, or a SEQ of both
 function SeqToEccPrivKey(cka: TCryptKeyAlgo; const seq: RawByteString;
   rfcpub: PRawByteString = nil): RawByteString;
 
 /// raw function to decode a specific PKCS#8 PublicKeyInfo into its raw binary
 // - e.g. as generated by OpenSSL or X509PubKeyToDer()
-// - behaves like X509PubKeyFromDer() but checking for one expected ECC algorithm
+// - behaves like X509PubKeyFromDer() but checking for one expected ECC, EdDSA,
+// ML-DSA or ML-KEM algorithm
 function SeqToEccPubKey(cka: TCryptKeyAlgo; const seq: RawByteString): RawByteString;
 
 /// compute the public key ASN.1 from a raw binary as stored in X.509 certificate
@@ -3022,7 +3148,13 @@ const
     'syne384',    // ckaEcc384
     'syne512',    // ckaEcc512
     'synecck',    // ckaEcc256k
-    'syneddsa');  // ckaEdDSA
+    'syneddsa',   // ckaEdDSA
+    'synmld44',   // ckaMlDsa44
+    'synmld65',   // ckaMlDsa65
+    'synmld87',   // ckaMlDsa87
+    'synmlk512',  // ckaMlKem512
+    'synmlk768',  // ckaMlKem768
+    'synmlk1024'); // ckaMlKem1024
 
   /// per algorithm PrivateKeyEncrypt/PrivateKeyDecrypt AF-32 rounds
   // - ckaRsa/ckaRsaPss share the same public/private key files by definition
@@ -3035,7 +3167,13 @@ const
     23,    // ckaEcc384
     15,    // ckaEcc512
     31,    // ckaEcc256k
-    31);   // ckaEdDSA
+    31,    // ckaEdDSA
+    31,    // ckaMlDsa44
+    31,    // ckaMlDsa65
+    31,    // ckaMlDsa87
+    31,    // ckaMlKem512
+    31,    // ckaMlKem768
+    31);   // ckaMlKem1024
 
 { TCryptAbstractKey }
 
@@ -3065,6 +3203,9 @@ var
   dig: THash512Rec;
   diglen: PtrInt;
 begin
+  result := false;
+  if Algorithm in CAA_PURESIGNATURE then
+    exit; // the message itself is to be verified by an overriden method
   diglen := hasher.Full(CAA_HF[Algorithm], Data, DataLen, dig);
   result := (diglen <> 0) and
             VerifyDigest(Sig, dig, SigLen, diglen, CAA_HF[Algorithm]);
@@ -3077,8 +3218,26 @@ begin
     pointer(Data), pointer(Sig), length(Data), length(Sig));
 end;
 
+function TCryptPublicKey.Encapsulate(out Cipher, Secret: RawByteString): boolean;
+begin
+  result := false; // unsupported by this algorithm or this provider
+end;
+
 
 { TCryptPrivateKey }
+
+function TCryptPrivateKey.Generate(Algorithm: TCryptKeyAlgo): RawByteString;
+var
+  caa: TCryptAsymAlgo;
+begin
+  for caa := low(caa) to high(caa) do
+    if CAA_CKA[caa] = Algorithm then
+    begin
+      result := Generate(caa); // e.g. caaRS256 for ckaRsa
+      exit;
+    end;
+  FastAssignNew(result); // e.g. ML-KEM is unsupported by this provider
+end;
 
 function TCryptPrivateKey.Save(AsPem: boolean;
   const Password: SpiUtf8): RawByteString;
@@ -3100,6 +3259,8 @@ begin
       if AsPem then
         if fKeyAlgo in CKA_RSA then
           k := pemRsaPrivateKey
+        else if fKeyAlgo in CKA_MLDSA + CKA_MLKEM then
+          k := pemPrivateKey // those have no other label than PKCS#8
         else
           k := pemEcPrivateKey
       else
@@ -3204,6 +3365,9 @@ var
   dig: THash512Rec;
   diglen: PtrInt;
 begin
+  FastAssignNew(result);
+  if Algorithm in CAA_PURESIGNATURE then
+    exit; // the message itself is to be signed by an overriden method
   diglen := hasher.Full(CAA_HF[Algorithm], Data, DataLen, dig);
   result := SignDigest(dig, diglen, Algorithm);
 end;
@@ -3218,6 +3382,12 @@ function TCryptPrivateKey.SharedSecret(
   const PeerKey: ICryptPublicKey): RawByteString;
 begin
   FastAssignNew(result); // unsupported by this algorithm (only ECC by now)
+end;
+
+function TCryptPrivateKey.Decapsulate(const Cipher: RawByteString;
+  out Secret: RawByteString): boolean;
+begin
+  result := false; // unsupported by this algorithm or this provider
 end;
 
 
@@ -4491,7 +4661,7 @@ begin
   FastAssignNew(result);
   if (x = '') or
      (y = '') or
-     (algo in [caaEdDSA]) then // EDSA not yet supported (single "x" parameter)
+     (algo in CAA_MLDSA + [caaEdDSA]) then // not yet supported (single parameter)
     exit;
   bx := BinToBase64uri(x);
   by := BinToBase64uri(y);
@@ -4742,10 +4912,20 @@ const
     0,   // caaPS256
     0,   // caaPS384
     0,   // caaPS512
-    32); // caaEdDSA
+    32,  // caaEdDSA
+    0,   // caaMlDsa44
+    0,   // caaMlDsa65
+    0);  // caaMlDsa87
+
 function GetSignatureSecurityBits(a: TCryptAsymAlgo; len: integer): integer;
 begin
   result := 0;
+  if a in CAA_MLDSA then
+  begin
+    if len = MLDSA_SIGSIZE[a] then
+      result := MLDSA_SECURITY[a]; // of the parameter set, with a fixed size
+    exit;
+  end;
   len := len shl 3; // into bits
   if len < 128 then
     exit;
@@ -4774,7 +4954,8 @@ function GetSignatureSecurityRaw(algo: TCryptAsymAlgo;
 var
   derlen: cardinal;
   der: PByteArray;
-  eccbytes, len: PtrUInt;
+  eccbytes, len, hdr: PtrUInt;
+  derend: PAnsiChar;
   buf: array[0..131] of AnsiChar;
 begin
   if algo in CAA_RAWSIGNATURE then
@@ -4791,22 +4972,21 @@ begin
      (der[1] > derlen - 2) then
     exit;
   eccbytes := CAA_SIZE[algo];
-  if der[1] and $80 <> 0 then
+  hdr := 2;
+  len := der[1];
+  if len and $80 <> 0 then
   begin
-    if (der[1] and $7f) <> 1 then // 2-byte length (e.g. ES512)
+    if len <> $81 then // 2-byte length (e.g. ES512)
       exit;
-    len := der[2]; // length in 2nd byte
-    if DerParse(DerParse(@der[3], @buf[0], eccbytes),
-        @buf[eccbytes], eccbytes) <> PAnsiChar(@der[len + 3]) then
-      exit;
-  end
-  else
-  begin
-    len := der[1]; // 1-byte length
-    if DerParse(DerParse(@der[2], @buf[0], eccbytes),
-        @buf[eccbytes], eccbytes) <> PAnsiChar(@der[len + 2]) then
-      exit;
+    len := der[2];
+    hdr := 3;
   end;
+  if len > derlen - hdr then
+    exit;
+  derend := @der[len + hdr];
+  if DerParse(DerParse(@der[hdr], @buf[0], eccbytes, derend),
+      @buf[eccbytes], eccbytes, derend) <> derend then
+    exit;
   result := BinToBase64uri(@buf[0], eccbytes * 2);
 end;
 
@@ -4824,7 +5004,9 @@ begin
     result := Asn(ASN1_SEQ, [
       AsnEncInt(@PByteArray(result)[0], eccbytes),
       AsnEncInt(@PByteArray(result)[eccbytes], eccbytes)
-      ]);
+      ])
+  else
+    result := ''; // JWS requires raw ECC signatures of exactly eccbytes * 2
 end;
 
 function OidToCka(const oid, oid2: RawUtf8): TCryptKeyAlgo;
@@ -4843,7 +5025,12 @@ begin
   else if oid = CKA_OID[ckaEdDSA] then
     result := ckaEdDSA
   else
+  begin
+    for result := ckaMlDsa44 to ckaMlKem1024 do
+      if oid = CKA_OID[result] then
+        exit;
     result := ckaNone;
+  end;
 end;
 
 function CkaToSeq(cka: TCryptKeyAlgo): RawByteString;
@@ -4855,7 +5042,8 @@ begin
                   ASN1_NULL_VALUE // optional
                 ]);
     ckaRsaPss,
-    ckaEdDSA:
+    ckaEdDSA,
+    ckaMlDsa44 .. ckaMlKem1024:
       result := Asn(ASN1_SEQ, [
                   AsnOid(pointer(CKA_OID[cka]))
                 ]);
@@ -4888,6 +5076,43 @@ begin
   FillZero(oct);
 end;
 
+// the PQC key formats have an exact AlgorithmIdentifier and no extra fields
+function PqcKeyFromDer(cka: TCryptKeyAlgo; const seq: RawByteString;
+  privatekey: boolean): RawByteString;
+var
+  inp, outer, alg, key: TAsnBuffer;
+  oid: RawByteString;
+begin
+  FastAssignNew(result);
+  inp.Data := pointer(seq);
+  inp.Len := length(seq);
+  if (AsnNextDer(inp, outer) <> ASN1_SEQ) or
+     (inp.Len <> 0) then
+    exit;
+  if privatekey and
+     ((AsnNextDer(outer, key) <> ASN1_INT) or
+      (key.Len <> 1) or
+      (PByte(key.Data)^ <> 0)) then // PKCS#8 version 0
+    exit;
+  if AsnNextDer(outer, alg) <> ASN1_SEQ then
+    exit;
+  oid := AsnOid(pointer(CKA_OID[cka]));
+  if (alg.Len <> length(oid)) or
+     not CompareMem(alg.Data, pointer(oid), alg.Len) then
+    exit; // exactly the OID TLV, with no parameters
+  if privatekey then
+  begin
+    if AsnNextDer(outer, key) <> ASN1_OCTSTR then
+      exit;
+  end
+  else if (AsnNextDer(outer, key) <> ASN1_BITSTR) or
+          (key.Len = 0) or
+          (PAnsiChar(key.Data)[-1] <> #0) then
+    exit; // the raw public key is octet-aligned
+  if outer.Len = 0 then // no attributes nor trailing fields
+    FastSetRawByteString(result, key.Data, key.Len);
+end;
+
 function SeqToEccPrivKey(cka: TCryptKeyAlgo; const seq: RawByteString;
   rfcpub: PRawByteString): RawByteString;
 var
@@ -4898,6 +5123,11 @@ begin
   FastAssignNew(result);
   if rfcpub <> nil then
     rfcpub^ := '';
+  if cka in CKA_MLDSA + CKA_MLKEM then
+  begin
+    result := PqcKeyFromDer(cka, seq, {privatekey=}true);
+    exit;
+  end;
   // initial sequence decoding
   pos := 1;
   if AsnNext(pos, seq) <> ASN1_SEQ then
@@ -4955,7 +5185,12 @@ var
   pos: integer;
 begin
   FastAssignNew(result);
-  // PKCS#8 sequence decoding
+  if cka in CKA_MLDSA + CKA_MLKEM then
+  begin
+    result := PqcKeyFromDer(cka, seq, {privatekey=}false);
+    exit;
+  end;
+  // SubjectPublicKeyInfo sequence decoding
   pos := 1;
   if (AsnNext(pos, seq) <> ASN1_SEQ) or
      (AsnNext(pos, seq) <> ASN1_SEQ) or // algorithm
@@ -4968,7 +5203,7 @@ begin
          (AsnNext(pos, seq, @oid) <> ASN1_OBJID) then
         exit;
     ckaEdDSA:
-      ;
+      ; // a single OID with no parameter
   else
     exit; // this function is dedicated to ECC: use X509PubKeyFromDer() instead
   end;

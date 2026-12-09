@@ -243,7 +243,7 @@ begin
   Check(resolved = jfXml);
   Check(JopFormatFromFileName('nested/document.XML', resolved));
   Check(resolved = jfXml);
-  CheckEqual(JOP_FORMAT_EXTENSIONS[jfXml], '.xml');
+  Check(JOP_FORMAT_EXTENSIONS[jfXml] = '.xml', JOP_FORMAT_EXTENSIONS[jfXml]);
   Check(JopFormatFromName('JsOn5', resolved));
   Check(resolved = jfJson5);
   Check(JopFormatFromName('yml', resolved));
@@ -357,6 +357,14 @@ begin
   Reject('{a:[1,2}', o, jeInvalidJson);
   Reject('{a:1', o, jeInvalidJson);
   Reject('[1,2', o, jeInvalidJson);
+  Reject('hello', o, jeInvalidJson); // stand-alone unquoted value
+  Reject('{a:hello', o, jeInvalidJson);
+  Reject('[hello', o, jeInvalidJson);
+  Reject('$$'#10 +
+    'name = O''Reilly'#10 +
+    'obj = {text:''$(name)''}'#10 +
+    '$$'#10 +
+    '{$(obj)}', o, jePreprocess);
   // The default path follows the relaxed native reformatter, including
   // duplicate names. Structural validation is a separate, explicit option.
   Expect('{a:1,a:2}', '{"a":1,"a":2}', o);
@@ -385,6 +393,7 @@ begin
   CheckEqual(restored, NUMERIC_STRINGS, 'numeric strings retain their types');
   o := JopOptions(jfHjson, jfJson, [jofCompact]);
   Expect('answer: 42'#10'name: hello'#10, '{"answer":42,"name":"hello"}', o);
+  Expect('answer: 42'#10'name: hello', '{"answer":42,"name":"hello"}', o);
   o.InputFormat := jfMorml;
   Expect('answer = 42'#10'name = hello'#10, '{"answer":42,"name":"hello"}', o);
   o := JopOptions(jfJsonC, jfJson, [jofCompact]);
@@ -565,7 +574,7 @@ begin
   output := 'old output';
   Check(TestJopProcess('<r><x></r>', o, output, @stats, @info) = jeInvalidXml);
   CheckEqual(output, '');
-  Check(Pos('line 1', info) > 0, 'native XML error context');
+  Check(PosEx('line 1', info) > 0, 'native XML error context');
   CheckEqual(stats.FilesFailed, 1);
   CheckEqual(stats.FilesSucceeded, 0);
   CheckEqual(stats.InputBytes, length('<r><x></r>'));
@@ -1084,7 +1093,7 @@ begin
     FastSetString(output, stream.Memory, stream.Size);
     CheckEqual(output, 'abcdef{"n":2}xxxxTAIL');
     // exercise writer flushing beyond the stack buffer, preserving every byte
-    source := RawUtf8(StringOfChar('x', 200000));
+    source := RawUtf8OfChar('x', 200000);
     o := JopOptions(jfText, jfText, [jofNoExpand]);
     stream.Clear;
     ok := (TestJopProcessToStream(source, stream, o, nil, @error) = jeSuccess);
