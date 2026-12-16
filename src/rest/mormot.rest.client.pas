@@ -595,6 +595,7 @@ type
     fLastErrorMessage: RawUtf8;
     fLastErrorException: ExceptClass;
     fSafe: IAutoLocker; // to make the Uri() method thread-safe
+    fReconnectThread: TSynBackgroundThreadProcess; // optional for WebSockets
     fRemoteLogClass: TSynLog;
     fRemoteLogThread: TObject; // private TRemoteLogThread
     fRemoteLogOwnedByFamily: boolean;
@@ -635,6 +636,9 @@ type
     /// overridden protected method shall force the connection to be closed,
     // - a next call to IsOpen method shall re-open the connection
     procedure InternalClose; virtual; abstract;
+    /// whether a failed InternalUri() may be automatically replayed
+    // - evaluated before InternalClose, while transport state is available
+    function CanRetryOnClientError(const Call: TRestUriParams): boolean; virtual;
   {$ifndef PUREMORMOT2}
     // backward compatibility redirections to the homonymous IRestOrmClient methods
     // see IRestOrmClient documentation for the proper use information
@@ -1319,7 +1323,7 @@ class function TRestClientAuthentication.ClientGetSessionKey(
 var
   resp, hdr, name: RawUtf8;
   values: array[0..high(AUTH_N)] of TValuePUtf8Char;
-  cookie, eq: PUtf8Char;
+  cookie, nameStart, eq: PUtf8Char;
   a: integer;
 begin
   if (Sender.CallBackGet('auth', aNameValueParameters, resp,
@@ -1371,19 +1375,21 @@ begin
     name := StringReplaceChars(Sender.fModel.Root, '/', '_'); // as SetOutCookie()
     cookie := pointer(hdr);
     repeat
-      cookie := FindNameValue(cookie, 'SET-COOKIE: ');
+      cookie := FindNameValue(cookie, 'SET-COOKIE:');
       if cookie = nil then
         exit; // no session cookie: use the default suaCRC32 algorithm
-      cookie := GotoNextNotSpace(cookie);
-      if IdemPChar(cookie, '__SECURE-') then
-        inc(cookie, 9); // e.g. if rsoCookieSecure is in Server.Options
-      eq := PosChar(cookie, '='); // bounded by #0, so never reads beyond hdr
+      cookie := GotoNextNotSpaceSameLine(cookie);
+      nameStart := cookie; // skip the prefix for matching, not for storage
+      if IdemPChar(nameStart, '__SECURE-') then
+        inc(nameStart, 9); // e.g. if rsoCookieSecure is in Server.Options
+      eq := PosChar(nameStart, '='); // bounded by #0, so never reads beyond hdr
       if (eq <> nil) and
-         IdemPropNameU(name, cookie, eq - cookie) then
+         IdemPropNameU(name, nameStart, eq - nameStart) then
       begin
-        GetNextItem(cookie, ';', Sender.fSession.IDHexa8); // 'root=value'
+        GetNextItem(cookie, ';', Sender.fSession.IDHexa8); // '[__Secure-]root=value'
         exit;
       end;
+      cookie := GotoNextLine(cookie);
     until false;
   end;
 end;
@@ -1458,7 +1464,14 @@ begin
       exit;
     // hash the password, with proper "Modular Crypt" support
     if values[1].Text <> nil then // this user got a mcf specific format
-      mcfhash := ModularCryptHash(values[1].ToUtf8, User.PasswordHashHexa);
+    begin
+      mcfhash := ModularCryptHashChallenge(values[1].ToUtf8, User.PasswordHashHexa);
+      if mcfhash = '' then
+      begin
+        User.PasswordHashHexa := '';
+        exit; // do not downgrade a rejected or unsupported MCF challenge
+      end;
+    end;
     if mcfhash <> '' then
       if values[1].Text^ = '$' then
         // no mutual auth - regular mORMot 1 hashing
@@ -2092,36 +2105,56 @@ begin
             fBackgroundThread.OnIdleBackgroundThreadActive;
 end;
 
+function TRestClientUri.CanRetryOnClientError(const Call: TRestUriParams): boolean;
+begin
+  result := true; // preserve legacy behavior for non-HTTP clients
+end;
+
 procedure TRestClientUri.OnBackgroundProcess(
   Sender: TSynBackgroundThreadEvent; ProcessOpaqueParam: pointer);
 var
   Call: ^TRestUriParams absolute ProcessOpaqueParam;
+  retry: boolean;
 begin
   if Call = nil then
     exit;
-  if Assigned(fOnBeforeCall) then
-    if not fOnBeforeCall(self, Call^) then
-      exit;
-  InternalUri(Call^);
-  if ((Sender = nil) or OnIdleBackgroundThreadActive) and
-     not (isDestroying in fInternalState) then
-  begin
-    if (Call^.OutStatus = HTTP_CLIENTERROR) and // was client-side exception
-       not (isClientError in fInternalState) then
+  if fReconnectThread <> nil then
+    // serialize the entire close/retry sequence with background reconnection
+    fSafe.Enter;
+  try
+    if Assigned(fOnBeforeCall) then
+      if not fOnBeforeCall(self, Call^) then
+        exit;
+    InternalUri(Call^);
+    if ((Sender = nil) or OnIdleBackgroundThreadActive) and
+       not (isDestroying in fInternalState) then
     begin
-      InternalLog('OnBackgroundProcess: recreate connection', sllDebug);
-      InternalClose;
-      Include(fInternalState, isClientError);
-      if (Sender = nil) or
-         OnIdleBackgroundThreadActive then
-        InternalUri(Call^); // try request again
+      if (Call^.OutStatus = HTTP_CLIENTERROR) and // was client-side exception
+         not (isClientError in fInternalState) then
+      begin
+        retry := CanRetryOnClientError(Call^);
+        InternalClose;
+        if retry then
+        begin
+          InternalLog('OnBackgroundProcess: recreate connection', sllDebug);
+          Include(fInternalState, isClientError);
+          if (Sender = nil) or
+             OnIdleBackgroundThreadActive then
+            InternalUri(Call^); // try request again
+        end
+        else
+          InternalLog('OnBackgroundProcess: retry suppressed by policy', sllDebug);
+      end;
+      if Call^.OutStatus <> HTTP_CLIENTERROR then
+        Exclude(fInternalState, isClientError);
     end;
-    if Call^.OutStatus <> HTTP_CLIENTERROR then
-      Exclude(fInternalState, isClientError);
+    if Assigned(fOnAfterCall) then
+      if not fOnAfterCall(self, Call^) then
+        InternalClose;
+  finally
+    if fReconnectThread <> nil then
+      fSafe.Leave;
   end;
-  if Assigned(fOnAfterCall) then
-    if not fOnAfterCall(self, Call^) then
-      InternalClose;
 end;
 
 procedure TRestClientUri.SetLastException(E: Exception; ErrorCode: integer;
@@ -2602,7 +2635,7 @@ begin
   if (Ctxt.InHead <> '') and
      (callback.Factory.MethodIndexCurrentFrameCallback >= 0) then
     // to properly call CurrentFrame(isLast: boolean) hooking method
-    FindNameValue(Ctxt.InHead, 'SEC-WEBSOCKET-FRAME: ', frames);
+    FindNameValue(Ctxt.InHead, 'SEC-WEBSOCKET-FRAME:', frames);
   Split(interfmethod, '.', interf, method);
   methodIndex := callback.Factory.FindMethodIndex(method);
   if (methodIndex >= 0) and
@@ -2666,7 +2699,13 @@ var
       AppendLine(Call.InHead, [fSession.HttpHeader]);
     if SendData <> nil then
       Call.InBody := SendData^;
-    if Assigned(fOnIdle) then
+    // a nested call from the reconnect thread or the OnIdle worker
+    // already owns the connection. Do not queue it on another thread
+    if Assigned(fOnIdle) and
+       ((fReconnectThread = nil) or
+        (GetCurrentThreadId <> fReconnectThread.ThreadID)) and
+       ((fBackgroundThread = nil) or
+        (GetCurrentThreadId <> fBackgroundThread.ThreadID)) then
     begin
       if fBackgroundThread = nil then
         fBackgroundThread := TSynBackgroundThreadEvent.Create(OnBackgroundProcess,

@@ -257,8 +257,10 @@ const
   SECPKG_ATTR_NAMES               = 1;
   SECPKG_ATTR_STREAM_SIZES        = 4;
   SECPKG_ATTR_NEGOTIATION_INFO    = 12;
+  SECPKG_ATTR_NATIVE_NAMES        = 13;
   SECPKG_ATTR_ACCESS_TOKEN        = 13;
   SECPKG_ATTR_REMOTE_CERT_CONTEXT = $53;
+  SECPKG_ATTR_LOCAL_CERT_CONTEXT  = $54;
   SECPKG_ATTR_CONNECTION_INFO     = $5a;
   SECPKG_ATTR_CIPHER_INFO         = $64; // Vista+ new API
   SECPKG_ATTR_C_ACCESS_TOKEN      = $80000012;
@@ -942,9 +944,10 @@ function ExtractX500(const Pattern, Text: RawUtf8): RawUtf8;
 /// retrieve the end certificate information of a given TLS connection
 function TlsCertInfo(var Ctxt: TCtxtHandle; out Info: TWinCertInfo): boolean;
 
-/// retrieve the raw end certificate binary of a given TLS connection
+/// retrieve the raw peer or local end certificate of a TLS connection
 // - and optionally its signature algorithm OID as text
-function TlsCertRaw(var Ctxt: TCtxtHandle; SignOid: PRawUtf8 = nil): RawByteString;
+function TlsCertRaw(var Ctxt: TCtxtHandle; SignOid: PRawUtf8 = nil;
+  Local: boolean = false): RawByteString;
 
 /// return some multi-line text of the main TWinCertInfo fields
 // - in a layout similar to X509_print() OpenSSL formatting
@@ -981,7 +984,7 @@ function ClientSspiAuth(var aSecContext: TSecContext;
 function ClientSspiAuthWithPassword(var aSecContext: TSecContext;
   const aInData: RawByteString; const aUserName: RawUtf8;
   const aPassword: SpiUtf8;  const aSecKerberosSpn: RawUtf8;
-  out aOutData: RawByteString): boolean;
+  out aOutData: RawByteString; aKerberosOnly: boolean = false): boolean;
 
 /// check if a binary request packet from a client is using NTLM
 function ServerSspiDataNtlm(const aInData: RawByteString): boolean;
@@ -996,6 +999,24 @@ function ServerSspiDataNtlm(const aInData: RawByteString): boolean;
 // - consider mormot.net.client HTTP "Negotiate" KerberosServerAuthHeader() wrapper
 function ServerSspiAuth(var aSecContext: TSecContext;
   const aInData: RawByteString; out aOutData: RawByteString): boolean;
+
+/// acquire inbound Negotiate credentials of the current service/logon account
+// - no alternate principal, password or keytab is selected by this function
+procedure ServerSspiAcquireAcceptor(out Credential: TSecHandle);
+
+/// release the acquired SSPI acceptor credentials
+procedure ServerSspiReleaseAcceptor(var Credential: TSecHandle);
+
+/// use borrowed acceptor credentials with an independent per-client context
+// - keep Credential alive until FreeSecContext() - it is not owned by the context
+// - accepts only defined handshake status values; raw NTLM is rejected
+function ServerSspiAuthWithCredential(var aSecContext: TSecContext;
+  const aInData: RawByteString; out aOutData: RawByteString;
+  Credential: PSecHandle): boolean;
+
+/// retrieve the native client name from the established Kerberos context
+procedure ServerSspiAuthPrincipal(var aSecContext: TSecContext;
+  out Principal: RawUtf8);
 
 /// Server-side function that returns authenticated user name
 // - aSecContext must be received from a previous successful call to
@@ -1299,12 +1320,12 @@ function MsiVerify(const MsiExeFile: TFileName;
 { **************** Low-Level Cryptography Next Generation (CNG) API }
 
 type
-  // define various CNG handles as abstract pointers
-  NCRYPT_HANDLE             = pointer;
-  NCRYPT_PROV_HANDLE        = type NCRYPT_HANDLE;
-  NCRYPT_KEY_HANDLE         = type NCRYPT_HANDLE;
-  NCRYPT_DESCRIPTOR_HANDLE  = type NCRYPT_HANDLE;
-  PNCRYPT_DESCRIPTOR_HANDLE = ^NCRYPT_DESCRIPTOR_HANDLE;
+  // keep the existing SSPI names as aliases of the raw Windows API types
+  NCRYPT_HANDLE             = mormot.core.os.security.NCRYPT_HANDLE;
+  NCRYPT_PROV_HANDLE        = mormot.core.os.security.NCRYPT_PROV_HANDLE;
+  NCRYPT_KEY_HANDLE         = mormot.core.os.security.NCRYPT_KEY_HANDLE;
+  NCRYPT_DESCRIPTOR_HANDLE  = mormot.core.os.security.NCRYPT_DESCRIPTOR_HANDLE;
+  PNCRYPT_DESCRIPTOR_HANDLE = mormot.core.os.security.PNCRYPT_DESCRIPTOR_HANDLE;
 
   /// RSA PKCS#1 padding parameters expected by NCryptSignHash()
   TBcryptPkcs1PaddingInfo = record
@@ -1337,12 +1358,10 @@ type
     nsmRsaPss);
 
 const
-  /// default Microsoft software Key Storage Provider
-  MS_KEY_STORAGE_PROVIDER = 'Microsoft Software Key Storage Provider';
-
-  // common NCrypt operation flags
-  NCRYPT_SILENT_FLAG      = $00000040;
-  NCRYPT_MACHINE_KEY_FLAG = $00000020;
+  // compatibility names for callers using mormot.lib.sspi alone
+  MS_KEY_STORAGE_PROVIDER = mormot.core.os.security.MS_KEY_STORAGE_PROVIDER;
+  NCRYPT_SILENT_FLAG      = mormot.core.os.security.NCRYPT_SILENT_FLAG;
+  NCRYPT_MACHINE_KEY_FLAG = mormot.core.os.security.NCRYPT_MACHINE_KEY_FLAG;
 
   // NCryptSignHash / NCryptDecrypt padding flags
   NCRYPT_NO_PADDING_FLAG   = $00000001;
@@ -1367,96 +1386,9 @@ type
   /// exception class raised during NCrypt / CNG API process
   ENCrypt = class(ExceptionWithProps);
 
-  /// dynamically loaded CNG key storage API (unavailable on Windows XP)
-  //- don't use TNCrypt.Create but global NCrypt factory function instead
-  TNCrypt = class(TSynLibrary)
-  public
-    /// open a CNG Key Storage Provider
-    // - pszProviderName may be e.g. MS_KEY_STORAGE_PROVIDER
-    // - returns ERROR_SUCCESS on success, or a NTE_* error code
-    // - the returned provider handle should be released by FreeObject()
-    OpenStorageProvider: function(var phProvider: NCRYPT_PROV_HANDLE;
-      pszProviderName: PWideChar; dwFlags: cardinal): integer; stdcall;
-    /// open an existing CNG key from a Key Storage Provider
-    // - the returned key should be released by FreeObject()
-    OpenKey: function(hProvider: NCRYPT_PROV_HANDLE;
-      var phKey: NCRYPT_KEY_HANDLE; pszKeyName: PWideChar;
-      dwLegacyKeySpec, dwFlags: cardinal): integer; stdcall;
-    /// create a new persisted or ephemeral CNG key
-    // - pszAlgId may be e.g. NCRYPT_RSA_ALGORITHM or NCRYPT_ECDSA_P256_ALGORITHM
-    // - pszKeyName=nil creates an ephemeral key, otherwise a persisted key
-    // - dwLegacyKeySpec is usually 0, or AT_KEYEXCHANGE/AT_SIGNATURE if needed
-    // - call SetProperty() as needed, then FinalizeKey() before using the key
-    // - the returned key handle should be released by FreeObject() or DeleteKey()
-    CreatePersistedKey: function(hProvider: NCRYPT_PROV_HANDLE;
-      var phKey: NCRYPT_KEY_HANDLE; pszAlgId, pszKeyName: PWideChar;
-      dwLegacyKeySpec, dwFlags: cardinal): integer; stdcall;
-    /// retrieve a property from a CNG provider or key object
-    GetProperty: function(hObject: NCRYPT_HANDLE; pszProperty: PWideChar;
-      pbOutput: pointer; cbOutput: cardinal; var pcbResult: cardinal;
-      dwFlags: cardinal): integer; stdcall;
-    /// set a property on a CNG provider or key object
-    // - pszProperty identifies the property, e.g. NCRYPT_LENGTH_PROPERTY
-    // - pbInput/cbInput contain the property value
-    // - some key properties should be set before FinalizeKey()
-    // - returns ERROR_SUCCESS on success, or a NTE_* error code
-    SetProperty: function(hObject: NCRYPT_HANDLE; pszProperty: PWideChar;
-      pbInput: pointer; cbInput, dwFlags: cardinal): integer; stdcall;
-    /// finalize a newly created or imported CNG key
-    // - applies the configured key properties and makes the key usable
-    // - should be called once after CreatePersistedKey() and SetProperty()
-    // - returns ERROR_SUCCESS on success, or a NTE_* error code
-    FinalizeKey: function(hKey: NCRYPT_KEY_HANDLE;
-      dwFlags: cardinal): integer; stdcall;
-    /// delete a persisted CNG key and release its handle
-    // - removes the key from its Key Storage Provider
-    // - the supplied handle should not be used after a successful call
-    // - returns ERROR_SUCCESS on success, or a NTE_* error code
-    DeleteKey: function(hKey: NCRYPT_KEY_HANDLE;
-      dwFlags: cardinal): integer; stdcall;
-    /// release a CNG provider or key handle
-    // - accepts handles returned by OpenStorageProvider(), CreatePersistedKey()
-    // and other NCrypt* functions
-    // - does not delete a persisted key from its provider
-    // - returns ERROR_SUCCESS on success, or a NTE_* error code
-    FreeObject: function(hObject: NCRYPT_HANDLE): integer; stdcall;
-    /// create a RSA or ECDSA signature over an already computed hash
-    SignHash: function(hKey: NCRYPT_KEY_HANDLE; pPaddingInfo: pointer;
-      pbHashValue: PByte; cbHashValue: cardinal; pbSignature: PByte;
-      cbSignature: cardinal; var pcbResult: cardinal;
-      dwFlags: cardinal): integer; stdcall;
-    /// decrypt one asymmetric encrypted block
-    // - added here already because it belongs to the same basic NCrypt surface
-    // - used by KeyDecryptPkcs1() for high-level RSA envelope decryption
-    Decrypt: function(hKey: NCRYPT_KEY_HANDLE; pbInput: PByte;
-      cbInput: cardinal; pPaddingInfo: pointer; pbOutput: PByte;
-      cbOutput: cardinal; var pcbResult: cardinal;
-      dwFlags: cardinal): integer; stdcall;
-    /// protect an in-memory secret using a CNG protection descriptor
-    // - hDescriptor defines how the secret is protected
-    // - pbData/cbData contain the clear-text input buffer
-    // - returns an allocated protected blob in ppbProtectedBlob/pcbProtectedBlob
-    // - release the returned buffer with LocalFree()
-    // - returns ERROR_SUCCESS on success, or a NTE_* / Win32 error code
-    ProtectSecret: function(hDescriptor: NCRYPT_DESCRIPTOR_HANDLE; dwFlags: cardinal;
-      pbData: pointer; cbData: cardinal; pMemPara: pointer; hWnd: HWND;
-      var ppbProtectedBlob: pointer; var pcbProtectedBlob: cardinal): integer; stdcall;
-    /// unprotect a blob previously generated by ProtectSecret()
-    // - returns the associated protection descriptor in phDescriptor
-    // - pbProtectedBlob/cbProtectedBlob contain the encrypted input blob
-    // - returns an allocated clear-text buffer in ppbData/pcbData
-    // - release the returned buffer with LocalFree()
-    // - close phDescriptor with CloseProtectionDescriptor() when done
-    // - returns ERROR_SUCCESS on success, or a NTE_* / Win32 error code
-    UnprotectSecret: function(phDescriptor: PNCRYPT_DESCRIPTOR_HANDLE; dwFlags: cardinal;
-      pbProtectedBlob: pointer; cbProtectedBlob: cardinal; pMemPara: pointer;
-      hWnd: HWND; var ppbData: pointer; var pcbData: cardinal): integer; stdcall;
-    /// release a CNG protection descriptor handle
-    // - accepts handles returned by protection descriptor APIs or UnprotectSecret()
-    // - the supplied handle should not be used after a successful call
-    // - returns ERROR_SUCCESS on success, or a NTE_* / Win32 error code
-    CloseProtectionDescriptor: function(
-      hDescriptor: NCRYPT_DESCRIPTOR_HANDLE): integer; stdcall;
+  /// higher-level CNG key helpers over the raw Windows security API
+  // - don't use TNCrypt.Create but global NCrypt factory function instead
+  TNCrypt = class(TWinNCryptApi)
   public
     /// same as FreeObject() but raise ENCrypt on XP instead of GPF
     function FreeSafe(hObject: NCRYPT_HANDLE): integer;
@@ -1877,16 +1809,22 @@ begin
     end;
 end;
 
-function TlsCertRaw(var Ctxt: TCtxtHandle; SignOid: PRawUtf8): RawByteString;
+function TlsCertRaw(var Ctxt: TCtxtHandle; SignOid: PRawUtf8;
+  Local: boolean): RawByteString;
 var
   nfo: PCCERT_CONTEXT;
+  attr: cardinal;
 begin
   FastAssignNew(result);
   if SignOid <> nil then
     SignOid^ := '';
   nfo := nil;
-  if QueryContextAttributesW(
-      @Ctxt, SECPKG_ATTR_REMOTE_CERT_CONTEXT, @nfo) = SEC_E_OK then
+  if Local then
+    attr := SECPKG_ATTR_LOCAL_CERT_CONTEXT
+  else
+    attr := SECPKG_ATTR_REMOTE_CERT_CONTEXT;
+  if (QueryContextAttributesW(@Ctxt, attr, @nfo) = SEC_E_OK) and
+     (nfo <> nil) then
     try
       FastSetRawByteString(result, nfo.pbCertEncoded, nfo.cbCertEncoded);
       if (SignOid <> nil) and
@@ -2332,21 +2270,25 @@ end;
 function ClientSspiAuthWorker(var aSecContext: TSecContext;
   const aInData: RawByteString; pszTargetName: PWideChar;
   pAuthData: PSecWinntAuthIdentityW;
-  out aOutData: RawByteString): boolean;
+  out aOutData: RawByteString; aKerberosOnly: boolean = false): boolean;
 var
   inDesc, outDesc: TSecBufferDesc;
   ctx: PSecHandle;
   isc, attr: cardinal;
   status: integer;
   bind: TGssBind;
+  pkg: PWideChar;
 begin
   {%H-}inDesc.Init;
   {%H-}outDesc.Init;
   if (aSecContext.CredHandle.dwLower = -1) and
      (aSecContext.CredHandle.dwUpper = -1) then
   begin
+    pkg := pointer(NegotiateName);
+    if aKerberosOnly then
+      pkg := 'Kerberos';
     CheckOK('Client AcquireCredentialsHandleW',
-      AcquireCredentialsHandleW(nil, pointer(NegotiateName), SECPKG_CRED_OUTBOUND,
+      AcquireCredentialsHandleW(nil, pkg, SECPKG_CRED_OUTBOUND,
       nil, pAuthData, nil, nil, @aSecContext.CredHandle, nil));
     ctx := nil;
   end
@@ -2398,18 +2340,19 @@ end;
 function ClientSspiAuthWithPassword(var aSecContext: TSecContext;
   const aInData: RawByteString; const aUserName: RawUtf8;
   const aPassword: SpiUtf8;  const aSecKerberosSpn: RawUtf8;
-  out aOutData: RawByteString): boolean;
+  out aOutData: RawByteString; aKerberosOnly: boolean): boolean;
 var
   i, j: PtrInt;
-  domain, user, password: SynUnicode;
+  domain, user, password, target: SynUnicode;
   ident: TSecWinntAuthIdentityW;
   spn: PWideChar;
   u: RawUtf8;
 begin
   if aSecKerberosSpn <> '' then
-    spn := pointer(SynUnicode(aSecKerberosSpn))
+    target := SynUnicode(aSecKerberosSpn)
   else
-    spn := pointer(ForceSecKerberosSpn);
+    target := ForceSecKerberosSpn;
+  spn := pointer(target);
   i := PosExChar('\', aUserName);
   if i = 0 then
   begin
@@ -2439,7 +2382,8 @@ begin
   ident.Password       := pointer(password);
   ident.PasswordLength := Length(password);
   ident.Flags          := SEC_WINNT_AUTH_IDENTITY_UNICODE;
-  result := ClientSspiAuthWorker(aSecContext, aInData, spn, @ident, aOutData);
+  result := ClientSspiAuthWorker(aSecContext, aInData, spn, @ident, aOutData,
+    aKerberosOnly);
   //FillCharFast(pointer(password)^, length(password) * 2, 0); // anti-forensic
 end;
 
@@ -2449,52 +2393,119 @@ begin
             (PCardinal(aInData)^ or $20202020 = NTLM_LO);
 end;
 
-function ServerSspiAuth(var aSecContext: TSecContext;
-  const aInData: RawByteString; out aOutData: RawByteString): boolean;
+procedure ServerSspiAcquireAcceptor(out Credential: TSecHandle);
+begin
+  Credential.dwLower := -1;
+  Credential.dwUpper := -1;
+  InitializeDomainAuth;
+  CheckOK('Server AcquireCredentialsHandleW',
+    AcquireCredentialsHandleW(nil, pointer(NegotiateName), SECPKG_CRED_INBOUND,
+      nil, nil, nil, nil, @Credential, nil));
+end;
+
+procedure ServerSspiReleaseAcceptor(var Credential: TSecHandle);
+begin
+  FreeCredentialsContext(Credential);
+end;
+
+function ServerSspiAuthWithCredential(var aSecContext: TSecContext;
+  const aInData: RawByteString; out aOutData: RawByteString;
+  Credential: PSecHandle): boolean;
 var
   inDesc, outDesc: TSecBufferDesc;
   pkg: PWideChar;
   ctx: PSecHandle;
-  attr: cardinal;
+  attr, req: cardinal;
   status: integer;
   bind: TGssBind;
+  borrowed: boolean;
 begin
   {%H-}inDesc.Init;
   {%H-}outDesc.Init;
   inDesc.Add(SECBUFFER_TOKEN, aInData);
-  if (aSecContext.CredHandle.dwLower = -1) and
-     (aSecContext.CredHandle.dwUpper = -1) then
+  borrowed := Credential <> nil;
+  req := ASC_REQ_ALLOCATE_MEMORY or ASC_REQ_CONFIDENTIALITY;
+  ctx := nil;
+  if borrowed then
   begin
     if ServerSspiDataNtlm(aInData) then
-      pkg := pointer(NtlmName) // backward compatible but unsafe/legacy
-    else
-      pkg := pointer(NegotiateName);
-    CheckOK('Server AcquireCredentialsHandleW',
-      AcquireCredentialsHandleW(nil, pkg, SECPKG_CRED_INBOUND,
-        nil, nil, nil, nil, @aSecContext.CredHandle, nil));
-    ctx := nil;
+      raise ESynSspi.Create('NTLM is not allowed for Kerberos acceptors');
+    req := req or ASC_REQ_REPLAY_DETECT or ASC_REQ_SEQUENCE_DETECT;
+    if (aSecContext.CtxHandle.dwLower <> -1) or
+       (aSecContext.CtxHandle.dwUpper <> -1) then
+      ctx := @aSecContext.CtxHandle;
   end
   else
-    ctx := @aSecContext.CtxHandle;
+  begin
+    if (aSecContext.CredHandle.dwLower = -1) and
+       (aSecContext.CredHandle.dwUpper = -1) then
+    begin
+      if ServerSspiDataNtlm(aInData) then
+        pkg := pointer(NtlmName) // backward compatible but unsafe/legacy
+      else
+        pkg := pointer(NegotiateName);
+      CheckOK('Server AcquireCredentialsHandleW',
+        AcquireCredentialsHandleW(nil, pkg, SECPKG_CRED_INBOUND,
+          nil, nil, nil, nil, @aSecContext.CredHandle, nil));
+    end
+    else
+      ctx := @aSecContext.CtxHandle;
+    Credential := @aSecContext.CredHandle;
+  end;
   if aSecContext.ChannelBindingsHash <> nil then
     SetBind(aSecContext, inDesc, bind);
   outDesc.Add(SECBUFFER_TOKEN);
-  status := AcceptSecurityContext(@aSecContext.CredHandle, ctx, @inDesc,
-    ASC_REQ_ALLOCATE_MEMORY or ASC_REQ_CONFIDENTIALITY,
+  status := AcceptSecurityContext(Credential, ctx, @inDesc, req,
     SECURITY_NATIVE_DREP, @aSecContext.CtxHandle, @outDesc, attr, nil);
-  result := (status = SEC_I_CONTINUE_NEEDED) or
-            (status = SEC_I_COMPLETE_AND_CONTINUE); // need more client input
-  if (status = SEC_I_COMPLETE_NEEDED) or
-     (status = SEC_I_COMPLETE_AND_CONTINUE) then
-  begin
-    status := CompleteAuthToken(@aSecContext.CtxHandle, @outDesc);
-    if status < 0 then
-      CheckOK('Server CompleteAuthToken', status);
-  end
-  else if status < 0 then
-    CheckOK('Server AcceptSecurityContext', status);
-  FastSetRawByteString(aOutData, outDesc.Data[0].pvBuffer, outDesc.Data[0].cbBuffer);
-  FreeContextBuffer(outDesc.Data[0].pvBuffer);
+  try
+    result := (status = SEC_I_CONTINUE_NEEDED) or
+              (status = SEC_I_COMPLETE_AND_CONTINUE);
+    if (status = SEC_I_COMPLETE_NEEDED) or
+       (status = SEC_I_COMPLETE_AND_CONTINUE) then
+    begin
+      status := CompleteAuthToken(@aSecContext.CtxHandle, @outDesc);
+      if borrowed or (status < 0) then
+        CheckOK('Server CompleteAuthToken', status);
+    end
+    else if (status < 0) or
+            (borrowed and not result) then
+      CheckOK('Server AcceptSecurityContext', status);
+    FastSetRawByteString(aOutData, outDesc.Data[0].pvBuffer,
+      outDesc.Data[0].cbBuffer);
+  finally
+    if outDesc.Data[0].pvBuffer <> nil then
+      FreeContextBuffer(outDesc.Data[0].pvBuffer);
+  end;
+end;
+
+function ServerSspiAuth(var aSecContext: TSecContext;
+  const aInData: RawByteString; out aOutData: RawByteString): boolean;
+begin
+  result := ServerSspiAuthWithCredential(aSecContext, aInData, aOutData, nil);
+end;
+
+procedure ServerSspiAuthPrincipal(var aSecContext: TSecContext;
+  out Principal: RawUtf8);
+var
+  names: record
+    ClientName, ServerName: PWideChar;
+  end;
+begin
+  Principal := '';
+  FillCharFast(names, SizeOf(names), 0);
+  if QueryContextAttributesW(@aSecContext.CtxHandle,
+       SECPKG_ATTR_NATIVE_NAMES, @names) <> SEC_E_OK then
+    exit; // native names are not available with every Windows SSP version
+  try
+    if names.ClientName <> nil then
+      Win32PWideCharToUtf8(names.ClientName, Principal);
+  finally
+    if names.ClientName <> nil then
+      FreeContextBuffer(names.ClientName);
+    if (names.ServerName <> nil) and
+       (names.ServerName <> names.ClientName) then
+      FreeContextBuffer(names.ServerName);
+  end;
 end;
 
 procedure ServerSspiAuthUser(var aSecContext: TSecContext;
@@ -3124,37 +3135,25 @@ begin
     result := InitializeNCrypt; // delayed thread-safe loading
 end;
 
-const
-  NCRYPT_NAMES: array[0 .. 13] of PAnsiChar = (
-    'OpenStorageProvider',
-    'OpenKey',
-    'CreatePersistedKey',
-    'GetProperty',
-    'SetProperty',
-    'FinalizeKey',
-    'DeleteKey',
-    'FreeObject',
-    'SignHash',
-    'Decrypt',
-    '?ProtectSecret', // Win8+ APIs
-    '?UnprotectSecret',
-    '?CloseProtectionDescriptor',
-    nil);
-
 function InitializeNCrypt: TNCrypt;
 begin
   _NCryptSafe.Lock;
-  result := _NCrypt;
-  if result = nil then
-  begin
-    result := TNCrypt.Create;
-    if (OSVersion >= wVista) and            // not available on XP
-       not (wsWeakCng in WindowsSpecs) then // Wine only implements stubs
-       result.TryLoadResolve(['ncrypt.dll'], 'NCrypt', @NCRYPT_NAMES,
-         @@result.OpenStorageProvider, ESynSspi);
-    _NCrypt := result; // should be set last
+  try
+    result := _NCrypt;
+    if result = nil then
+    begin
+      result := TNCrypt.Create;
+      try
+        result.Load(ESynSspi);
+        _NCrypt := result; // should be set last
+      except
+        result.Free;
+        raise;
+      end;
+    end;
+  finally
+    _NCryptSafe.UnLock;
   end;
-  _NCryptSafe.UnLock;
 end;
 
 

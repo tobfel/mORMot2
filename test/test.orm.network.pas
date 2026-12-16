@@ -80,6 +80,8 @@ type
     Server: TRestHttpServer;
     Client: TRestClientURI;
     fHttps: boolean;
+    fRetryRequestCount: integer;
+    function DoRetryRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     procedure TestAuth(Ctxt: TRestServerUriContext);
     function TestAuthBeforeBody(var aUrl, aMethod, aInHeaders,
       aInContentType, aRemoteIP, aBearerToken: RawUtf8; aContentLength: Int64;
@@ -163,6 +165,8 @@ type
     procedure DirectInProcessAccess;
     /// validate HTTP/1.1 client-server with multiple TRestServer instances
     procedure HTTPSeveralDBServers;
+    /// regression for #917: transport retry policies through the REST wrapper
+    procedure HttpClientRetryOptions;
   end;
 
 
@@ -170,6 +174,122 @@ type
 implementation
 
 { TTestClientServerAccess }
+
+function TTestClientServerAccess.DoRetryRequest(
+  Ctxt: THttpServerRequestAbstract): cardinal;
+var
+  req: THttpServerRequest;
+  conn: TAsyncConnection;
+begin
+  if Ctxt.Url = '/root/retry' then
+    if InterlockedIncrement(fRetryRequestCount) = 1 then
+    begin
+      // As in TNetworkProtocols.DoHttpRetryRequest: the full request was
+      // dispatched, but EOF is sent before any response headers. No timeout.
+      req := THttpServerRequest(Ctxt);
+      conn := THttpAsyncServer(req.Server).Async.ConnectionFind(req.AsyncHandle);
+      if (conn = nil) or
+         (conn.Socket.ShutdownSend <> nrOk) then
+        result := HTTP_SERVERERROR
+      else
+        result := HTTP_ASYNCRESPONSE;
+      exit;
+    end;
+  if Ctxt.Url = '/root/upload' then
+    Ctxt.OutContent := Ctxt.InContentType
+  else
+    Ctxt.OutContent := 'ok';
+  Ctxt.OutContentType := TEXT_CONTENT_TYPE;
+  result := HTTP_SUCCESS;
+end;
+
+procedure TTestClientServerAccess.HttpClientRetryOptions;
+var
+  srv: THttpAsyncServer;
+
+  procedure CheckUpload(cli: TRestHttpClientSocket; head: RawUtf8;
+    const expected: RawUtf8);
+  var
+    data, resp: RawUtf8;
+  begin
+    data := '{"invoice":123}';
+    CheckEqual(cli.Uri('root/upload', 'POST', @resp, @head, @data), HTTP_SUCCESS);
+    CheckEqual(resp, expected, 'upload content type');
+  end;
+
+  procedure Run(const method: RawUtf8; options: THttpClientOptions;
+    expectedStatus, expectedCount: integer; direct: boolean);
+  var
+    cli: TRestHttpClientSocket;
+    data, resp: RawUtf8;
+  begin
+    fRetryRequestCount := 0;
+    cli := TRestHttpClientSocket.CreateWithOwnModel(
+      '127.0.0.1', srv.Sock.Port, 'root', false, '', '', 1000, 1000, 1000);
+    try
+      cli.SetServerTimestamp(TimeLogNowUtc); // not a full mORMot REST server
+      if not direct then
+        cli.RequestOptions := options;
+      if CheckFailed(cli.IsOpen, 'open retry client') then
+        exit;
+      if direct then
+        cli.Socket.RequestOptions := options
+      else
+      begin
+        Check(cli.Socket.RequestOptions = options, 'initial options');
+        // Test persistent configuration and safe pre-send retry only once.
+        if (method = 'POST') and
+           (options = [hcoNoRetryNonIdempotent]) then
+        begin
+          cli.KeepAliveMS := cli.KeepAliveMS + 1;
+          if CheckFailed(cli.IsOpen, 'reopen after KeepAliveMS') then
+            exit;
+          Check(cli.Socket.RequestOptions = options, 'persistent options');
+          cli.Compression := [hcDeflate];
+          if CheckFailed(cli.IsOpen, 'reopen after Compression') then
+            exit;
+          Check(cli.Socket.RequestOptions = options, 'persistent compression');
+          cli.Socket.Close;
+          CheckEqual(cli.Uri('root/ok', 'POST'), HTTP_SUCCESS,
+            'safe retry before sending');
+          // A JSON file sent as a RawBlob must remain a binary argument.
+          CheckUpload(cli, BINARY_CONTENT_TYPE_HEADER, BINARY_CONTENT_TYPE);
+          CheckUpload(cli, '', JSON_CONTENT_TYPE);
+        end;
+      end;
+      data := 'item=42';
+      if method = 'GET' then
+        data := '';
+      CheckEqual(cli.Uri('root/retry', method, @resp, nil, @data),
+        expectedStatus, 'retry status');
+      CheckEqual(fRetryRequestCount, expectedCount, 'server execution count');
+      if expectedStatus = HTTP_SUCCESS then
+        CheckEqual(resp, 'ok', 'successful retry response');
+      CheckEqual(cli.Uri('root/ok', 'GET', @resp), HTTP_SUCCESS,
+        'connection usable after error');
+      CheckEqual(resp, 'ok', 'next response');
+    finally
+      cli.Free;
+    end;
+  end;
+
+begin
+  // One worker registers the connection before dispatching its first request.
+  srv := THttpAsyncServer.Create('127.0.0.1:0', nil, nil, 'restretry', 1);
+  try
+    srv.OnRequest := DoRetryRequest;
+    srv.WaitStarted(10);
+    Run('POST', [], HTTP_SUCCESS, 2, false);
+    Run('POST', [hcoNoRetryNonIdempotent], HTTP_CLIENTERROR, 1, false);
+    Run('PATCH', [hcoNoRetryNonIdempotent], HTTP_CLIENTERROR, 1, false);
+    Run('GET', [hcoNoRetryNonIdempotent], HTTP_SUCCESS, 2, false);
+    Run('GET', [hcoNoRetry], HTTP_CLIENTERROR, 1, false);
+    Run('GET', [hcoNoRetryAfterSend], HTTP_CLIENTERROR, 1, false);
+    Run('POST', [hcoNoRetryNonIdempotent], HTTP_CLIENTERROR, 1, true);
+  finally
+    srv.Free;
+  end;
+end;
 
 class function TTestClientServerAccess.RegisterAddUrl(OnlyDelete: boolean): RawUtf8;
 begin
@@ -187,6 +307,8 @@ const
    HTTP_DEFAULT_MODE, useHttpAsync); // = HTTPS_DEFAULT_MODE
 
 procedure TTestClientServerAccess._TRestHttpServer;
+var
+  bak: boolean;
 begin
   Model := TOrmModel.Create([TOrmPeople], 'root');
   Check(Model <> nil);
@@ -195,9 +317,15 @@ begin
     DataBase := TRestServerDB.Create(Model, WorkDir + 'test.db3');
     DataBase.DB.Synchronous := smOff;
     DataBase.DB.LockingMode := lmExclusive;
-    Server := TRestHttpServer.Create(HTTP_DEFAULTPORT, [DataBase], '+',
-      useHttp[fHttps], 16, HTTPS_SECURITY_SELFSIGNED[true, fHttps], '', '',
-      []);
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+    try
+      Server := TRestHttpServer.Create(HTTP_DEFAULTPORT, [DataBase], '+',
+        useHttp[fHttps], 16, HTTPS_SECURITY_SELFSIGNED[true, fHttps], '', '',
+        []);
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+    end;
       //[rsoLogVerbose]);
     AddConsole('using % %', [Server.HttpServer, Server.HttpServer.APIVersion]);
     Database.NoAjaxJson := true; // expect not expanded JSON from now on
@@ -547,6 +675,7 @@ var
   end;
   i: integer;
   Rec: TOrmPeople;
+  bak: boolean;
 begin
   Rec := TOrmPeople.CreateAndFillPrepare(Database.Orm, CLIENTTEST_WHERECLAUSE);
   try
@@ -566,9 +695,15 @@ begin
         DataBase.Server.CreateMissingTables;
       end;
     // launch one HTTP server for all TRestServerDB instances
-    Server := TRestHttpServer.Create(HTTP_DEFAULTPORT, [Instance[0].Database,
-      Instance[1].Database, Instance[2].Database], '+', useHttp[false], 4,
-      secNone, '', '', [rsoLogVerbose]);
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+    try
+      Server := TRestHttpServer.Create(HTTP_DEFAULTPORT, [Instance[0].Database,
+        Instance[1].Database, Instance[2].Database], '+', useHttp[false], 4,
+        secNone, '', '', [rsoLogVerbose]);
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+    end;
     // initialize the clients
     for i := 0 to high(Instance) do
       with Instance[i] do

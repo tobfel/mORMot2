@@ -220,6 +220,14 @@ function IsDelete(const method: RawUtf8): boolean;
 function IsOptions(const method: RawUtf8): boolean;
   {$ifdef HASINLINE} inline; {$endif}
 
+/// RFC 9110 9.2.2: only known idempotent methods are safe to replay by default
+function IsIdempotent(const method: RawUtf8): boolean;
+
+/// validate a HTTP Host authority, returning the host and optional explicit port
+// - IPv6 literals retain brackets; no DNS lookup, userinfo or implicit port
+function HttpParseHostAuthority(const Authority: RawUtf8;
+  var Host, Port: RawUtf8): boolean;
+
 /// could be used e.g. in OnBeforeBody() callback to allow a GET /favicon.ico
 function IsUrlFavIcon(P: PUtf8Char): boolean;
   {$ifdef HASINLINE} inline; {$endif}
@@ -306,6 +314,7 @@ type
     hrsGetBodyChunkedDataLastLine,
     hrsGetBodyContentLengthFirst,
     hrsGetBodyContentLengthNext,
+    hrsGetBodyStreamWait, // non-blocking Write() accepted no bytes
     hrsWaitProcessing,
     hrsWaitAsyncProcessing,
     hrsSendChunked,
@@ -329,9 +338,18 @@ type
   /// customize THttpRequestContext process
   // - hroHeadersUnfiltered will store all headers in memory, even the most common
   // - hroHeadersSanitize will ensure that no #0 appear in any header line
+  // - hroDiscardBody marks a server-owned sink for a pending 401 rejection
+  // - hroStrictFramingHeaders checks field syntax and unambiguous length/coding
+  // before the async parser chooses the body state; intended for proxy exchanges
+  // - hroStrictRequestHost triggers strict framing: validate one request authority
+  // - hroProxyContent preserves native proxy content and representation headers
   THttpRequestOptions = set of (
     hroHeadersUnfiltered,
-    hroHeadersSanitize);
+    hroHeadersSanitize,
+    hroDiscardBody,
+    hroStrictFramingHeaders,
+    hroStrictRequestHost, 
+    hroProxyContent);
 
   /// map the presence of some HTTP headers for THttpRequestContext.HeaderFlags
   // - separated from THttpRequestResponseFlags so that they would both be stored
@@ -369,14 +387,21 @@ type
   // return an 'Accept-Ranges: none' header instead - note that a
   // TStreamWithNoSeek, or a stream raising on Position/Size, is detected as
   // such by itself, so this option is only needed for other classes
+  // - hosNonBlocking implies hosNoRange and requires producer notifications
+  // - read returns 0 on wait, STREAM_READ_EOF on unknown-length completion
+  // - any other negative result aborts the response
+  // - on input, hosNonBlocking in ContentStreamOptions similarly allows a
+  // short Write(), 0 means wait for sink readiness, negative means failure
   THttpOutStreamOption = (
     hosOwned,
-    hosNoRange);
+    hosNoRange,
+    hosNonBlocking);
   THttpOutStreamOptions = set of THttpOutStreamOption;
 
   /// define THttpRequestContext.ProcessBody response
   // - hrpSend should try to send the Dest buffer content
-  // - hrpWait is returned in rfProgressiveStatic mode to wait for more data
+  // - hrpWait is returned in rfProgressiveStatic or hosNonBlocking mode
+  // to wait for more data (by polling or producer notification respectively)
   // - hrpAbort needs to close the connection
   // - hrpDone indicates that the whole body content has been sent
   THttpRequestProcessBody = (
@@ -411,6 +436,13 @@ type
     function ProcessParseLine(var st: TProcessParseLine): boolean;
       {$ifdef HASINLINE} inline; {$endif}
     function DoProcessParseLine(var st: TProcessParseLine; Len: PtrInt): boolean;
+    function ParseStrictFramingHeader(P: PUtf8Char; PLen: PtrInt;
+      out Header: THttpHeader): boolean;
+    function ReadChunkSize(const st: TProcessParseLine): boolean;
+    function ReadBodySize(var st: TProcessParseLine): PtrInt;
+      {$ifdef HASINLINE} inline; {$endif}
+    procedure AdvanceReadBody(var st: TProcessParseLine);
+      {$ifdef HASINLINE} inline; {$endif}
     function DoProcessReadBody(var st: TProcessParseLine): boolean;
     function ParseHttp(P: PUtf8Char): boolean;
       {$ifdef HASINLINE} inline; {$endif}
@@ -423,13 +455,15 @@ type
     /// the current state of this HTTP context
     State: THttpRequestState;
     /// map the presence of some HTTP headers, retrieved during ParseHeader()
-    HeaderFlags: THttpRequestHeaderFlags;
+    HeaderFlags: THttpRequestHeaderFlags;        { 8-bit }
     /// some flags used when sending the response
-    ResponseFlags: THttpRequestResponseFlags;
+    ResponseFlags: THttpRequestResponseFlags;    { 8-bit }
     /// customize the HTTP process
-    Options: THttpRequestOptions;
+    Options: THttpRequestOptions;                { 8-bit }
+    /// stream options for the current input or output ContentStream
+    ContentStreamOptions: THttpOutStreamOptions; { 8-bit }
     /// most used output headers as recognized by HeadAddCustom()
-    HeadCustom: THttpHeaders;
+    HeadCustom: THttpHeaders;                    { 32-bit }
     /// could be set so that ParseHeader/GetTrimmed will intern RawUtf8 values
     Interning: PRawUtf8InterningSlot;
     /// will contain the first header line on client side
@@ -579,8 +613,9 @@ type
     // origin of any 'Range: ' request; aLength is the content size in bytes
     // - hosOwned does set rfContentStreamNeedFree, i.e. the stream is released
     // by ProcessDone once the response has been sent
-    // - hosNoRange serves no range: an 'Accept-Ranges: none' header is
-    // returned instead, and any Range: request is ignored
+    // - hosNoRange or hosNonBlocking serves no range: an 'Accept-Ranges: none'
+    // header is returned instead, and any Range: request is ignored
+    // - hosNonBlocking allows aLength=-1 and returns hrpWait on empty Read()
     // - returns HTTP_SUCCESS or HTTP_RANGENOTSATISFIABLE
     function ContentFromStream(aStream: TStream; aStart, aLength: Int64;
       aOptions: THttpOutStreamOptions): integer;
@@ -602,8 +637,8 @@ type
     /// receiving socket entry point of our asynchronous HTTP Server
     // - to be called with the incoming bytes from the socket receive buffer
     // - caller should have checked that current State is in HTTP_REQUEST_READ
-    // - returns true if a new State was reached, or false if some more
-    // input is needed
+    // - returns true if a new State was reached, or false if some more input
+    // is needed or State = hrsGetBodyStreamWait (retry on sink readiness)
     function ProcessRead(var st: TProcessParseLine;
       returnOnStateChange: boolean): boolean;
     /// read up to MaxSize bytes from ContentStream or fContentPos into Dest
@@ -628,9 +663,9 @@ type
     /// set ContentInputName from a TOnHttpServerBodyDownload spool stream
     // - and rfContentFileNameNeedDelete, unless the stream deletes it by itself
     procedure SetContentInputName(aStream: TFileStreamEx);
-    /// move a received TOnHttpServerBodyDownload body into ContentInputStream
-    // - to be called once the body has been fully received, because the
-    // response process will reuse the ContentStream field for its own output
+    /// finish receiving a streamed body before preparing the response
+    // - move an owned stream into ContentInputStream, detach a borrowed stream
+    // - the response process will reuse ContentStream and ContentStreamOptions
     procedure ContentInputDone;
     /// should be done when the HTTP Server state machine is done
     // - will check and process hfContentStreamNeedFree flag
@@ -650,6 +685,7 @@ const
      hrsGetBodyChunkedDataLastLine,
      hrsGetBodyContentLengthFirst,
      hrsGetBodyContentLengthNext,
+     hrsGetBodyStreamWait,
      hrsConnect];
 
   /// when THttpRequestContext.State is expected some ProcessWrite() data
@@ -964,6 +1000,7 @@ type
     fRouteName: pointer; // TRawUtf8DynArray set by TUriTreeNode.LookupParam
     fRouteValuePosLen: TIntegerDynArray; // [pos1,len1,...] pairs in fUri
     fHttp: PHttpRequestContext; // as supplied to Prepare() - seldom used
+    fConnection: TObject;       // e.g. THttpAsyncServerConnection
     function GetRouteValuePosLen(const Name: RawUtf8;
       var Value: TValuePUtf8Char): boolean;
     function GetRouteValue(const Name: RawUtf8): RawUtf8;
@@ -1128,12 +1165,13 @@ type
     // - the body is not compressed, just like a static file is not
     // - a stream supplying less bytes than announced aborts the response and
     // closes the connection, once the headers have been sent
-    // - a stream raising in Read() is not catched by the sending loop: as for
-    // any ContentStream, it will abort the whole THttpAsyncServer write
-    // thread, so a handler stream should return 0 rather than raise
-    // - the length is mandatory: a stream with no Size and no aContentLength
-    // is rejected with HTTP_SERVERERROR, since the send loop always emits a
-    // Content-Length: and has no chunked response encoding
+    // - a handler stream should report a Read() failure without raising
+    // - hosNonBlocking is for THttpAsyncServer only, with no Position/Size/Seek
+    // - read returns 0 on wait, STREAM_READ_EOF on unknown-length completion
+    // - aContentLength=-1 with hosNonBlocking uses chunked HTTP/1.1 output
+    // - for HTTP/1.0, unknown-length output ends with connection close
+    // - the producer must schedule ResumeConnection() on readiness or completion
+    // - other streams still require a known or measurable length
     // - calling it twice does release any previously owned stream
     function SetOutStream(aStream: TStream;
       aOptions: THttpOutStreamOptions = []; const aContentType: RawUtf8 = '';
@@ -1141,6 +1179,14 @@ type
     /// append a new line of HTTP headers to the request output
     // - just a wrapper around AppendLine(fOutCustomHeaders, Args)
     procedure SetOutCustomHeader(const Args: array of const);
+    /// serialize a given value as JSON into OutContent/OutContentStream fields
+    // - this function returns HTTP_SUCCESS
+    function SetOutJson(Value: pointer; TypeInfo: PRttiInfo): cardinal; overload; virtual; abstract;
+    /// serialize a given TObject as JSON into OutContent/OutContentStream fields
+    // - this function returns HTTP_SUCCESS
+    function SetOutJson(Value: TObject): cardinal; overload; virtual; abstract;
+    /// after TempJsonWriter.Write(), assign it to OutContent/OutContentStream
+    function SetOutTempJsonWriter: cardinal; virtual; abstract;
     /// read any pending SetOutStream() body into the OutContent memory buffer
     // - to be called by the servers which can not stream a response body, e.g.
     // THttpApiServer (http.sys) or a REST-over-WebSockets answer
@@ -1157,6 +1203,13 @@ type
     // has been set even if OutContent is void
     property OutContentStream: TStream
       read fOutContentStream;
+    /// options of the pending SetOutStream() response body
+    property OutContentStreamOptions: THttpOutStreamOptions
+      read fOutContentStreamOpt;
+    // optional reference to the low-level associated connection
+    // - may be nil or e.g. a THttpAsyncServerConnection instance
+    property Connection: TObject
+      read fConnection write fConnection;
   published
     /// input parameter containing the caller URI
     property Url: RawUtf8
@@ -2301,8 +2354,8 @@ begin
           ord('e') + ord('n') shl 8 + ord('t') shl 16 + ord('-') shl 24 then
         case PCardinal(P + 8)^ or mask_lower of
           ord('l') + ord('e') shl 8 + ord('n') shl 16 + ord('g') shl 24:
-            if PCardinal(P + 12)^ or mask_lower =
-              ord('t') + ord('h') shl 8 + ord(':') shl 16 + ord(' ') shl 24 then
+            if PCardinal(P + 12)^ or $ff002020 =
+               ord('t') + ord('h') shl 8 + ord(':') shl 16 + $ff000000 then
             // 'CONTENT-LENGTH:'
             result := hhContentLength;
           ord('t') + ord('y') shl 8 + ord('p') shl 16 + ord('e') shl 24:
@@ -2320,12 +2373,12 @@ begin
     ord('h') + ord('o') shl 8 + ord('s') shl 16 + ord('t') shl 24:
       if P[4] = ':' then
         result := hhHost;
-    // 'CONNECTION: '
+    // 'CONNECTION:'
     ord('c') + ord('o') shl 8 + ord('n') shl 16 + ord('n') shl 24:
       if (PCardinal(P + 4)^ or mask_lower =
           ord('e') + ord('c') shl 8 + ord('t') shl 16 + ord('i') shl 24) and
-        (PCardinal(P + 8)^ or mask_lower =
-          ord('o') + ord('n') shl 8 + ord(':') shl 16 + ord(' ') shl 24) then
+        (PCardinal(P + 8)^ or $ff002020 =
+          ord('o') + ord('n') shl 8 + ord(':') shl 16 + $ff000000) then
         // connection: close/upgrade/keep-alive
         result := hhConnection;
     // 'ACCEPT-ENCODING:' or 'ACCEPT-RANGES: BYTES'
@@ -2338,20 +2391,30 @@ begin
               ord('i') + ord('n') shl 8 + ord('g') shl 16 + ord(':') shl 24) then
             result := hhAcceptEncoding;
         ord('p') + ord('t') shl 8 + ord('-') shl 16 + ord('r') shl 24:
-          if (PCardinal(P + 8)^ or mask_lower =
-              ord('a') + ord('n') shl 8 + ord('g') shl 16 + ord('e') shl 24) and
-             (PCardinal(P + 12)^ or mask_lower =
-              ord('s') + ord(':') shl 8 + ord(' ') shl 16 + ord('b') shl 24) and
-             (PCardinal(P + 16)^ or mask_lower =
-              ord('y') + ord('t') shl 8 + ord('e') shl 16 + ord('s') shl 24) then
-            result := hhAcceptRangeBytes;
+          if PCardinal(P + 8)^ or mask_lower =
+              ord('a') + ord('n') shl 8 + ord('g') shl 16 + ord('e') shl 24 then
+            if (PCardinal(P + 12)^ or $20000020 =
+                ord('s') + ord(':') shl 8 + ord(' ') shl 16 + ord('b') shl 24) and
+               (PCardinal(P + 16)^ or mask_lower =
+                ord('y') + ord('t') shl 8 + ord('e') shl 16 + ord('s') shl 24) then
+              result := hhAcceptRangeBytes
+            else if PWord(P + 12)^ or $0020 = ord('s') + ord(':') shl 8 then
+            begin
+              inc(P, 14);
+              while P^ in [' ', #9] do
+                inc(P);
+              if (PCardinal(P)^ or mask_lower =
+                  ord('b') + ord('y') shl 8 + ord('t') shl 16 + ord('e') shl 24) and
+                 (ord(P[4]) or $20 = ord('s')) then
+                result := hhAcceptRangeBytes;
+            end;
       end;
     // 'USER-AGENT:'
     ord('u') + ord('s') shl 8 + ord('e') shl 16 + ord('r') shl 24:
       if (PCardinal(P + 4)^ or mask_lower =
           ord('-') + ord('a') shl 8 + ord('g') shl 16 + ord('e') shl 24) and
-         (PCardinal(P + 8)^ or mask_lower =
-          ord('n') + ord('t') shl 8 + ord(':') shl 16 + ord(' ') shl 24) then
+         (PCardinal(P + 8)^ or $ff002020 =
+          ord('n') + ord('t') shl 8 + ord(':') shl 16 + $ff000000) then
         result := hhUserAgent;
     // 'SERVER-INTERNALSTATE:'
     ord('s') + ord('e') shl 8 + ord('r') shl 16 + ord('v') shl 24:
@@ -2365,16 +2428,26 @@ begin
           ord('t') + ord('a') shl 8 + ord('t') shl 16 + ord('e') shl 24) and
          (P[20] = ':') then
         result := hhServerInternalState
-      else if PCardinal(P + 4)^ or mask_lower =
-               ord('e') + ord('r') shl 8 + ord(':') shl 16 + ord(' ') shl 24 then
+      else if PCardinal(P + 4)^ or $ff002020 =
+               ord('e') + ord('r') shl 8 + ord(':') shl 16 + $ff000000 then
         result := hhServer;
     // 'EXPECT: 100-CONTINUE'
     ord('e') + ord('x') shl 8 + ord('p') shl 16 + ord('e') shl 24:
-      if (PCardinal(P + 4)^ or mask_lower =
+      if (PCardinal(P + 4)^ or $00002020 =
           ord('c') + ord('t') shl 8 + ord(':') shl 16 + ord(' ') shl 24) and
          (PCardinal(P + 8)^ =
           ord('1') + ord('0') shl 8 + ord('0') shl 16 + ord('-') shl 24) then
-      result := hhExpect100;
+        result := hhExpect100
+      else if PCardinal(P + 4)^ or $ff002020 =
+               ord('c') + ord('t') shl 8 + ord(':') shl 16 + $ff000000 then
+      begin
+        inc(P, 7);
+        while P^ in [' ', #9] do
+          inc(P);
+        if PCardinal(P)^ =
+            ord('1') + ord('0') shl 8 + ord('0') shl 16 + ord('-') shl 24 then
+          result := hhExpect100;
+      end;
     // 'AUTHORIZATION:'
     ord('a') + ord('u') shl 8 + ord('t') shl 16 + ord('h') shl 24:
       if (PCardinal(P + 4)^ or mask_lower =
@@ -2384,12 +2457,22 @@ begin
         result := hhAuthorization;
     // 'RANGE: BYTES='
     ord('r') + ord('a') shl 8 + ord('n') shl 16 + ord('g') shl 24:
-      if (PCardinal(P + 4)^ or mask_lower =
+      if (PCardinal(P + 4)^ or $20000020 =
           ord('e') + ord(':') shl 8 + ord(' ') shl 16 + ord('b') shl 24) and
          (PCardinal(P + 8)^ or mask_lower =
           ord('y') + ord('t') shl 8 + ord('e') shl 16 + ord('s') shl 24) and
          (P[12] = '=') then
-        result := hhRangeBytes;
+        result := hhRangeBytes
+      else if PWord(P + 4)^ or $0020 = ord('e') + ord(':') shl 8 then
+      begin
+        inc(P, 6);
+        while P^ in [' ', #9] do
+          inc(P);
+        if (PCardinal(P)^ or mask_lower =
+            ord('b') + ord('y') shl 8 + ord('t') shl 16 + ord('e') shl 24) and
+           (PWord(P + 4)^ or $0020 = ord('s') + ord('=') shl 8) then
+          result := hhRangeBytes;
+      end;
     // 'UPGRADE:'
     ord('u') + ord('p') shl 8 + ord('g') shl 16 + ord('r') shl 24:
       if PCardinal(P + 4)^ or mask_lower =
@@ -2616,7 +2699,7 @@ begin
       (Header[L] = #10) and
       (Header[L - 1] = #13)) then
     exit;
-  SetLength(Header, L + 2);
+  SetLength(Header, L + 2); // heap manager is likely to keep in-place
   PWord(PAnsiChar(pointer(Header)) + L)^ := EOLW;
 end;
 
@@ -2624,13 +2707,22 @@ function HttpRequestLength(aHeaders: PUtf8Char; aHeadersLen: PPtrInt): PUtf8Char
 var
   len, s: PtrInt;
 begin
-  result := FindNameValuePointer(aHeaders, 'CONTENT-RANGE: ', len);
+  result := FindNameValuePointer(aHeaders, 'CONTENT-RANGE:', len);
   if result = nil then // no range
-    result := FindNameValuePointer(aHeaders, 'CONTENT-LENGTH: ', len)
+  begin
+    result := FindNameValuePointer(aHeaders, 'CONTENT-LENGTH:', len);
+    if result = nil then
+      exit;
+    if len = 0 then
+    begin
+      result := nil;
+      exit;
+    end;
+  end
   else
   begin // content-range: bytes 100-199/3083 -> extract 3083
     s := len;
-    while true do
+    while s > 0 do
       case result[s - 1] of
         '/':
           break;
@@ -2640,6 +2732,12 @@ begin
         result := nil; // RFC 7233 #2.3 may return 'Content-Range: bytes 0-0/*'
         exit;
       end;
+    if (s = 0) or
+       (s = len) then
+    begin
+      result := nil;
+      exit;
+    end;
     inc(result, s);
     dec(len, s);
   end;
@@ -2723,6 +2821,28 @@ end;
 function IsHead(const method: RawUtf8): boolean;
 begin
   result := PCardinal(method)^ = HEAD_32;
+end;
+
+function IsIdempotent(const method: RawUtf8): boolean;
+begin
+  case length(method) of // exact method names, including their suffix
+    3:
+      result := (PCardinal(method)^ = GET_24) or
+                (PCardinal(method)^ = PUT_24);
+    4:
+      result := PCardinal(method)^ = HEAD_32;
+    5:
+      result := (PCardinal(method)^ = TRAC_32) and
+                (method[5] = 'E');
+    6:
+      result := (PCardinal(method)^ = DELE_32) and
+                (PWord(PAnsiChar(method) + 4)^ = $4554); // TE
+    7:
+      result := (PCardinal(method)^ = OPTI_32) and
+                (PCardinal(PAnsiChar(method) + 4)^ = $00534e4f); // ONS#0
+  else
+    result := false;
+  end;
 end;
 
 function IsUrlFavIcon(P: PUtf8Char): boolean;
@@ -3106,8 +3226,12 @@ end;
 
 procedure THttpRequestContext.ContentInputDone;
 begin
+  ContentStreamOptions := []; // input options must not affect response output
   if not (rfContentStreamNeedFree in ResponseFlags) then
-    exit; // not a server-owned TOnHttpServerBodyDownload input stream
+  begin
+    ContentStream := nil; // borrowed input remains with its owner
+    exit;
+  end;
   ContentInputStream := ContentStream; // released by ProcessDone
   exclude(ResponseFlags, rfContentStreamNeedFree);
   ContentStream := nil; // input only: don't interfere with the response
@@ -3125,6 +3249,7 @@ end;
 
 procedure THttpRequestContext.ProcessDone;
 begin
+  ContentStreamOptions := [];
   if rfContentStreamNeedFree in ResponseFlags then
   begin // ensure no leak on (reused) broken connection
     FreeAndNilSafe(ContentStream);
@@ -3152,6 +3277,8 @@ begin
   HeaderFlags := [];
   ProcessDone; // ContentStream.Free + DeleteFile(ContentInputName)
   ResponseFlags := [];
+  if hroStrictRequestHost in Options then
+    FastAssignNew(Host);
   Options := [];
   HeadCustom := [];
   FastAssignNew(Headers); // note: too soon for CommandUri (needed e.g. by logs)
@@ -3237,19 +3364,197 @@ begin
   result := HTTP_RANGENOTSATISFIABLE;
 end;
 
+function HttpParseHostAuthority(const Authority: RawUtf8;
+  var Host, Port: RawUtf8): boolean;
+var
+  i, n, last: PtrInt;
+  p: cardinal;
+  name: RawUtf8;
+begin
+  result := false;
+  Host := '';
+  Port := '';
+  n := length(Authority);
+  if n = 0 then
+    exit;
+  if Authority[1] = '[' then
+  begin
+    last := PosExChar(']', Authority);
+    if last < 3 then
+      exit;
+    name := copy(Authority, 1, last);
+    if not NetIsIP6(pointer(name)) then
+      exit;
+  end
+  else
+  begin
+    last := 0;
+    while last < n do
+    begin
+      if Authority[last + 1] = ':' then
+        break;
+      if not (Authority[last + 1] in
+        ['a'..'z', 'A'..'Z', '0'..'9', '.', '-', '_']) then
+        exit;
+      inc(last);
+    end;
+    if last = 0 then
+      exit;
+    name := copy(Authority, 1, last);
+  end;
+  if last < n then
+  begin
+    if (Authority[last + 1] <> ':') or
+       (n - last < 2) or
+       (n - last > 6) then
+      exit;
+    p := 0;
+    for i := last + 2 to n do
+    begin
+      if not (Authority[i] in ['0'..'9']) then
+        exit;
+      p := p * 10 + ord(Authority[i]) - ord('0');
+    end;
+    if (p = 0) or
+       (p > 65535) then
+      exit;
+    Port := copy(Authority, last + 2, MaxInt);
+  end;
+  Host := name;
+  result := true;
+end;
+
+function THttpRequestContext.ParseStrictFramingHeader(P: PUtf8Char;
+  PLen: PtrInt; out Header: THttpHeader): boolean;
+var
+  colon, v, e, q: PUtf8Char;
+  left: PtrInt;
+  len: Int64;
+  digit: integer;
+  authority, name, port: RawUtf8;
+begin
+  result := false;
+  if PLen <= 0 then
+    exit;
+  // validate the header charset
+  colon := PosChar(P, PLen, ':');
+  if (colon = nil) or
+     not HttpTokenValid(P, colon - P) then
+    exit;
+  v := colon + 1;
+  e := P + PLen;
+  q := v;
+  while q < e do
+  begin
+    if ((q^ < ' ') and
+        (q^ <> #9)) or
+       (q^ = #127) then
+      exit;
+    inc(q);
+  end;
+  while (v < e) and
+        (v^ in [' ', #9]) do
+    inc(v);
+  while (e > v) and
+        (e[-1] in [' ', #9]) do
+    dec(e);
+  // match the exact field names, independently of the fast legacy classifier
+  if (hroStrictRequestHost in Options) and
+     (colon - P = 4) and
+     IdemPChar(P, 'HOST:') then
+  begin
+    Header := hhHost;
+    if (Host <> '') or
+       (v = e) then
+      exit; // duplicate or empty Host, including an identical duplicate
+    FastSetString(authority, v, e - v);
+    if not HttpParseHostAuthority(authority, name, port) then
+      exit;
+  end
+  else if (colon - P = 10) and
+          IdemPChar(P, 'CONNECTION:') then
+  begin
+    Header := hhConnection;
+    left := e - v;
+    while (v <> nil) and
+          (left > 0) do
+      case GetNextItemBufferLen(v, left, ',', q, {TrimValue=}true) of
+        5: if IdemPChar(q, 'CLOSE') then
+             include(HeaderFlags, hfConnectionClose);
+        7: if IdemPChar(q, 'UPGRADE') then
+             include(HeaderFlags, hfConnectionUpgrade);
+       10: if IdemPChar(q, 'KEEP-ALIVE') then
+             include(HeaderFlags, hfConnectionKeepAlive);
+      end;
+  end
+  else if (colon - P = 14) and
+          IdemPChar(P, 'CONTENT-LENGTH:') then
+  begin
+    Header := hhContentLength;
+    if (ContentLength >= 0) or
+       (hfTransferChunked in HeaderFlags) or
+       (v = e) then
+      exit; // reject duplicate lengths, including equal values, and CL + TE
+    len := 0;
+    while v < e do
+    begin
+      if not (v^ in ['0' .. '9']) then
+        exit;
+      digit := ord(v^) - ord('0');
+      if len > (High(Int64) - digit) div 10 then
+        exit;
+      len := len * 10 + digit;
+      inc(v);
+    end;
+    ContentLength := len;
+  end
+  else if (colon - P = 17) and
+       IdemPChar(P, 'TRANSFER-ENCODING:') then
+  begin
+    Header := hhTransferEncoding;
+    if (ContentLength >= 0) or
+       (hfTransferChunked in HeaderFlags) or
+       (e - v <> 7) or
+       not IdemPChar(v, 'CHUNKED') then
+      exit; // only a single chunked coding is supported
+    include(HeaderFlags, hfTransferChunked);
+  end
+  else
+  begin
+    Header := KnownHttpHeader(P);
+    if (Header in [hhContentLength, hhTransferEncoding, hhConnection]) or
+       ((hroStrictRequestHost in Options) and
+        (Header = hhHost)) then
+      Header := hhUnknown; // no approximate match for framing fields
+  end;
+  result := true;
+end;
+
 procedure THttpRequestContext.ParseHeader(P: PUtf8Char; PLen: PtrInt;
   HeadersUnFiltered: boolean);
 var
   P1, P2: PUtf8Char;
+  header: THttpHeader;
 begin
   if P = nil then
     exit; // avoid unexpected GPF in case of wrong usage
   P2 := P;
-  case KnownHttpHeader(P) of // FPC will generate jmp table here
+  if hroStrictFramingHeaders in Options then
+  begin
+    if not ParseStrictFramingHeader(P, PLen, header) then
+    begin
+      State := hrsErrorRejected;
+      exit;
+    end;
+  end
+  else
+    header := KnownHttpHeader(P);
+  case header of // FPC will generate jmp table here
     hhContentLength:
       begin
         // 'CONTENT-LENGTH:'
-        ContentLength := GetInt64(P + 16);
+        if not (hroStrictFramingHeaders in Options) then
+          ContentLength := GetInt64(P + 15);
         if not HeadersUnFiltered then
           exit;
       end;
@@ -3309,9 +3614,15 @@ begin
         // always add to headers - 'host:' sometimes parsed directly
       end;
     hhConnection: // connection: close/upgrade/keep-alive
+      if hroStrictFramingHeaders in Options then
+      begin
+        if not HeadersUnFiltered then
+          exit;
+      end
+      else
       begin
         // 'CONNECTION: '
-        inc(P, 12);
+        P := GotoNextNotSpace(P + 11);
         case PCardinal(P)^ or $20202020 of
           ord('c') + ord('l') shl 8 + ord('o') shl 16 + ord('s') shl 24:
             begin
@@ -3339,7 +3650,7 @@ begin
               begin
                 repeat
                   inc(P);
-                until P^ <> ' ';
+                until not (P^ in [' ', #9]);
                 if PCardinal(P)^ or $20202020 =
                   ord('u') + ord('p') shl 8 + ord('g') shl 16 + ord('r') shl 24 then
                   // 'CONNECTION: KEEP-ALIVE, UPGRADE'
@@ -3384,13 +3695,14 @@ begin
     hhAuthorization:
       begin
         include(HeaderFlags, hfHasAuthorization);
-        if (PCardinal(P + 12)^ or $20202020 =
-          ord('n') + ord(':') shl 8 + ord(' ') shl 16 + ord('b') shl 24) and
-           (PCardinal(P + 16)^ or $20202020 =
-          ord('e') + ord('a') shl 8 + ord('r') shl 16 + ord('e') shl 24) and
-           (PWord(P + 20)^ or $2020 = ord('r') + ord(' ') shl 8) then
+        P := GotoNextNotSpace(P + 14);
+        if (PCardinal(P)^ or $20202020 =
+              ord('b') + ord('e') shl 8 + ord('a') shl 16 + ord('r') shl 24) and
+           (PWord(P + 4)^ or $2020 =
+              ord('e') + ord('r') shl 8) and
+           (P[6] = ' ') then
           // 'AUTHORIZATION: BEARER '
-          GetTrimmed(P + 22, P2, PLen, BearerToken, {nointern=}true);
+          GetTrimmed(P + 7, P2, PLen, BearerToken, {nointern=}true);
         // always allow FindNameValue(..., HEADER_BEARER_UPPER, ...) search
       end;
     hhRangeBytes:
@@ -3399,7 +3711,7 @@ begin
       else
       begin
         // 'RANGE: BYTES='
-        P1 := GotoNextNotSpace(P + 13); // use pointer on stack
+        P1 := GotoNextNotSpace(GotoNextNotSpace(P + 6) + 6);
         if P1^ in ['0' ..'9'] then      // only positive offset, as http.sys
         begin
           RangeOffset := GetNextRange(P1);
@@ -3448,15 +3760,24 @@ begin
           exit;
       end;
     hhTransferEncoding:
-      if (PCardinal(P + 18)^ or $20202020 =
-          ord(' ') + ord('c') shl 8 + ord('h') shl 16 + ord('u') shl 24) and
-         (PCardinal(P + 22)^ or $20202020 =
-          ord('n') + ord('k') shl 8 + ord('e') shl 16 + ord('d') shl 24) then
+      if hroStrictFramingHeaders in Options then
       begin
-        // 'TRANSFER-ENCODING: CHUNKED'
-        include(HeaderFlags, hfTransferChunked);
         if not HeadersUnFiltered then
           exit;
+      end
+      else
+      begin
+        P := GotoNextNotSpace(P + 18);
+        if (PCardinal(P)^ or $20202020 =
+              ord('c') + ord('h') shl 8 + ord('u') shl 16 + ord('n') shl 24) and
+           (PCardinal(P + 3)^ or $20202020 =
+                ord('n') + ord('k') shl 8 + ord('e') shl 16 + ord('d') shl 24) then
+        begin
+          // 'TRANSFER-ENCODING: CHUNKED'
+          include(HeaderFlags, hfTransferChunked);
+          if not HeadersUnFiltered then
+            exit;
+        end;
       end;
     hhLastModified:
       // 'LAST-MODIFIED: Sat, 10 Feb 2024 10:10:38 GMT'
@@ -3613,6 +3934,11 @@ begin
     end;
   end;
   // extract CommandUri and check HTTP/1.x trailer
+  if (hroStrictRequestHost in Options) and
+     (P^ <> '/') then
+    // virtual-host reverse proxy only accepts origin-form request targets:
+    // do not discard an absolute-form authority before comparing Host
+    exit;
   if (PCardinal(P)^ = HTTP__32) and
      (PCardinal(P + 3)^ = ord('p') + HTTP__24 shl 8) then // absolute-URI
   begin
@@ -3677,10 +4003,14 @@ begin // caller ensured P <> nil
     end;
     if not (hh in [hhConnection, hhTransferEncoding]) and
        not (Chunked and
-         ((hh in [hhContentLength, hhAcceptRangeBytes]) or
+         ((hh = hhContentLength) or
           ((hh = hhUnknown) and
-           (IdemPCharSep(P, 'CONTENT-LENGTH:|CONNECTION:|' +
-             'CONTENT-RANGE:|ACCEPT-RANGES:|') >= 0)))) then
+           (IdemPCharSep(P, 'CONTENT-LENGTH:|CONNECTION:') >= 0)))) and
+       not (Chunked and
+         not (hroProxyContent in Options) and
+         ((hh = hhAcceptRangeBytes) or
+          ((hh = hhUnknown) and
+           (IdemPCharSep(P, 'CONTENT-RANGE:|ACCEPT-RANGES:') >= 0)))) then
     begin
       Head.Append(P, len);
       Head.AppendCRLF; // normalize CR/LF endings
@@ -3766,12 +4096,49 @@ begin
   end;
 end;
 
-function THttpRequestContext.DoProcessReadBody(var st: TProcessParseLine): boolean;
+function THttpRequestContext.ReadChunkSize(const st: TProcessParseLine): boolean;
+begin
+  result := false;
+  if (hroStrictFramingHeaders in Options) and
+     ((st.LineLen = 0) or
+      (ConvertHexToBin[st.Line^] > 15)) then
+  begin
+    State := hrsErrorRejected;
+    exit;
+  end;
+  fContentLeft := ParseHex0x(pointer(st.Line), {no0x=}true);
+  if (fContentLeft > MaxHttpChunkSize) or
+     (fContentLeft > High(Int64) - ContentLength) or
+     ((ContentMaxSize > 0) and
+      (fContentLeft > ContentMaxSize - ContentLength)) then
+    State := hrsErrorPayloadTooLarge
+  else
+  begin
+    inc(ContentLength, fContentLeft);
+    result := true;
+  end;
+end;
+
+function THttpRequestContext.ReadBodySize(var st: TProcessParseLine): PtrInt;
 begin
   if st.Len < fContentLeft then
-    st.LineLen := st.Len
+    result := st.Len
   else
-    st.LineLen := fContentLeft;
+    result := fContentLeft;
+end;
+
+procedure THttpRequestContext.AdvanceReadBody(var st: TProcessParseLine);
+begin
+  inc(st.P, st.LineLen); // consume the body bytes (e.g. for pipelining)
+  dec(st.Len, st.LineLen);
+  dec(fContentLeft, st.LineLen);
+end;
+
+function THttpRequestContext.DoProcessReadBody(var st: TProcessParseLine): boolean;
+var
+  written: integer;
+begin
+  st.LineLen := ReadBodySize(st);
   if ContentStream = nil then
   begin
     if Content = '' then // we need to allocate the result memory buffer
@@ -3788,8 +4155,30 @@ begin
     inc(fContentPos, st.LineLen);
   end
   else
-    try // sub funct?
-      ContentStream.WriteBuffer(st.P^, st.LineLen);
+    try
+      if hosNonBlocking in ContentStreamOptions then
+      begin
+        if st.LineLen <> 0 then
+        begin
+          written := ContentStream.Write(st.P^, st.LineLen);
+          if (written < 0) or
+             (written > st.LineLen) then
+          begin
+            State := hrsErrorContentStreamWrite;
+            result := false;
+            exit;
+          end;
+          st.LineLen := written;
+          if written = 0 then
+          begin
+            State := hrsGetBodyStreamWait;
+            result := false;
+            exit; // retain all unconsumed input
+          end;
+        end;
+      end
+      else
+        ContentStream.WriteBuffer(st.P^, st.LineLen);
     except
       on EStreamError do
       begin
@@ -3798,9 +4187,7 @@ begin
         exit;
       end;
     end;
-  inc(st.P, st.LineLen); // consume the body bytes (e.g. for pipelining)
-  dec(st.Len, st.LineLen);
-  dec(fContentLeft, st.LineLen);
+  AdvanceReadBody(st);
   result := true;
 end;
 
@@ -3810,7 +4197,7 @@ var
   previous: THttpRequestState;
   bytes: Int64;
 begin
-  result := false; // not enough input
+  result := false; // not enough input or sink temporarily full
   if st.Len = 0 then
     exit;
   previous := State;
@@ -3858,34 +4245,25 @@ begin
       hrsGetBodyChunkedHexNext:
         if ProcessParseLine(st) then
         begin
-          fContentLeft := ParseHex0x(PAnsiChar(st.Line), {noOx=}true);
+          if not ReadChunkSize(st) then
+            break;
           if fContentLeft <> 0 then
-            if fContentLeft > MaxHttpChunkSize then // allow up to 256 MB chunk
-              State := hrsErrorPayloadTooLarge
-            else
+          begin
+            if ContentStream = nil then
             begin
-              if (ContentMaxSize > 0) and
-                 (ContentLength + fContentLeft > ContentMaxSize) then
+              // reserve appended chunk size to Content memory buffer
+              bytes := length(Content) + fContentLeft;
+              if bytes > MaxHttpInMemSize then // 1GB in memory max
               begin
-                State := hrsErrorPayloadTooLarge; // e.g. spool disk overflow
+                State := hrsErrorPayloadTooLarge; // avoid memory overflow
                 break;
               end;
-              if ContentStream = nil then
-              begin
-                // reserve appended chunk size to Content memory buffer
-                bytes := length(Content) + fContentLeft;
-                if bytes > MaxHttpInMemSize then // 1GB in memory max
-                begin
-                  State := hrsErrorPayloadTooLarge; // avoid memory overflow
-                  break;
-                end;
-                SetLength(Content, bytes); // realloc to append new chunk
-                // append at the previous end, not after the reallocated buffer
-                fContentPos := @PByteArray(Content)[bytes - fContentLeft];
-              end;
-              inc(ContentLength, fContentLeft);
-              State := hrsGetBodyChunkedData;
-            end
+              SetLength(Content, bytes); // realloc to append new chunk
+              // append at the previous end, not after the reallocated buffer
+              fContentPos := @PByteArray(Content)[bytes - fContentLeft];
+            end;
+            State := hrsGetBodyChunkedData;
+          end
           else
             State := hrsGetBodyChunkedDataLastLine; // ends with last void chunk
         end
@@ -3893,14 +4271,37 @@ begin
           break // notify the rejection now, not on the next input
         else
           exit; // not enough input
-      hrsGetBodyChunkedData:
+      hrsGetBodyStreamWait:
         begin
-          if not DoProcessReadBody(st) then
-            break; // hrsErrorPayloadTooLarge or hrsErrorContentStreamWrite
-          if fContentLeft = 0 then
-            State := hrsGetBodyChunkedDataVoidLine
+          if hfTransferChunked in HeaderFlags then
+            State := hrsGetBodyChunkedData
           else
-            exit; // not enough input
+            State := hrsGetBodyContentLengthNext;
+          previous := State; // resume the same body offset, not a new parser event
+        end;
+      hrsGetBodyChunkedData,
+      hrsGetBodyContentLengthFirst,
+      hrsGetBodyContentLengthNext:
+        begin
+          if State = hrsGetBodyContentLengthFirst then
+            fContentLeft := ContentLength;
+          if not DoProcessReadBody(st) then
+            if State = hrsGetBodyStreamWait then
+              exit // false: wait for the sink, not the socket
+            else
+              break; // notify the error state
+          if fContentLeft = 0 then
+            if State = hrsGetBodyChunkedData then
+              State := hrsGetBodyChunkedDataVoidLine
+            else
+              State := hrsWaitProcessing // possibly pipelined input remains
+          else
+          begin
+            if State = hrsGetBodyContentLengthFirst then
+              State := hrsGetBodyContentLengthNext;
+            if st.Len = 0 then
+              exit; // need input; otherwise continue after a positive short write
+          end;
         end;
       hrsGetBodyChunkedDataVoidLine:
         if ProcessParseLine(st) then
@@ -3918,8 +4319,8 @@ begin
             State := hrsWaitProcessing
           else
           begin
-            // The last chunk set fContentLeft to zero. Bound all trailer fields
-            // and their delimiters to one header line's budget on both paths.
+            // the last chunk set fContentLeft to zero: bound all trailer fields
+            // and their delimiters to one header line's budget on both paths
             inc(fContentLeft, st.LineLen + 2);
             if fContentLeft > MaxHttpHeaderLineSize then
               State := hrsErrorPayloadTooLarge;
@@ -3928,19 +4329,6 @@ begin
           break // notify the rejection now, not on the next input
         else
           exit; // not enough input
-      hrsGetBodyContentLengthFirst,
-      hrsGetBodyContentLengthNext:
-        begin
-          if fContentLeft = 0 then
-            fContentLeft := ContentLength;
-          if not DoProcessReadBody(st) then
-            break; // hrsErrorPayloadTooLarge or hrsErrorContentStreamWrite
-          State := hrsGetBodyContentLengthNext;
-          if fContentLeft = 0 then     // reached end of Content-Length body
-            State := hrsWaitProcessing // notice: st.Len<>0 if pipelining
-          else
-            exit; // not enough input
-        end;
     else
       State := hrsErrorMisuse; // out of context State for input
     end;
@@ -4007,7 +4395,10 @@ begin
   if Chunked then
   begin
     // unknown length: HTTP/1.1 chunks it, HTTP/1.0 closes the connection
-    ContentLength := 0;
+    if ContentStream = nil then
+      ContentLength := 0
+    else if not (hroProxyContent in Options) then
+      result^.AppendShort('Accept-Ranges: none'#13#10);
     if rfHttp10 in ResponseFlags then
       include(HeaderFlags, hfConnectionClose)
     else
@@ -4101,7 +4492,7 @@ begin
         begin
           // single socket send() is possible (body fits in the sending buffer)
           result := @Process; // DoRequest will use the Process buffer
-          Process.Reserve(Head.Len + ContentLength);
+          Process.Reserve(Head.Len + ContentLength + 32); // Append overhead
           Process.Append(Head.Buffer, Head.Len);
           Process.Append(fContentPos, ContentLength);
           Content := ''; // release ASAP
@@ -4119,28 +4510,84 @@ end;
 
 function THttpRequestContext.ProcessBody(var Dest: TRawByteStringBuffer;
   MaxSize: PtrInt): THttpRequestProcessBody;
+const
+  CHUNK_PREFIX = 10; // eight hex digits and crlf
+var
+  buf: PRawByteStringBuffer;
+  framed: boolean;
 begin
   result := hrpAbort;
   // send in the background up to MaxSize (128/256KB typical) content
-  if ContentLength < MaxSize then
-    MaxSize := ContentLength;
+  if ContentLength >= 0 then
+  begin
+    if ContentLength < MaxSize then
+      MaxSize := ContentLength;
+  end
+  else if (ContentStream = nil) or
+          not (hosNonBlocking in ContentStreamOptions) then
+    exit;
   if MaxSize <= 0 then
     exit; // paranoid abort on server logic failure
   if ContentStream <> nil then
   begin
-    Process.Reserve(MaxSize);
-    MaxSize := ContentStream.Read(Process.Buffer^, MaxSize);
+    framed := (ContentLength < 0) and
+              not (rfHttp10 in ResponseFlags);
+    // read straight into the reusable sending buffer when it is empty
+    buf := @Dest;
+    if Dest.Len <> 0 then
+      buf := @Process; // preserve any pending output
+    if framed then
+    begin
+      buf^.Reserve(MaxSize + CHUNK_PREFIX + 32);
+      MaxSize := ContentStream.Read(PByteArray(buf^.Buffer)[CHUNK_PREFIX], MaxSize);
+    end
+    else
+    begin
+      buf^.Reserve(MaxSize + 32);
+      MaxSize := ContentStream.Read(buf^.Buffer^, MaxSize);
+    end;
     if MaxSize <= 0 then
-      exit; // unexpected EOF (e.g. file truncated meanwhile): abort, since
-            // returning hrpSend would loop forever on this missing content
-    Dest.Append(Process.Buffer, MaxSize);
+    begin
+      if (MaxSize = 0) and
+         (hosNonBlocking in ContentStreamOptions) then
+        result := hrpWait
+      else if (MaxSize = STREAM_READ_EOF) and
+              (ContentLength < 0) then
+      begin
+        ContentLength := 0;
+        if framed then
+        begin
+          Dest.AppendShort('0'#13#10#13#10);
+          result := hrpSend;
+        end
+        else
+        begin
+          State := hrsResponseDone;
+          result := hrpDone;
+        end;
+      end;
+      exit;
+    end;
+    if framed then
+    begin
+      // fixed-width hex allows direct read into the frame
+      buf^.AppendShort(CardinalToHexShort(MaxSize));
+      buf^.AppendCRLF;
+      inc(buf^.Len, MaxSize);
+      buf^.AppendCRLF;
+    end
+    else
+      buf^.Len := MaxSize;
+    if buf <> @Dest then
+      Dest.Append(buf^.Buffer, buf^.Len);
   end
   else
   begin
     Dest.Append(fContentPos, MaxSize);
     inc(fContentPos, MaxSize);
   end;
-  dec(ContentLength, MaxSize);
+  if ContentLength >= 0 then
+    dec(ContentLength, MaxSize);
   result := hrpSend;
 end;
 
@@ -4148,6 +4595,7 @@ function THttpRequestContext.ProcessBody(Source: THandle;
   var Dest: TRawByteStringBuffer; MaxSize: PtrInt): THttpRequestProcessBody;
 var
   offs, avail: Int64;
+  buf: PRawByteStringBuffer;
 begin
   result := hrpAbort;
   // check current state of the progressive/partial file
@@ -4195,8 +4643,12 @@ begin
     MaxSize := ContentLength;
   if MaxSize <= 0 then
     exit; // paranoid abort on server logic failure
-  Process.Reserve(MaxSize);
-  MaxSize := FileRead(Source, Process.Buffer^, MaxSize);
+  // same direct read as the TStream overload, with an append fallback
+  buf := @Dest;
+  if Dest.Len <> 0 then
+    buf := @Process;
+  buf^.Reserve(MaxSize + 32);
+  MaxSize := FileRead(Source, buf^.Buffer^, MaxSize);
   if MaxSize <= 0 then
   begin
     if MaxSize = 0 then
@@ -4204,7 +4656,10 @@ begin
     exit;
   end;
   inc(fProgressivePosition, MaxSize);
-  Dest.Append(Process.Buffer, MaxSize);
+  if buf = @Dest then
+    Dest.Len := MaxSize
+  else
+    Dest.Append(buf^.Buffer, MaxSize);
   dec(ContentLength, MaxSize);
   result := hrpSend;
 end;
@@ -4220,11 +4675,15 @@ begin
   if rfContentStreamNeedFree in ResponseFlags then
     FreeAndNilSafe(ContentStream);
   exclude(ResponseFlags, rfContentStreamNeedFree);
+  ContentStreamOptions := [];
   ContentLength := aLength;
+  if hosNonBlocking in aOptions then
+    include(aOptions, hosNoRange);
   if hosNoRange in aOptions then
   begin
-    // this stream can only be read forward: no Range: support at all
-    AppendLine(ResponseHeaders, ['Accept-Ranges: none']);
+    // a proxy forwards the origin's range decision, without seeking locally
+    if not (hroProxyContent in Options) then
+      AppendLine(ResponseHeaders, ['Accept-Ranges: none']);
     // ignoring the range means a whole 200 response, and not a 206 without
     // any Content-Range:, which rfWantRange would otherwise produce
     exclude(ResponseFlags, rfWantRange);
@@ -4252,6 +4711,7 @@ begin
   if not (hosNoRange in aOptions) then
     include(ResponseFlags, rfAcceptRange);
   ContentStream := aStream;
+  ContentStreamOptions := aOptions;
   if hosOwned in aOptions then
     include(ResponseFlags, rfContentStreamNeedFree);
 end;
@@ -4263,6 +4723,7 @@ var
   h: THandle;
 begin
   result := HTTP_NOTFOUND;
+  ContentStreamOptions := [];
   Content := '';
   if FileName = '' then
     exit;
@@ -4432,6 +4893,12 @@ begin
         Http.State := hrsErrorPayloadTooLarge;
       break;
     end;
+    if (hroHeadersSanitize in Http.Options) and
+       (StrLen(PUtf8Char(@line)) <> len) then
+    begin
+      Http.State := hrsErrorRejected;
+      break;
+    end;
     Http.ParseHeader(@line, len, HeadersUnFiltered);
   until Http.State <> hrsNoStateMachine;
   if Http.State = hrsNoStateMachine then
@@ -4448,7 +4915,7 @@ end;
 procedure THttpSocket.GetBody(DestStream: TStream);
 var
   chunk: RawUtf8;
-  len: PtrInt;
+  len: cardinal;
   bytes: Int64;
   chunksize: TTemp32; // 32 bits chunk length in hexa
 begin
@@ -4480,14 +4947,14 @@ begin
         until false;
         break;
       end;
-      if len > MaxHttpChunkSize then // allow up to 256 MB chunk
+      if len > cardinal(MaxHttpChunkSize) then // allow up to 256 MB chunk
         ESizeOverflow.RaiseFmt(self, 'GetBody: chunk len=%d', [len]);
       if (Http.ContentMaxSize > 0) and
          (Http.ContentLength + len > Http.ContentMaxSize) then
         ESizeOverflow.RaiseFmt(self, 'GetBody: chunked', []);
       if DestStream <> nil then
       begin
-        if length({%H-}chunk) < len then
+        if cardinal(length({%H-}chunk)) < len then
           FastSetString(chunk, nil, len + len shr 3); // +shr 3 to avoid realloc
         SockInRead(pointer(chunk), len);
         DestStream.WriteBuffer(pointer(chunk)^, len);
@@ -4877,23 +5344,23 @@ begin
   if Handle304NotModified then
   begin
     result := HTTP_NOTMODIFIED;
-    if FileLastModified > 0 then
+    h := FindNameValuePointer(pointer(fInHeaders), 'IF-NONE-MATCH:', hl);
+    if h <> nil then
     begin
-      h := FindNameValuePointer(pointer(fInHeaders), 'IF-MODIFIED-SINCE: ', hl);
+      e := FindNameValuePointer(pointer(fOutCustomHeaders), 'ETAG:', el);
+      if (e <> nil) and
+         CsvContains(e, h, el, hl, ',', {casesens=}true, {trim=}true) then
+        exit;
+    end
+    else if FileLastModified > 0 then
+    begin
+      h := FindNameValuePointer(pointer(fInHeaders), 'IF-MODIFIED-SINCE:', hl);
       if h <> nil then
       begin
         UnixMSTimeUtcToHttpDate(FileLastModified, date);
         if IdemPropName(date, h, hl) then
           exit;
       end;
-    end;
-    e := FindNameValuePointer(pointer(fOutCustomHeaders), 'ETAG: ', el);
-    if e <> nil then
-    begin
-      h := FindNameValuePointer(pointer(fInHeaders), 'IF-NONE-MATCH: ', hl);
-      if (h <> nil) and
-         CsvContains(e, h, el, hl, ',', {casesens=}true, {trim=}true) then
-        exit;
     end;
   end;
   result := HTTP_SUCCESS;
@@ -4939,29 +5406,34 @@ begin
   if aStream = nil then
     exit;
   fOutContentStreamOpt := aOptions;
-  if aStream.InheritsFrom(TStreamWithNoSeek) then
-    include(fOutContentStreamOpt, hosNoRange); // detected: no Range: support
-  // capture the initial position now: it is the origin of any later Range:,
-  // and both Position and Size may raise on a stream which has none - note
-  // that a TStreamWithNoSeek does allow to read its position, just not to
-  // change it, so a partially consumed one still reports the correct length
-  fOutContentStreamPos := 0;
-  try
-    fOutContentStreamPos := aStream.Position;
-    if aContentLength < 0 then
-      // as ContentFromFile() does with the file size: send up to the end
-      aContentLength := aStream.Size - fOutContentStreamPos;
-  except
-    // a stream with no Position/Size at all: send it sequentially, and let
-    // the caller-supplied aContentLength be the only length we know
-    include(fOutContentStreamOpt, hosNoRange);
-    fOutContentStreamPos := 0;
-  end;
-  if aContentLength < 0 then
+  if hosNonBlocking in aOptions then
+    // a growing stream has no stable Size and is always read sequentially
+    include(fOutContentStreamOpt, hosNoRange)
+  else
   begin
-    // a stream with no Size and no supplied length: the send loop always
-    // emits a Content-Length:, so fail here instead of a silent empty body
-    OutContentStreamDiscard; // release it if we own it
+    if aStream.InheritsFrom(TStreamWithNoSeek) then
+      include(fOutContentStreamOpt, hosNoRange); // detected: no Range: support
+    // capture the initial position now: it is the origin of any later Range:,
+    // and both Position and Size may raise on a stream which has none - note
+    // that a TStreamWithNoSeek does allow to read its position, just not to
+    // change it, so a partially consumed one still reports the correct length
+    try
+      fOutContentStreamPos := aStream.Position;
+      if aContentLength < 0 then
+        // as ContentFromFile() does with the file size: send up to the end
+        aContentLength := aStream.Size - fOutContentStreamPos;
+    except
+      // a stream with no Position/Size at all: send it sequentially, and let
+      // the caller-supplied aContentLength be the only length we know
+      include(fOutContentStreamOpt, hosNoRange);
+      fOutContentStreamPos := 0;
+    end;
+  end;
+  if (aContentLength < 0) and
+     not ((aContentLength = -1) and
+          (hosNonBlocking in aOptions)) then
+  begin
+    OutContentStreamDiscard;
     result := HTTP_SERVERERROR;
     exit;
   end;
@@ -4990,8 +5462,9 @@ begin
     exit;
   // this server can not stream a response body: read it as a regular content,
   // but only up to the size we would keep in memory for a static file
-  if fOutContentStreamLength > HttpContentFromFileSizeInMemory then
-    result := false // too big to be buffered by this kind of server
+  if (hosNonBlocking in fOutContentStreamOpt) or
+     (fOutContentStreamLength > HttpContentFromFileSizeInMemory) then
+    result := false // can't wait for notifications or buffer a huge body
   else if fOutContentStreamLength <> 0 then
     try
       result := StreamReadAll(fOutContentStream,

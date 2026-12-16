@@ -1821,7 +1821,7 @@ begin
   dec(signature); // constant was +1 to avoid finding it in the exe
   madeBy := ZIP_VERSION[NeedZip64];
   extFileAttr := $A0; // archive, normal (ignored by most readers)
-  fileInfo.neededVersion := madeBy;
+  fileInfo.neededVersion := ToByte(madeBy);
 end;
 
 function TFileHeader.LocateExtra(aID: word): pointer;
@@ -2885,7 +2885,7 @@ begin
     dec(lh64.Signature);
     lh64.recordsize := SizeOf(lh64) - SizeOf(lh64.signature) - SizeOf(lh64.recordsize);
     lh64.madeBy := ZIP_VERSION[{zip64=}true];
-    lh64.neededVersion := lh64.madeBy;
+    lh64.neededVersion := ToByte(lh64.madeBy);
     lh64.thisFiles := Count;
     lh64.totalFiles := Count;
     loc64.signature := LASTHEADERLOCATOR64_SIGNATURE_INC;
@@ -3985,12 +3985,7 @@ begin
         FS.Free; // close before rename, notably on Windows
       end;
       if result then
-      begin
-        if FileExists(Dest) then
-          result := DeleteFile(Dest);
-        if result then
-          result := RenameFile(Partial, Dest);
-      end;
+        result := ReplaceFile(Partial, Dest);
     finally
       if not result then
         DeleteFile(Partial); // invalid tag / bad CRC / exception
@@ -4556,8 +4551,8 @@ type
   public
     /// set AlgoID = 9 as genuine byte identifier for .gz (even if not used)
     constructor Create; override;
-    /// this method raises EAlgoCompress because we don't know the Comp length
-    function AlgoDecompressDestLen(Comp: pointer): integer; override;
+    /// this raw method raises EAlgoCompress: use DecompressHeader() for .gz
+    function AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer; override;
     // those other methods are properly implemented for .gz content
     function AlgoCompressDestLen(PlainLen: integer): integer; override;
     function AlgoCompress(Plain: pointer; PlainLen: integer;
@@ -4608,9 +4603,9 @@ begin
    result := GZWrite(Plain, Comp, PlainLen, fCompressionLevel);
 end;
 
-function TAlgoGZ.AlgoDecompressDestLen(Comp: pointer): integer;
+function TAlgoGZ.AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer;
 begin
-  // .gz has the length at the end of the file, with no way of knowing its size
+  // preserve the forced-format API: DecompressHeader() handles .gz
   EnsureAlgoHasNoForcedFormat('AlgoDecompressDestLen');
   result := 0; // make compiler happy
 end;

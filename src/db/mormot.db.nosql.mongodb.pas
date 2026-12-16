@@ -2482,7 +2482,7 @@ begin
   while item.FromNext(bson) do
     case item.NameLen of
       2:
-        if cardinal(PWord(item.Name)^) = _ID16 then
+        if cardinal(PWord(item.Name)^) and $dfdf = _ID16 then
           // fCursorID<>0 if getMore is needed
           fCursorID := item.ToInteger;
       9:
@@ -2779,7 +2779,7 @@ begin
   fClient := aClient;
   fServerAddress := TrimU(aServerAddress);
   if fServerAddress = '' then
-    fServerAddress := '127.0.0.1';
+    fServerAddress := IP4local;
   fServerPort := aServerPort;
   inherited Create; // fSafe.Init;
 end;

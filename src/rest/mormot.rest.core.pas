@@ -108,6 +108,9 @@ const
   CONTENT_TYPE_WEBFORM: PAnsiChar = 'APPLICATION/X-WWW-FORM-URLENCODED';
   CONTENT_TYPE_MULTIPARTFORM: PAnsiChar = 'MULTIPART/FORM-DATA';
 
+  /// REST request header opting in to SOA callback retention on disconnect
+  REST_HEADER_RESTORE_CALLBACKS = 'Mormot-Restore-Callbacks';
+
 
 { ************ TRestBackgroundTimer for Multi-Thread Process }
 
@@ -1050,9 +1053,10 @@ type
       aHashRound: integer = 20000); overload;
     /// set the PasswordHashHexa field using "Modular Crypt" SCRAM-like hash
     // - with its default parameters, and a random salt also stored in this field
-    // - in practice: use mcfBCryptSha256 or mcfSCrypt for login from a mORMot
-    // 2.4 client executable for the safest pattern, including mutual authentication;
-    // you may still consider PasswordPlain/Sha256 or PasswordDigest
+    // - in practice: use mcfBCryptSha256, mcfSCrypt or mcfArgon2id for login
+    // from a mORMot 2.4 client executable, including mutual authentication;
+    // Argon2id requires a compatible KDF on the client and a 32-byte checksum
+    // - you may still consider PasswordPlain/Sha256 or PasswordDigest
     // from a Web or JavaScript client, or for mORMot 1 client compatibility
     // - the server will send back the actual format (algo and params) expected
     // for each user during its login handshake, so you could just login with
@@ -1065,6 +1069,7 @@ type
     // or if the database can't store the 43 additional chars in this field)
     // - warning: the LogonName field should have already been set for
     // aMutualAuth=true since it is used to specialize the MCF hash for this user
+    // - raises ERestException on KDF failure, leaving the old password unchanged
     procedure SetPassword(const aPasswordPlain: RawUtf8;
       aModularCrypt: TModularCryptFormat; aMutualAuth: boolean = true); overload;
     /// set the PasswordHashHexa field as DIGEST-HA0 from plain password content
@@ -3785,16 +3790,22 @@ end;
 
 procedure TAuthUser.SetPassword(const aPasswordPlain: RawUtf8;
   aModularCrypt: TModularCryptFormat; aMutualAuth: boolean);
+var
+  hash: RawUtf8; // don't overwrite fPasswordHashHexa on wrong input
 begin
   if (self = nil) or
      not (aModularCrypt in mcfValid) then
     exit;
   if aMutualAuth then
     // SCRAM-like mutual authentication - stored as irreversible '#....' pattern
-    fPasswordHashHexa := ScramPersistedKey(aModularCrypt, aPasswordPlain, LogonName)
+    hash := ScramPersistedKey(aModularCrypt, aPasswordPlain, LogonName)
   else
     // regular "Modular Crypt" storage - stored as sensitive standard '$...'
-    fPasswordHashHexa := ModularCryptHash(aModularCrypt, aPasswordPlain);
+    hash := ModularCryptHash(aModularCrypt, aPasswordPlain);
+  if hash = '' then
+    ERestException.RaiseUtf8('%.SetPassword: % KDF failed or is unavailable',
+      [self, ToText(aModularCrypt)^]);
+  fPasswordHashHexa := hash;
 end;
 
 procedure TAuthUser.SetPasswordDigest(const aPasswordPlain, aRealm: RawUtf8;
@@ -3837,7 +3848,7 @@ end;
 procedure TRestUriParams.InBodyType(var ContentType: RawUtf8;
   GuessJsonIfNoneSet: boolean);
 begin
-  FindNameValue(InHead, HEADER_CONTENT_TYPE_UPPER, ContentType);
+  FindNameValue(InHead, HEADER_CONTENT_TYPE_NAME_UPPER, ContentType);
   if GuessJsonIfNoneSet and
      (ContentType = '') then
     ContentType := JSON_CONTENT_TYPE_VAR;
@@ -3845,7 +3856,7 @@ end;
 
 function TRestUriParams.OutBodyType(GuessJsonIfNoneSet: boolean): RawUtf8;
 begin
-  FindNameValue(OutHead, HEADER_CONTENT_TYPE_UPPER, result);
+  FindNameValue(OutHead, HEADER_CONTENT_TYPE_NAME_UPPER, result);
   if GuessJsonIfNoneSet and
      (result = '') then
     result := JSON_CONTENT_TYPE_VAR;
@@ -3856,7 +3867,7 @@ var
   ct: PUtf8Char;
   len: PtrInt;
 begin
-  ct := FindNameValuePointer(pointer(OutHead), HEADER_CONTENT_TYPE_UPPER, len);
+  ct := FindNameValuePointer(pointer(OutHead), HEADER_CONTENT_TYPE_NAME_UPPER, len);
   if ct = nil then
     result := GuessJsonIfNoneSet
   else
@@ -3900,12 +3911,27 @@ end;
 
 procedure TRestUriParams.GetUserAgent(var Dest: RawUtf8);
 begin
-  HeaderOnce(LowLevelUserAgent, Dest, 'USER-AGENT: ');
+  HeaderOnce(LowLevelUserAgent, Dest, 'USER-AGENT:');
 end;
 
 procedure TRestUriParams.GetAuthenticationBearerToken(var Dest: RawUtf8);
+var
+  p: PUtf8Char;
 begin
-  HeaderOnce(LowLevelBearerToken, Dest, HEADER_BEARER_UPPER);
+  if (LowLevelBearerToken = '') and
+     (@self <> nil) then
+  begin
+    p := FindNameValuePrefix(pointer(InHead), 'AUTHORIZATION:', 'BEARER ');
+    Dest := GetNextLine(p, p, {andtrim=}true);
+    if Dest = '' then
+      LowLevelBearerToken := NULL_STR_VAR
+    else
+      LowLevelBearerToken := Dest;
+  end
+  else if pointer(LowLevelBearerToken) = pointer(NULL_STR_VAR) then
+    Dest := ''
+  else
+    Dest := LowLevelBearerToken;
 end;
 
 
@@ -4000,10 +4026,10 @@ var
 begin
   result := nil;
   include(fInputCookiesParsed, icpParsed);
-  p := FindNameValue(pointer(fCall^.InHead), 'COOKIE: ');
+  p := FindNameValue(pointer(fCall^.InHead), 'COOKIE:');
   if p = nil then
     exit;
-  fInputCookies.ParseServer(p - 8);
+  fInputCookies.ParseServer(p - 7);
   if fInputCookies.Cookies = nil then
     exit;
   include(fInputCookiesParsed, icpAvailable);
@@ -4113,7 +4139,7 @@ procedure Process304NotModified(Call: PRestUriParams; const ServerHash: RawUtf8)
 var
   server, client: RawUtf8;
 begin
-  FindNameValue(Call^.InHead, 'IF-NONE-MATCH: ', client);
+  FindNameValue(Call^.InHead, 'IF-NONE-MATCH:', client);
   server := ServerHash;
   if server = '' then
     server := crc32cUtf8ToHex(Call^.OutBody);
@@ -4186,7 +4212,7 @@ procedure TRestUriContext.ReturnBlob(const Blob: RawByteString;
   Status: integer; Handle304NotModified: boolean; const FileName: TFileName;
   CacheControlMaxAgeSec: integer);
 begin
-  if not ExistsIniName(pointer(fCall^.OutHead), HEADER_CONTENT_TYPE_UPPER) then
+  if not ExistsIniName(pointer(fCall^.OutHead), HEADER_CONTENT_TYPE_NAME_UPPER) then
     AddToCsv(GetMimeContentTypeHeader(Blob, FileName), fCall^.OutHead, #13#10);
   Returns(Blob, Status, fCall^.OutHead, Handle304NotModified, false, CacheControlMaxAgeSec);
 end;
@@ -4217,9 +4243,9 @@ begin
       exit;
     end;
     // Content-Type: appears twice: 1st to notify static file, 2nd for mime type
-    if not ExistsIniName(pointer(fCall^.OutHead), HEADER_CONTENT_TYPE_UPPER) then
+    if not ExistsIniName(pointer(fCall^.OutHead), HEADER_CONTENT_TYPE_NAME_UPPER) then
       if ContentType <> '' then
-        if IdemPChar(pointer(ContentType), HEADER_CONTENT_TYPE_UPPER) then
+        if IdemPChar(pointer(ContentType), HEADER_CONTENT_TYPE_NAME_UPPER) then
           AppendLine(fCall^.OutHead, [ContentType]) // already in header: format
         else
           AppendLine(fCall^.OutHead, [HEADER_CONTENT_TYPE, ContentType])

@@ -826,7 +826,10 @@ type
   // any password, e.g. > than 72 bytes (following passlib.hash.bcrypt_sha256)
   // - mcfSCrypt is the SCrypt memory-intensive hashing algorithm, implemented in
   // mormot.crypt.other.pas or in mormot.crypt.openssl.pas via global SCrypt()
-  // - in practice: use safest mcfBCryptSha256 or mcfSCrypt if possible
+  // - mcfArgon2id is the Argon2id memory-hard hashing algorithm, following the
+  // passlib.hash.argon2 format, and implemented only by mormot.crypt.openssl.pas
+  // with OpenSSL 3.2 or later via global Argon2id()
+  // - in practice: use mcfBCryptSha256, mcfSCrypt or mcfArgon2id if possible
   TModularCryptFormat = (
     mcfInvalid,
     mcfUnknown,
@@ -839,7 +842,8 @@ type
     mcfPbkdf2Sha3,
     mcfBCrypt,
     mcfBCryptSha256,
-    mcfSCrypt);
+    mcfSCrypt,
+    mcfArgon2id);
   PModularCryptFormat = ^TModularCryptFormat;
   /// allow to specify several ModularCryptIdentify/ModularCryptVerify algorithms
   TModularCryptFormats = set of TModularCryptFormat;
@@ -873,6 +877,11 @@ var
   // own purpose, since they are published with the MCF prefix text itself
   MCF_ROUNDS: array[mcfMd5Crypt .. mcfPbkdf2Sha3] of cardinal = (
     1000, 535000, 535000, 600000, 310000, 210000, 200000);
+  /// independent Argon2id limits for an untrusted MCF authentication challenge
+  // - set at startup, according to the actual client memory and CPU budget
+  // - do not restrict trusted local Argon2idHash/ModularCryptVerify calls
+  MCF_ARGON2_MAX_MEMORY: cardinal = 256 shl 10; // KiB
+  MCF_ARGON2_MAX_ITERATIONS: cardinal = 6;
 
 type
   /// JSON-serializable object as used by TSynSigner.Pbkdf2() overloaded methods
@@ -1209,13 +1218,15 @@ procedure Pbkdf2HmacSha512(const password, salt: RawByteString;
 const
   MCF_ALGO: array[TModularCryptFormat] of THashAlgo = (hfShake128, hfShake128,
     hfMD5, hfSHA256, hfSHA512, hfSHA1, hfSHA256, hfSHA512, hfSHA3_512,
-    hfShake128, hfSHA256, hfSHA256);
+    hfShake128, hfSHA256, hfSHA256, hfSHA256);
 
 /// compute the "Modular Crypt" hash of a given password
 // - as returned by the python passlib library
 // - see associated ModularCryptIdentify/ModularCryptVerify() functions
 // - for mcfBCrypt, rounds is the 2^Cost value, so should be in 4..31 range
 // - for mcfSCrypt, rounds is <logN:5-bit:1..31><R:14-bit:1..16384><P:13-bit:1..8192>
+// - for mcfArgon2id, rounds is <M:22-bit:8..4194303><T:5-bit:1..31><P:5-bit:1..31>
+// as computed by Argon2idRounds(), and it returns '' without OpenSSL 3.2+
 // - with default rounds=0 timings on a Core i5-13500 with SHA-NI are Md5Crypt=77us
 // Sha256Crypt=35.91ms Sha512Crypt=94.18ms Pbkdf2Sha1=68.28ms Pbkdf2Sha256=35.89ms
 // Pbkdf2Sha512=110.55ms Pbkdf2Sha3=112.58ms BCrypt=169.59ms BCryptSha256=170.85ms
@@ -1232,8 +1243,15 @@ function ModularCryptHash(format: TModularCryptFormat; const password: RawUtf8;
 // !ModularCryptHash('$1$gV5s/FALJ/0x8nyo$', 'password') = '$1$gV5s/FALJ/0x8nyo$6yO.DIuu/ZF/eJaK5oHu90'
 // - the format can e.g. be send back to the client to make the proper modular
 // crypt hashing on its side, and send back the hash (or nonced proof) to the server
+// - for Argon2id, challenge reconstruction requires a 32-byte checksum
 function ModularCryptHash(const format, password: RawUtf8;
   decodedFormat: PModularCryptFormat = nil): RawUtf8; overload;
+
+/// compute a hash from an untrusted server MCF authentication challenge
+// - applies MCF_ARGON2_MAX_MEMORY/MCF_ARGON2_MAX_ITERATIONS for Argon2id
+// - returns '' on malformed, unsupported or too expensive Argon2id challenges
+// - other MCF algorithms keep their existing limits
+function ModularCryptHashChallenge(const format, password: RawUtf8): RawUtf8;
 
 /// identify if a given hash matches any "Modular Crypt" format
 // - e.g. returns true and mcfMd5Crypt for '$1${salt}${checksum}' or
@@ -1249,12 +1267,16 @@ function ModularCryptIdentify(const hash: RawUtf8;
 // - if allowed is not default [], it would return mcfUnknown if not in this set
 // - you can also specify maxrounds, if you want to avoid any potential DoS
 // from forged hash values with artificially high number of rounds
+// - for mcfArgon2id, maxrounds is compared with Argon2idRounds(), whose high
+// bits are the memory size, e.g. Argon2idRounds(65536, 31, 31) limits to 64MB
+// - this packed comparison is not an independent limit on iterations
 function ModularCryptVerify(const password, hash: RawUtf8;
   allowed: TModularCryptFormats = []; maxrounds: cardinal = 0): TModularCryptFormat;
 
 /// low-level parsing function used by TSynHasher.UnixCryptVerify() and
 // ModularCryptIdentify/ModularCryptVerify
 // - for mcfSCrypt, rounds is <logN:5-bit:1..31><R:14-bit:1..16384><P:13-bit:1..8192>
+// - for mcfArgon2id, rounds is <M:22-bit:8..4194303><T:5-bit:1..31><P:5-bit:1..31>
 function ModularCryptParse(var P: PUtf8Char; var rounds: cardinal;
   var salt: RawUtf8): TModularCryptFormat;
 
@@ -1264,6 +1286,9 @@ function ModularCryptParse(var P: PUtf8Char; var rounds: cardinal;
 // the client being able to guess by fuzzing that this UserName is unknown
 // - use SystemEntropy.Startup as SHA-256 seed for consistent results between
 // calls, but eventually reset when the process is restarted
+// - when no format is supplied, may include Argon2id if locally available
+// - explicitly choose the server's actual format for homogeneous credentials,
+// even if their SCRAM keys were generated on another host
 function ModularCryptFakeInfo(const id: RawUtf8;
   format: TModularCryptFormat = mcfUnknown): RawUtf8;
 
@@ -1294,6 +1319,37 @@ procedure SCryptRoundsDecode(Rounds: cardinal; out LogN, BlockSize, Parallel: ca
 function SCryptHash(const Password: RawUtf8; const Salt: RawUtf8 = '';
   LogN: PtrUInt = 16; BlockSize: PtrUInt = 8; Parallel: PtrUInt = 2;
   HashPos: PInteger = nil; Api: TSCriptRaw = nil): RawUtf8;
+
+/// compute the fake "rounds" value for ModularCryptHash(mcfArgon2id)
+// - i.e. <M:22-bit:8..4194303><T:5-bit:1..31><P:5-bit:1..31>
+// - accepts MemoryKB as [8*Parallel..4194303], Iterations as [1..31] and
+// Parallel as [1..31] - out of range values are truncated
+// - default is M=65536 (64MB), T=3, P=4 as recommended by RFC 9106 #4
+function Argon2idRounds(MemoryKB: cardinal = 65536; Iterations: cardinal = 3;
+  Parallel: cardinal = 4): cardinal;
+
+/// decode the fake "rounds" value for ModularCryptHash(mcfArgon2id)
+// - is the reverse function of Argon2idRounds()
+// - for Rounds = 0, returns default M=65536 (64MB), T=3, P=4 values
+procedure Argon2idRoundsDecode(Rounds: cardinal;
+  out MemoryKB, Iterations, Parallel: cardinal);
+
+/// Argon2id password hashing function compatible with passlib.hash.argon2
+// - as defined by RFC 9106, version 0x13, with no secret nor associated data
+// - returning '$argon2id$v=19$m=<m>,t=<t>,p=<p>$salt$<checksum>' passlib format
+// - MemoryKB is the memory size in KB (m), Iterations the number of passes (t)
+// and Parallel the number of lanes (p) - default is m=65536 (64MB), t=3 and
+// p=4, as recommended by RFC 9106 #4 and used by argon2-cffi - which consume
+// 64MB of RAM and take around 110ms on a Ryzen AI MAX+ 395 x86_64 and 850ms
+// on a RK3566 Cortex-A55 aarch64 with OpenSSL 3.5
+// - HashLen is the binary checksum size (16..64 bytes) - 32 by default, as
+// argon2-cffi and passlib, and required for MCF challenge-response authentication
+// - MCF parameters must fit Argon2idRounds; a salt must decode to 8..1024 bytes
+// - will call the global Argon2id() function, i.e. OpenSSL 3.2+ from
+// mormot.crypt.openssl.pas, or a custom Api - and return '' if none is set
+function Argon2idHash(const Password: RawUtf8; const Salt: RawUtf8 = '';
+  MemoryKB: cardinal = 65536; Iterations: cardinal = 3; Parallel: cardinal = 4;
+  HashPos: PInteger = nil; HashLen: PtrUInt = 32; Api: TArgon2Raw = nil): RawUtf8;
 
 { SCRAM Client/Server mutual authentication as defined in RFC 5802/7677 }
 
@@ -1341,6 +1397,7 @@ type
 
 /// compute the SCRAM challenge to be stored on DB for a given "Modular Crypt" hash
 // - expects a true KDF/MCF Hash in '$MCF prefix$hash' format as input
+// - Argon2id requires a 32-byte checksum to be reconstructible by the client
 // - the result is bound to the User logon, so that it can't be reassigned to
 // a more sensitive user on a compromised database ("key swap" attack)
 // - returns '#MCF prefix' + base64uri(StoredKey + ServerKey) as output
@@ -1575,10 +1632,33 @@ type
     function DigestAlgoMatch(const FromClient: RawUtf8): boolean;
   end;
 
+  /// low-level inputs for a single HTTP access authentication attempt
+  THttpAuthRequest = record
+    Method, Uri, Token: RawUtf8;
+    Opaque: Int64;
+    ChannelBinding: RawByteString;
+  end;
+
+  /// generic runtime access authentication, independent of HTTP transport
+  // - keep existing IHttpAuthServer/IBasicAuthServer/IDigestAuthServer ABI
+  // - Challenge and Response contain complete CRLF-terminated header lines
+  THttpAuthServer = class(TInterfacedPersistent, IHttpAuthServer)
+  public
+    function Realm: RawUtf8; virtual; abstract;
+    function Instance: TObject;
+    function Challenge(const Scheme: RawUtf8; Opaque: Int64): RawUtf8;
+      virtual; abstract;
+    function Authenticate(const Scheme: RawUtf8; const Request: THttpAuthRequest;
+      out User, Response: RawUtf8): TAuthServerResult; virtual; abstract;
+    /// true if this provider requires a verified TLS server-end-point hash
+    function RequiresChannelBinding: boolean; virtual;
+    procedure Refresh; virtual;
+  end;
+
   /// abstract BASIC access authentication on server side
   // - don't use this class but e.g. TDigestAuthServerMem or TDigestAuthServerFile
   // - will implement the IBasicAuthServer process in an abstract way
-  TBasicAuthServer = class(TInterfacedPersistent, IBasicAuthServer)
+  TBasicAuthServer = class(THttpAuthServer, IBasicAuthServer)
   protected
     fRealm, fQuotedRealm, fBasicInit: RawUtf8;
     fOnBeforeAuth, fOnAfterAuth: TOnAuthServer;
@@ -1599,9 +1679,10 @@ type
     { -- IHttpAuthServer and IBasicAuthServer methods }
     /// retrieve the realm associated with this access authentication
     // - a good practice is to use the server host name or UUID as realm
-    function Realm: RawUtf8;
-    /// retrieve the implementation class instance
-    function Instance: TObject;
+    function Realm: RawUtf8; override;
+    function Challenge(const Scheme: RawUtf8; Opaque: Int64): RawUtf8; override;
+    function Authenticate(const Scheme: RawUtf8; const Request: THttpAuthRequest;
+      out User, Response: RawUtf8): TAuthServerResult; override;
     /// compute a Basic server authentication request header
     // - return e.g. 'WWW-Authenticate: Basic realm="Realm"'#13#10
     function BasicInit: RawUtf8;
@@ -1649,6 +1730,9 @@ type
     /// check the credentials stored for a given user
     function CheckCredential(const aUser: RawUtf8;
       const aPassword: SpiUtf8): TAuthServerResult; override;
+    function Challenge(const Scheme: RawUtf8; Opaque: Int64): RawUtf8; override;
+    function Authenticate(const Scheme: RawUtf8; const Request: THttpAuthRequest;
+      out User, Response: RawUtf8): TAuthServerResult; override;
     { -- IDigestAuthServer methods }
     /// compute a Digest server authentication request
     function DigestInit(Opaque, Tix64: Int64;
@@ -1740,6 +1824,7 @@ type
     // - reload the file if it has been modified on disk - on-disk modifications
     // will be ignored if SetCredential() has been called in-between
     function RefreshFile: boolean;
+    procedure Refresh; override;
   published
     /// the .htdigest file name associated with this instance
     property FileName: TFileName
@@ -1748,6 +1833,82 @@ type
     property Encrypted: boolean
       read GetEncrypted;
   end;
+
+  /// published settings for a registered HTTP authentication provider
+  // - register only at initialization, before loading route configuration
+  THttpAuthServerSettings = class(TSynPersistent)
+  protected
+    fMode: RawUtf8;
+  public
+    class procedure Register(const aMode, aScheme: RawUtf8);
+    function NewServer: IHttpAuthServer; virtual; abstract;
+  published
+    property Mode: RawUtf8
+      read fMode write fMode;
+  end;
+  THttpAuthServerSettingsClass = class of THttpAuthServerSettings;
+
+  THttpAuthRealmSettings = class(THttpAuthServerSettings)
+  protected
+    fRealm: RawUtf8;
+    procedure CheckRealm;
+  published
+    property Realm: RawUtf8
+      read fRealm write fRealm;
+  end;
+
+  THttpAuthDigestSettings = class(THttpAuthRealmSettings)
+  protected
+    fAlgo: RawUtf8;
+    fRequestExpSec: integer;
+    function GetAlgo: TDigestAlgo;
+  public
+    constructor Create; override;
+  published
+    /// wire algorithm name (e.g. sha256, sha-256, sha-256-sess)
+    property Algo: RawUtf8
+      read fAlgo write fAlgo;
+    property RequestExpSec: integer
+      read fRequestExpSec write fRequestExpSec;
+  end;
+
+  THttpAuthMemorySettings = class(THttpAuthDigestSettings)
+  protected
+    fUsers: variant;
+  public
+    function NewServer: IHttpAuthServer; override;
+  published
+    /// object mapping each user name to a nonempty cleartext password
+    property Users: variant
+      read fUsers write fUsers;
+  end;
+
+  THttpAuthFileSettings = class(THttpAuthDigestSettings)
+  protected
+    fFileName: TFileName;
+    fFilePassword: SpiUtf8;
+  public
+    destructor Destroy; override;
+    function NewServer: IHttpAuthServer; override;
+  published
+    property FileName: TFileName
+      read fFileName write fFileName;
+    property FilePassword: SpiUtf8
+      read fFilePassword write fFilePassword;
+  end;
+
+  /// compiled ownership and dispatch for a single configured scheme
+  THttpAuthBinding = record
+    Scheme: RawUtf8;
+    Server: IHttpAuthServer; // owns Runtime
+    Runtime: THttpAuthServer; // borrowed from Server.Instance
+  end;
+  THttpAuthBindings = array of THttpAuthBinding;
+
+/// compile a single provider object or a nonempty array of alternatives
+// - omitted/null is public; unknown modes/properties and duplicate schemes raise
+// - no route or transport dependency, and no RTTI on the request path
+procedure HttpAuthCompile(const Value: variant; out Bindings: THttpAuthBindings);
 
 function ToText(res: TAuthServerResult): PShortString; overload;
 
@@ -3361,7 +3522,7 @@ end;
 const
   MCF_IDENT: array[mcfMd5Crypt.. high(TModularCryptFormat)] of RawUtf8 = (
     '1', '5', '6', 'pbkdf2', 'pbkdf2-sha256', 'pbkdf2-sha512', 'pbkdf2-sha3',
-    '2b', 'bcrypt-sha256', 'scrypt');
+    '2b', 'bcrypt-sha256', 'scrypt', 'argon2id');
   MCF_SIGN: array[mcfPbkdf2Sha1 .. mcfPbkdf2Sha3] of TSignAlgo = (
     saSHA1, saSHA256, saSHA512, saSha3512);
   HASH64_ENC: TChar64 = // the current encoding used by "$pbkdf2" passlib
@@ -3711,10 +3872,67 @@ end;
 
 { Extended "Modular Crypt" support }
 
+function Argon2idMcfPrefix(var P: PUtf8Char; const Prefix: RawUtf8): boolean;
+var
+  i: PtrInt;
+begin
+  result := false;
+  if P = nil then
+    exit;
+  for i := 1 to length(Prefix) do
+  begin
+    if P^ <> Prefix[i] then
+      exit;
+    inc(P);
+  end;
+  result := true;
+end;
+
+function Argon2idMcfNumber(var P: PUtf8Char; Sep: AnsiChar;
+  MaxValue: cardinal): cardinal;
+begin
+  result := 0;
+  if (P = nil) or
+     not (P^ in ['1'..'9']) then
+    exit; // require canonical, non-zero decimal numbers
+  repeat
+    // the MCF maxima are small enough that this multiplication cannot overflow
+    result := result * 10 + ord(P^) - ord('0');
+    if result > MaxValue then
+    begin
+      result := 0;
+      exit;
+    end;
+    inc(P);
+  until not (P^ in ['0'..'9']);
+  if P^ = Sep then
+    inc(P)
+  else
+    result := 0;
+end;
+
+function Argon2idMcfBase64Len(P: PUtf8Char; Len, MinLen, MaxLen: PtrInt): PtrInt;
+var
+  bin, encoded: RawByteString;
+begin
+  result := 0;
+  if (P = nil) or
+     (Len < (MinLen * 4 + 2) div 3) or
+     (Len > (MaxLen * 4 + 2) div 3) or
+     not Base64uriToBin(pointer(P), Len, bin, @ConvertBase64ToBin) or
+     (length(bin) < MinLen) or
+     (length(bin) > MaxLen) then
+    exit;
+  encoded := BinToBase64uri(bin, @ConvertToBase64);
+  if (length(encoded) = Len) and
+     CompareMem(pointer(encoded), P, Len) then
+    result := length(bin); // canonical, unpadded standard base64 only
+end;
+
 function ModularCryptParse(var P: PUtf8Char; var rounds: cardinal;
   var salt: RawUtf8): TModularCryptFormat;
 var
-  sLogN, sR, sP: cardinal;
+  sLogN, sR, sP, aM, aT, aP: cardinal;
 begin
   result := mcfInvalid;
   if (P = nil) or
@@ -3810,6 +4028,32 @@ begin
         result := mcfSCrypt;
         exit; // $scrypt$ charset is standard base64 and not passlib b64valid()
       end;
+    mcfArgon2id:
+      begin // '$argon2id$v=19$m=<m>,t=<t>,p=<p>$salt$<checksum>'
+        result := mcfInvalid;
+        if (salt <> 'argon2id') or
+           not Argon2idMcfPrefix(P, 'v=19$m=') then
+          exit;
+        aM := Argon2idMcfNumber(P, ',', 4194303);
+        if (aM = 0) or
+           not Argon2idMcfPrefix(P, 't=') then
+          exit;
+        aT := Argon2idMcfNumber(P, ',', 31);
+        if (aT = 0) or
+           not Argon2idMcfPrefix(P, 'p=') then
+          exit;
+        aP := Argon2idMcfNumber(P, '$', 31);
+        if (aP = 0) or
+           (aM < aP * 8) then
+          exit;
+        rounds := Argon2idRounds(aM, aT, aP);
+        GetNextItem(P, '$', salt);
+        if (P = nil) or
+           (Argon2idMcfBase64Len(pointer(salt), length(salt), 8, 1024) = 0) then
+          exit;
+        result := mcfArgon2id;
+        exit; // standard base64 charset, as $scrypt$
+      end;
   else
     begin
       result := mcfUnknown;
@@ -3862,17 +4106,23 @@ var
         SCryptRoundsDecode(rounds, logN, R, P);
         result := SCryptHash(password, salt, logN, R, P);
       end;
+    mcfArgon2id:
+      begin // rounds=<M:22-bit:8..4194303><T:5-bit:1..31><P:5-bit:1..31>
+        Argon2idRoundsDecode(rounds, logN, R, P);
+        result := Argon2idHash(password, salt, logN, R, P);
+      end;
   else
     FastAssignNew(result);
   end;
 end;
 
-function ModularCryptHash(const format, password: RawUtf8;
-  decodedFormat: PModularCryptFormat): RawUtf8;
+function ModularCryptHashFromFormat(const format, password: RawUtf8;
+  decodedFormat: PModularCryptFormat; untrusted: boolean): RawUtf8;
 var
   mcf: TModularCryptFormat;
-  P: PUtf8char;
-  rounds: cardinal;
+  P: PUtf8Char;
+  rounds, mem, iter, lanes: cardinal;
+  len: PtrInt;
   salt: RawUtf8;
 begin
   FastAssignNew(result);
@@ -3880,14 +4130,39 @@ begin
   mcf := ModularCryptParse(P, rounds, salt);
   if decodedFormat <> nil then
     decodedFormat^ := mcf;
-  if mcf in mcfValid then
-    result := ModularCryptHash(mcf, password, rounds, 0, salt);
+  if not (mcf in mcfValid) then
+    exit;
+  if mcf = mcfArgon2id then
+  begin
+    len := length(format) - (P - pointer(format));
+    if (len <> 0) and
+       (Argon2idMcfBase64Len(P, len, 32, 32) = 0) then
+      exit; // only the default checksum size can be reconstructed
+    Argon2idRoundsDecode(rounds, mem, iter, lanes);
+    if untrusted and
+       ((mem > MCF_ARGON2_MAX_MEMORY) or
+        (iter > MCF_ARGON2_MAX_ITERATIONS)) then
+      exit; // separate memory and CPU limits, not the packed rounds comparison
+  end;
+  result := ModularCryptHash(mcf, password, rounds, 0, salt);
+end;
+
+function ModularCryptHash(const format, password: RawUtf8;
+  decodedFormat: PModularCryptFormat): RawUtf8;
+begin
+  result := ModularCryptHashFromFormat(format, password, decodedFormat, false);
+end;
+
+function ModularCryptHashChallenge(const format, password: RawUtf8): RawUtf8;
+begin
+  result := ModularCryptHashFromFormat(format, password, nil, true);
 end;
 
 function ModularCryptVerify(const password, hash: RawUtf8;
   allowed: TModularCryptFormats; maxrounds: cardinal): TModularCryptFormat;
 var
   rounds, pos, logN, R, P: cardinal;
+  len, hashlen: PtrInt;
   salt, h: RawUtf8;
   checksum: PUtf8Char;
   signer: TSynSigner;
@@ -3909,6 +4184,19 @@ begin
     result := mcfInvalid;
     exit;
   end;
+  if (checksum = nil) or
+     (PtrUInt(checksum) < PtrUInt(pointer(hash))) or
+     (PtrUInt(checksum) >= PtrUInt(pointer(hash)) + PtrUInt(length(hash))) then
+  begin
+    result := mcfInvalid;
+    exit;
+  end;
+  len := length(hash) - (checksum - pointer(hash));
+  if StrLen(checksum) <> len then
+  begin
+    result := mcfInvalid;
+    exit; // embedded #0 is not a valid checksum
+  end;
   pos := 0;
   case result of
     mcfMd5Crypt .. mcfSha512Crypt:
@@ -3916,7 +4204,8 @@ begin
     mcfPbkdf2Sha1 .. mcfPbkdf2Sha3:
       h := signer.Pbkdf2ModularCrypt(result, password, rounds, 0, salt, @pos);
     mcfBCrypt .. mcfBCryptSha256:
-      if (rounds in [4 .. 31]) and
+      if Assigned(BCrypt) and
+         (rounds in [4 .. 31]) and
          (length(salt) = 22) then
         h := BCrypt(password, salt, rounds, @pos, result = mcfBCryptSha256)
       else
@@ -3926,6 +4215,17 @@ begin
         SCryptRoundsDecode(rounds, logN, R, P);
         h := SCryptHash(password, salt, logN, R, P, @pos);
       end;
+    mcfArgon2id:
+      begin
+        hashlen := Argon2idMcfBase64Len(checksum, len, 16, 64);
+        if hashlen = 0 then
+        begin
+          result := mcfInvalid;
+          exit; // reject invalid encoding/size before the expensive KDF
+        end;
+        Argon2idRoundsDecode(rounds, logN, R, P);
+        h := Argon2idHash(password, salt, logN, R, P, @pos, hashlen);
+      end;
   else
     begin
       result := mcfUnknown;
@@ -3933,8 +4233,10 @@ begin
     end;
   end;
   if (pos = 0) or
-     (mormot.core.base.StrComp(checksum, PUtf8Char(pointer({%H-}h)) + pos - 1) <> 0) then
-    result := mcfInvalid;
+     (PtrInt(pos) > length(h)) or
+     (len <> length(h) - PtrInt(pos) + 1) or
+     not IsEqual(checksum^, PUtf8Char(pointer({%H-}h))[pos - 1], len) then
+    result := mcfInvalid; // constant-time comparison of equal-length checksums
 end;
 
 function ModularCryptFakeInfo(const id: RawUtf8; format: TModularCryptFormat): RawUtf8;
@@ -3943,18 +4245,24 @@ var
   enc: PChar64;
   sha: TSha256;
   salt: TShort23 absolute sha;
-const
-  RANGE = cardinal(high(TModularCryptFormat)) - cardinal(mcfMd5Crypt); // = 9
+  last: TModularCryptFormat;
 begin
   sha.Init;
   sha.Update(@SystemEntropy.Startup, SizeOf(SystemEntropy.Startup));
   sha.Update(id);
   sha.Final(h.b, {noinit=}true);
   if format <= mcfMd5Crypt then // compute consistent format if none supplied
-    format := TModularCryptFormat(h.b[0] mod RANGE + byte(succ(mcfMd5Crypt)));
+  begin
+    if Assigned(Argon2id) then
+      last := mcfArgon2id
+    else
+      last := mcfSCrypt;
+    format := TModularCryptFormat(h.b[0] mod
+      (ord(last) - ord(mcfMd5Crypt)) + ord(succ(mcfMd5Crypt)));
+  end;
   Join(['$', MCF_IDENT[format], '$'], result);
   enc := @HASH64_CHARS;
-  if format = mcfSCrypt then
+  if format in [mcfSCrypt, mcfArgon2id] then
     enc := @ConvertToBase64;
   salt[0] := #22;  // return consistent salt between calls for the same id
   Base64uriEncode(@salt[1], @h.Hi, 16, enc);
@@ -3969,6 +4277,8 @@ begin
       Append(result, ['v=2,t=2b,r=12$', salt, '$']);
     mcfSCrypt:
       Append(result, ['ln=16,r=8,p=2$', salt, '$']);
+    mcfArgon2id:
+      Append(result, ['v=19$m=65536,t=3,p=4$', salt, '$']);
   end;
 end;
 
@@ -4044,6 +4354,77 @@ begin
   Append(result, BinToBase64uri(hash, @ConvertToBase64));
 end;
 
+function Argon2idRounds(MemoryKB, Iterations, Parallel: cardinal): cardinal;
+begin // = <M:22-bit:8..4194303><T:5-bit:1..31><P:5-bit:1..31>
+  if Parallel = 0 then
+    Parallel := 4
+  else if Parallel > 31 then
+    Parallel := 31;
+  if Iterations = 0 then
+    Iterations := 3
+  else if Iterations > 31 then
+    Iterations := 31;
+  if MemoryKB = 0 then
+    MemoryKB := 65536
+  else if MemoryKB > 4194303 then
+    MemoryKB := 4194303;
+  if MemoryKB < Parallel * 8 then
+    MemoryKB := Parallel * 8;
+  result := (MemoryKB shl 10) + (Iterations shl 5) + Parallel;
+end;
+
+procedure Argon2idRoundsDecode(Rounds: cardinal;
+  out MemoryKB, Iterations, Parallel: cardinal);
+begin
+  MemoryKB := Rounds shr 10;
+  if MemoryKB = 0 then
+    MemoryKB := 65536; // default 64MB as recommended by RFC 9106 #4
+  Iterations := (Rounds shr 5) and 31;
+  if Iterations = 0 then
+    Iterations := 3;
+  Parallel := Rounds and 31;
+  if Parallel = 0 then
+    Parallel := 4;
+end;
+
+const
+  ARGON2_SALTLEN = 16; // 16-byte default salt = 22 chars
+
+function Argon2idHash(const Password: RawUtf8; const Salt: RawUtf8;
+  MemoryKB, Iterations, Parallel: cardinal; HashPos: PInteger; HashLen: PtrUInt;
+  Api: TArgon2Raw): RawUtf8;
+var
+  saltbin, saltb64, hash: RawByteString;
+begin
+  FastAssignNew(result);
+  if not Assigned(Api) then
+    Api := @Argon2id; // from mormot.crypt.openssl
+  if not Assigned(Api) or
+     (HashLen < 16) or
+     (HashLen > 64) or
+     (Iterations = 0) or
+     (Iterations > 31) or
+     (Parallel = 0) or
+     (Parallel > 31) or
+     (MemoryKB < Parallel * 8) or
+     (MemoryKB > 4194303) then
+    exit;
+  if (Salt <> '') and
+     (Argon2idMcfBase64Len(pointer(Salt), length(Salt), 8, 1024) = 0) then
+    exit;
+  if not TAesPrng.Main.RandomSalt(saltbin, saltb64, ARGON2_SALTLEN, Salt,
+           @ConvertToBase64, @ConvertBase64ToBin) then
+    exit; // expects standard base64 but without trailing '='
+  hash := Api(Password, saltbin, MemoryKB, Iterations, Parallel, HashLen);
+  if PtrUInt(length(hash)) <> HashLen then
+    exit;
+  Make(['$argon2id$v=19$m=', MemoryKB, ',t=', Iterations, ',p=', Parallel, '$',
+        saltb64, '$'], result);
+  if HashPos <> nil then
+    HashPos^ := length(result) + 1;
+  Append(result, BinToBase64uri(hash, @ConvertToBase64));
+end;
+
 
 // SCRAM-like mutual auth - see https://github.com/synopse/mORMot2/issues/405
 
@@ -4051,12 +4432,21 @@ function ScramPersistedKey(const Hash, User: RawUtf8): RawUtf8;
 var
   clientkey: THash256;
   stored: THash512Rec; // Lo=StoredKey, Hi=ServerKey
+  mcf: TModularCryptFormat;
 begin
   FastAssignNew(result); // error
   if (Hash = '') or
-     (Hash[1] <> '$') or // should be a true KDF/MCF result
-     not (ModularCryptIdentify(Hash, @result) in mcfValid) then
+     (Hash[1] <> '$') then // should be a true KDF/MCF result
     exit;
+  mcf := ModularCryptIdentify(Hash, @result);
+  if not (mcf in mcfValid) or
+     ((mcf = mcfArgon2id) and
+      (Argon2idMcfBase64Len(PUtf8Char(pointer(Hash)) + length(result),
+         length(Hash) - length(result), 32, 32) = 0)) then
+  begin
+    FastAssignNew(result);
+    exit; // a client cannot reconstruct a non-default Argon2id checksum
+  end;
   HmacSha256U(pointer(Hash), length(Hash), [User, 'Client Key'], clientkey, '|');
   Sha256Digest(stored.Lo, clientkey); // store H(clientkey) for ScramClientProof
   HmacSha256U(pointer(Hash), length(Hash), [User, 'Server Key'], stored.Hi, '|');
@@ -4210,9 +4600,9 @@ begin
   begin
     if fAlgo = saSha1 then
       exit; // this weak algo is rejected by the draft RFC
-    mcf := ModularCryptHash(Base64ToBin(mcf), Password); // ignore i=..,s=..
+    mcf := ModularCryptHashChallenge(Base64ToBin(mcf), Password); // ignore i=..,s=..
     if mcf = '' then
-      exit; // unsupported Modular Crypt algorithm or invalid prefix
+      exit; // unsupported, invalid or too expensive Modular Crypt challenge
   end
   else if not resp.GetAsRawUtf8('s', s) or
           not Base64ToBin(pointer({%H-}s), length({%H-}s), salt) or
@@ -4680,6 +5070,7 @@ function BasicServerAuth(FromClient: PUtf8Char;
   out User, Password: RawUtf8): boolean;
 var
   l: PtrInt;
+  decoded: RawByteString;
 begin
   result := false;
   if FromClient = nil then
@@ -4691,10 +5082,17 @@ begin
     inc(l);
   if l < 4 then
     exit;
-  Split(Base64ToBin(PAnsiChar(FromClient), l), ':', User, Password);
-  result := (User <> '') and
-            (Password <> '') and
-            (PosExChar(':', User) = 0);
+  decoded := Base64ToBin(PAnsiChar(FromClient), l);
+  try
+    Split(decoded, ':', User, Password);
+    result := (User <> '') and
+              (Password <> '') and
+              (PosExChar(':', User) = 0);
+  finally
+    FillZero(decoded);
+    if not result then
+      FillZero(Password);
+  end;
 end;
 
 
@@ -4729,9 +5127,51 @@ begin
   result := fRealm;
 end;
 
-function TBasicAuthServer.Instance: TObject;
+function THttpAuthServer.Instance: TObject;
 begin
   result := self;
+end;
+
+procedure THttpAuthServer.Refresh;
+begin
+end;
+
+function THttpAuthServer.RequiresChannelBinding: boolean;
+begin
+  result := false;
+end;
+
+function TBasicAuthServer.Challenge(const Scheme: RawUtf8;
+  Opaque: Int64): RawUtf8;
+begin
+  result := '';
+  if PropNameEquals(Scheme, 'Basic') then
+    result := BasicInit;
+end;
+
+function TBasicAuthServer.Authenticate(const Scheme: RawUtf8;
+  const Request: THttpAuthRequest; out User, Response: RawUtf8): TAuthServerResult;
+var
+  name, pass: RawUtf8;
+begin
+  User := '';
+  Response := '';
+  result := asrRejected;
+  if not PropNameEquals(Scheme, 'Basic') then
+    exit;
+  // BasicServerAuth accepts a token prefix; a route receives exactly one token.
+  if not IsBase64(Request.Token) then
+    exit;
+  try
+    if BasicServerAuth(pointer(Request.Token), name, pass) then
+    begin
+      result := CheckCredential(name, pass);
+      if result = asrMatch then
+        User := name;
+    end;
+  finally
+    FillZero(pass);
+  end;
 end;
 
 function TBasicAuthServer.BasicInit: RawUtf8;
@@ -4744,12 +5184,14 @@ function TBasicAuthServer.BasicAuth(FromClient: PUtf8Char;
 var
   user, pass: RawUtf8;
 begin
-  result := BasicServerAuth(FromClient, user, pass) and
-            OnBasicAuth(self, user{%H-}, pass{%H-});
-  if not result then
-    exit;
-  ClientUser := user;
-  FillZero(pass);
+  try
+    result := BasicServerAuth(FromClient, user, pass) and
+              OnBasicAuth(self, user{%H-}, pass{%H-});
+    if result then
+      ClientUser := user;
+  finally
+    FillZero(pass);
+  end;
 end;
 
 function TBasicAuthServer.OnBasicAuth(aSender: TObject;
@@ -4827,6 +5269,36 @@ begin
   Opaque := Opaque xor fOpaqueObfuscate;
   result := DigestServerAuth(fAlgo, fRealm, Method, FromClient, Opaque,
     GetUserHashWithCallback, ClientUser, ClientUrl, fRequestExpSec, Tix64);
+end;
+
+function TDigestAuthServer.Challenge(const Scheme: RawUtf8;
+  Opaque: Int64): RawUtf8;
+begin
+  if PropNameEquals(Scheme, 'Digest') then
+    result := DigestInit(Opaque, 0, 'WWW-Authenticate: Digest ', EOL)
+  else
+    result := inherited Challenge(Scheme, Opaque);
+end;
+
+function TDigestAuthServer.Authenticate(const Scheme: RawUtf8;
+  const Request: THttpAuthRequest; out User, Response: RawUtf8): TAuthServerResult;
+var
+  uri: RawUtf8;
+begin
+  if not PropNameEquals(Scheme, 'Digest') then
+  begin
+    result := inherited Authenticate(Scheme, Request, User, Response);
+    exit;
+  end;
+  User := '';
+  Response := '';
+  result := DigestAuth(pointer(Request.Token), Request.Method,
+    Request.Opaque, 0, User, uri);
+  if (result = asrMatch) and
+     ((uri <> Request.Uri) or not AfterAuth(self, User)) then
+    result := asrRejected;
+  if result <> asrMatch then
+    User := '';
 end;
 
 function TDigestAuthServer.CheckCredential(const aUser: RawUtf8;
@@ -5005,7 +5477,8 @@ begin
             if aes = nil then // no realm stored in encrypted file
               GetNextItemTrimed(l, ':', r);
             if (u <> '') and
-               ((aes <> nil) or (r = fRealm)) and
+               ((aes <> nil) or
+                (r = fRealm)) and
                mormot.core.text.HexToBin(pointer(l), @h, fAlgoSize) then
               fUsers.Add(u, h);
           end;
@@ -5094,6 +5567,241 @@ begin
     exit;
   LoadFromFile;
   result := true;
+end;
+
+procedure TDigestAuthServerFile.Refresh;
+begin
+  RefreshFile;
+end;
+
+
+{ THttpAuthServerSettings }
+
+type
+  THttpAuthRegistration = record
+    Mode, Scheme: RawUtf8;
+    SettingsClass: THttpAuthServerSettingsClass;
+  end;
+
+var
+  HttpAuthRegistry: array of THttpAuthRegistration;
+
+function HttpAuthRegistration(const Mode: RawUtf8): PtrInt;
+begin
+  for result := 0 to length(HttpAuthRegistry) - 1 do
+    if PropNameEquals(Mode, HttpAuthRegistry[result].Mode) then
+      exit;
+  result := -1;
+end;
+
+class procedure THttpAuthServerSettings.Register(const aMode, aScheme: RawUtf8);
+var
+  i, n: PtrInt;
+begin
+  if (aMode = '') or
+     (aScheme = '') then
+    EDigest.RaiseU('Empty HTTP authentication mode or scheme');
+  for i := 1 to length(aScheme) do
+    if not (aScheme[i] in ['A'..'Z', 'a'..'z', '0'..'9', '-', '_', '.']) then
+      EDigest.RaiseU('Invalid HTTP authentication scheme');
+  n := HttpAuthRegistration(aMode);
+  if n >= 0 then
+  begin
+    if (HttpAuthRegistry[n].SettingsClass <> self) or
+       not PropNameEquals(aScheme, HttpAuthRegistry[n].Scheme) then
+      EDigest.RaiseU('Conflicting HTTP authentication registration');
+    exit;
+  end;
+  n := length(HttpAuthRegistry);
+  SetLength(HttpAuthRegistry, n + 1);
+  HttpAuthRegistry[n].Mode := aMode;
+  HttpAuthRegistry[n].Scheme := aScheme;
+  HttpAuthRegistry[n].SettingsClass := self;
+end;
+
+// Also accept compact wire algorithm spelling, e.g. SHA256.
+function HttpAuthPropertyKey(const Name: RawUtf8): RawUtf8;
+var
+  i, n: PtrInt;
+begin
+  SetLength(result, length(Name));
+  n := 0;
+  for i := 1 to length(Name) do
+    if Name[i] <> '-' then
+    begin
+      inc(n);
+      result[n] := Name[i];
+    end;
+  SetLength(result, n);
+end;
+
+procedure HttpAuthCompile(const Value: variant; out Bindings: THttpAuthBindings);
+var
+  compiled: THttpAuthBindings;
+  list: PDocVariantData;
+  i: PtrInt;
+
+  procedure Add(const Item: variant);
+  var
+    fields: PDocVariantData;
+    normalized: TDocVariantData;
+    settings: THttpAuthServerSettings;
+    reg: ^THttpAuthRegistration;
+    meta: TRttiCustom;
+    key, mode, json: RawUtf8;
+    j, k, n, index: PtrInt;
+  begin
+    if not _SafeObject(Item, fields) or
+       not fields^.GetAsRawUtf8('mode', mode) or
+       (mode = '') then
+      EDigest.RaiseU('Expected HTTP authentication object with Mode');
+    index := HttpAuthRegistration(mode);
+    if index < 0 then
+      EDigest.RaiseUtf8('Unknown HTTP authentication mode=%', [mode]);
+    reg := @HttpAuthRegistry[index];
+    n := length(compiled);
+    for j := 0 to n - 1 do
+      if PropNameEquals(compiled[j].Scheme, reg^.Scheme) then
+        EDigest.RaiseU('Duplicate HTTP authentication scheme');
+    meta := Rtti.ByClass[reg^.SettingsClass];
+    normalized.InitFast(dvObject);
+    for j := 0 to fields^.Count - 1 do
+    begin
+      key := fields^.Names[j];
+      k := 0;
+      while (k < meta.Props.Count) and
+            not (PropNameEquals(key, meta.Props.List[k].Name) or
+                 PropNameEquals(key, SetCase(meta.Props.List[k].Name, scKebabCase))) do
+        inc(k);
+      if (key = '') or
+         (k = meta.Props.Count) then
+        EDigest.RaiseU('Unknown HTTP authentication property');
+      key := meta.Props.List[k].Name;
+      if normalized.GetValueIndex(key) >= 0 then
+        EDigest.RaiseU('Duplicate HTTP authentication property');
+      normalized.AddValue(key, fields^.Values[j]);
+    end;
+    settings := reg^.SettingsClass.Create;
+    try
+      json := normalized.ToJson;
+      try
+        if not ObjectLoadJson(settings, json, nil, [jpoHandleCustomVariants]) then
+          EDigest.RaiseU('Invalid HTTP authentication settings');
+      finally
+        FillZero(json);
+      end;
+      SetLength(compiled, n + 1);
+      compiled[n].Scheme := reg^.Scheme;
+      compiled[n].Server := settings.NewServer;
+      if (compiled[n].Server = nil) or
+         not (compiled[n].Server.Instance is THttpAuthServer) then
+        EDigest.RaiseU('Invalid HTTP authentication provider');
+      compiled[n].Runtime := THttpAuthServer(compiled[n].Server.Instance);
+      if compiled[n].Runtime.Challenge(reg^.Scheme, 0) = '' then
+        EDigest.RaiseU('Provider does not implement its registered scheme');
+    finally
+      settings.Free;
+    end;
+  end;
+
+begin
+  Bindings := nil;
+  if VarIsEmptyOrNull(Value) then
+    exit;
+  if _SafeArray(Value, list) then
+  begin
+    if list^.Count = 0 then
+      EDigest.RaiseU('Empty HTTP authentication array');
+    for i := 0 to list^.Count - 1 do
+      Add(list^.Values[i]);
+  end
+  else
+    Add(Value);
+  Bindings := compiled;
+end;
+
+procedure THttpAuthRealmSettings.CheckRealm;
+var
+  i: PtrInt;
+begin
+  if fRealm = '' then
+    EDigest.RaiseU('Missing authentication Realm');
+  for i := 1 to length(fRealm) do
+    if (fRealm[i] < ' ') or
+       (fRealm[i] in ['"', '\', #127]) then
+      EDigest.RaiseUtf8('Invalid authentication Realm=%', [fRealm]);
+end;
+
+constructor THttpAuthDigestSettings.Create;
+begin
+  inherited Create;
+  fAlgo := 'sha256';
+  fRequestExpSec := 60;
+end;
+
+function THttpAuthDigestSettings.GetAlgo: TDigestAlgo;
+begin
+  CheckRealm;
+  if fRequestExpSec <= 0 then
+    EDigest.RaiseUtf8('Invalid authentication RequestExpSec=%', [fRequestExpSec]);
+  for result := low(DIGEST_NAME) to high(DIGEST_NAME) do
+    if PropNameEquals(fAlgo, DIGEST_NAME[result]) or
+       PropNameEquals(fAlgo, HttpAuthPropertyKey(DIGEST_NAME[result])) or
+       PropNameEquals(GetEnumName(TypeInfo(TDigestAlgo), ord(result)),
+         pointer(fAlgo), length(fAlgo)) then
+      exit;
+  result := daUndefined; // make Delphi compiler happy
+  EDigest.RaiseUtf8('Invalid authentication Algo=%', [fAlgo]);
+end;
+
+function THttpAuthMemorySettings.NewServer: IHttpAuthServer;
+var
+  users: PDocVariantData;
+  mem: TDigestAuthServerMem;
+  password: RawUtf8;
+  i: PtrInt;
+begin
+  if not _SafeObject(fUsers, users) or
+     (users^.Count = 0) then
+    EDigest.RaiseU('Expected nonempty authentication Users object');
+  mem := TDigestAuthServerMem.Create(fRealm, GetAlgo);
+  result := mem; // reference counted before any SetCredential exception
+  mem.RequestExpSec := fRequestExpSec;
+  for i := 0 to users^.Count - 1 do
+  begin
+    if (users^.Names[i] = '') or
+       not VarIsString(users^.Values[i]) or
+       not VariantToUtf8(users^.Values[i], password) or
+       (password = '') then
+      EDigest.RaiseU('Invalid authentication credential');
+    try
+      mem.SetCredential(users^.Names[i], password);
+    finally
+      FillZero(password);
+    end;
+  end;
+end;
+
+destructor THttpAuthFileSettings.Destroy;
+begin
+  FillZero(fFilePassword);
+  inherited Destroy;
+end;
+
+function THttpAuthFileSettings.NewServer: IHttpAuthServer;
+var
+  fileauth: TDigestAuthServerFile;
+  algo: TDigestAlgo;
+begin
+  algo := GetAlgo;
+  if (fFileName = '') or
+     not FileExists(fFileName) then
+    EDigest.RaiseUtf8('Missing authentication credential file %', [fFileName]);
+  fileauth := TDigestAuthServerFile.Create(fRealm, fFileName, fFilePassword, algo);
+  result := fileauth;
+  if fileauth.Count = 0 then
+    EDigest.RaiseUtf8('No matching credentials in authentication file %', [fFileName]);
+  fileauth.RequestExpSec := fRequestExpSec;
 end;
 
 
@@ -6041,6 +6749,8 @@ begin
     cc.head.expires := cc.head.issued + TimeOutMinutes * 60;
     fSafe.Lock; // protect fAes instance and SessionSequence
     try
+      if fContext.SessionSequence = High(integer) then // paranoid #916
+        ESynCrypto.RaiseU('TBinaryCookieGenerator: Session sequence exhausted');
       inc(fContext.SessionSequence);
       inc(result, fContext.SessionSequence); // inc() to circumvent Delphi hint
       cc.head.session := result;
@@ -6960,7 +7670,8 @@ var
 begin
   vt := AsnNextBuffer(pos, Buffer, raw);
   result := false;
-  if (raw.Len < 12) or (raw.Len > 60) then
+  if (raw.Len < 12) or
+     (raw.Len > 60) then
     exit;
   tmp[0] := #0;
   case vt of

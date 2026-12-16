@@ -171,6 +171,10 @@ type
   TSCriptRaw = function(const Password: RawUtf8; const Salt: RawByteString;
     N, R, P, DestLen: PtrUInt): RawByteString;
 
+  /// the prototype of our Argon2id() raw function
+  TArgon2Raw = function(const Password: RawUtf8; const Salt: RawByteString;
+    M, T, P: cardinal; DestLen: PtrUInt): RawByteString;
+
 var
   /// 32-bit truncation of GoLang runtime aeshash, using aesni opcode
   // - just a wrapper around AesNiHash128() with proper 32-bit zeroing
@@ -213,6 +217,15 @@ var
   // function directly with e.g. N=1048576=2^20, R=8, P=1 (1.23s and 1GB) to
   // compute the binary encryption key
   SCrypt: TSCriptRaw;
+
+  /// Argon2id raw implementation function
+  // - injected by mormot.crypt.openssl.pas with OpenSSL 3.2 and later, so is
+  // nil if no such library is available
+  // - as defined by RFC 9106, with M the memory size in KB, T the number of
+  // passes and P the degree of parallelism (lanes)
+  // - for password storage and interactive login, consider Argon2idHash() from
+  // mormot.crypt.secure.pas with default M=65536 (64MB), T=3 and P=4
+  Argon2id: TArgon2Raw;
 
 
 { *************** 256-bit BigInt Low-Level Computation for ECC }
@@ -1604,12 +1617,12 @@ type
   end;
 
   /// sources used by TAesPrng.GetEntropy() to gather its entropy
-  // - gesSystemOnly and gesSystemOnlyMayBlock return Len bytes of "system"
-  // randomness directly from ProcessPrng() on Windows, or /dev/urandom or
-  // /dev/random on POSIX - maybe blocking for gesSystemOnlyMayBlock
-  // - gesSystemFast and gesSystemFull XOR these Len bytes with "userland"
+  // - gesSystemOnly and gesSystemOnlyMayBlock return FillSystemRandom() entropy
+  // material, including possible non-cryptographic POSIX padding; the latter
+  // permits /dev/random fallback, and both raise on OS-source failure
+  // - gesSystemFast and gesSystemFull XOR this buffer with "userland"
   // entropy expanded by SHAKE-256 in XOF mode; gesSystemFull also absorbs
-  // slower mormot.core.os XorEntropyOs()
+  // slower mormot.core.os XorOSEntropy()
   // - gesUserOnly does not retrieve Len bytes directly from the system RNG, but
   // absorbs an initial 256-bit seed at startup, then some additional OS entropy
   // at each Seed(), and expands it with SHAKE-256 in XOF mode
@@ -1646,10 +1659,10 @@ type
     // - the supplied AppNonce is used as a personalization/domain-separation
     // string, allowing independent applications or protocols to derive
     // unrelated entropy streams from the same implementation
-    // - if Source <> gesUserOnly, the SHAKE-256 output is XOR-ed with fresh
-    // Operating System random bytes, so the returned entropy remains secure as
-    // long as either the OS CSPRNG or the internal entropy accumulator remains
-    // unpredictable, offering resilience even if one entropy source becomes weak
+    // - in gesSystemFast and gesSystemFull modes, XOR SHAKE-256 output with
+    // FillSystemRandom() entropy material for resilience to a weak source
+    // - system-only modes return that material without SHAKE-256 conditioning;
+    // see FillSystemRandom() for the POSIX limits and padding behavior
     class procedure GetEntropy(Dest: pointer; Len: integer;
       Source: TAesPrngGetEntropySource = gesSystemFast;
       const AppNonce: RawByteString = ''); overload; virtual;
@@ -1683,10 +1696,12 @@ type
     function FillRandomHex(Len: integer): RawUtf8;
     /// fill a binary buffer with some pseudorandom data but no zero byte
     procedure FillRandomNotZero(Buffer: pointer; Len: PtrInt);
-    /// fill a binary buffer combining available external CSPRNG sources
+    /// gather entropy material from available external CSPRNG sources
     // - first call FillSystemRandom(), potentially blocking: keep Len small
-    // - on Intel/AMD with cfRAND available, XORs with hardware RDRAND output
-    // - returns '' if both the OS source and the RDRAND opcode are not available
+    // - on Intel/AMD, XOR complete words with RDRAND if cfRAND is set after the
+    // startup sanity check; individual instruction success is not checked
+    // - if OS acquisition fails, use FillRandom() before RDRAND mixing, or
+    // return '' when cfRAND is unavailable
     // - intended for RSA prime candidate generation and cryptographic seeding
     // - does not claim NIST SP 800-90A approval or FIPS 140 validation
     function FillRandomTrusted(Len: PtrInt): RawByteString;
@@ -1871,19 +1886,16 @@ type
       read fAesKeySize write fAesKeySize;
   end;
 
-  /// TAesPrng-compatible class using the Operating System CSPRNG
-  // - may be used instead of TAesPrng if a standard OS generator is required;
-  // you could override the MainAesPrng global variable if really needed
-  // - calls /dev/urandom under POSIX, or ProcessPrng() on Windows
-  // - may block on some BSD systems, depending on the underlying implementation
-  // - unlike TAesPrng, this class delegates all randomness generation to the
-  // Operating System; TAesPrng additionally mixes several entropy sources,
-  // maintains a forward-secure internal state, and is typically faster
+  /// TAesPrng-compatible wrapper around FillSystemRandom()
+  // - inherits its OS entropy acquisition limits and non-cryptographic padding
+  // on POSIX; use TAesPrng.Fill() for general-purpose CSPRNG output
+  // - may block at startup on some systems, depending on the OS source
+  // - unlike TAesPrng, does not add cryptographic conditioning or expansion
   TSystemPrng = class(TAesPrngAbstract)
   public
-    /// fill a binary buffer with some pseudorandom data
+    /// fill a binary buffer with system entropy material
     // - this method is thread-safe
-    // - is just a wrapper around FillSystemRandom()
+    // - raises on FillSystemRandom() failure
     procedure FillRandom(Buffer: pointer; Len: PtrInt); override;
     /// returns the single system-wide instance of TSystemPrng
     // - if you need to generate some random content, just call the
@@ -7706,12 +7718,13 @@ begin
     sha3.Update(@BaseEntropy, SizeOf(BaseEntropy));
     // 256-bit of mormot.core.os randomness state with strong forward secrecy
     sha3.Update(@SystemEntropy, SizeOf(SystemEntropy));
-    // 512-bit from OpenSSL audited random generator from mormot.crypt.openssl
+    // 512-bit from the optional OpenSSL random generator
+    FillZero(data.b);
     if Assigned(OpenSslRandBytes) then
-    begin
-      OpenSslRandBytes(@data, SizeOf(data));
-      sha3.Update(@data, SizeOf(data));
-    end;
+      if OpenSslRandBytes(@data, SizeOf(data)) = 1 then
+        sha3.Update(@data, SizeOf(data))
+      else
+        FillZero(data.b); // RAND_bytes failed: do not claim fresh provider data
     if Source <> gesSystemFast then // bypass this slow function by default
     begin
       // 512-bit of low-level Operating System current state from mormot.core.os

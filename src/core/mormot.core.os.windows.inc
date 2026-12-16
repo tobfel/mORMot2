@@ -2390,6 +2390,8 @@ var
   mem: TProcessMemoryCounters;
 begin
   result := false;
+  WorkKB := 0; // even if GetProcessMemoryInfo() fails
+  VirtualKB := 0;
   if not DelayedGetProcessMemoryInfo then
     exit;
   h := OpenProcess(OpenProcessAccess, false, PID);
@@ -2589,8 +2591,11 @@ begin
      result := BCryptGenRandom(nil, Buffer, Len, SYSTEM_PREFERRED_RNG) = NOERROR;
   end;
   if not result then
-    // OS API call failed -> fallback to our TLecuyer gsl_rng_taus2 generator
-    SharedRandom.Fill(pointer(Buffer), Len)
+  begin
+    // OS API failure: non-cryptographic fallback, result remains false
+    FillCharFast(Buffer^, Len, 0);
+    SharedRandom.Fill(pointer(Buffer), Len);
+  end
   else if Len >= SizeOf(SystemEntropy.LiveFeed) then
     crcblock(@SystemEntropy.LiveFeed, pointer(Buffer)); // shuffle live state
 end;
@@ -4703,7 +4708,7 @@ function GetExitCodeProcess(hProcess: THandle; out lpExitCode: cardinal): BOOL;
   stdcall; external kernel32;
 
 function CreateJobToClose(parentpid: cardinal; const ctxt: ShortString;
-   allowSilentBreakaway: boolean): THandle;
+   allowSilentBreakaway, allowBreakaway: boolean): THandle;
 var
   security: TSecurityAttributes;
   limits: TJobObjectExtendedLimitInformation;
@@ -4722,7 +4727,9 @@ begin
     exit;
   end;
   FillCharFast(limits, SizeOf(limits), 0);
-  flags := JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE or JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+  flags := JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if allowBreakaway then
+    flags := flags or JOB_OBJECT_LIMIT_BREAKAWAY_OK;
   if allowSilentBreakaway then // relaxed for children (e.g. ServiceUI.exe)
     flags := flags or JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
   limits.BasicLimitInformation.LimitFlags := flags;
@@ -5146,23 +5153,21 @@ begin
     result := 0;
 end;
 
-// append an argument to a command line, quoted as CommandLineToArgvW() expects
-procedure AppendArg(var line: TRunArg; const arg: TRunArg);
+function WinQuoteCommandArg(const arg: TRunArg; AlwaysQuote: boolean): TRunArg;
 var
   i, bs: PtrInt;
   c: char;
 begin
-  if line <> '' then
-    line := line + ' ';
-  if (arg <> '') and
+  if not AlwaysQuote and
+     (arg <> '') and
      (Pos(' ', arg) = 0) and
      (Pos(#9, arg) = 0) and
      (Pos('"', arg) = 0) then
   begin
-    line := line + arg;
+    result := arg;
     exit;
   end;
-  line := line + '"';
+  result := '"';
   bs := 0;
   for i := 1 to length(arg) do
   begin
@@ -5174,10 +5179,19 @@ begin
     end;
     if c = '"' then
       bs := bs * 2 + 1; // escape the backslashes and the double quote
-    line := line + StringOfChar('\', bs) + c;
+    result := result + StringOfChar('\', bs) + c;
     bs := 0;
   end;
-  line := line + StringOfChar('\', bs * 2) + '"'; // before the final quote
+  result := result + StringOfChar('\', bs * 2) + '"'; // before the final quote
+end;
+
+// append one argument, preserving the existing minimal quoting
+procedure AppendArg(var line: TRunArg; const arg: TRunArg);
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  if line <> '' then
+    line := line + ' ';
+  line := line + WinQuoteCommandArg(arg, {AlwaysQuote=}false);
 end;
 
 function TExternalProcess.DoStart(const cmd: TRunArg; const args: array of TRunArg;
@@ -5253,7 +5267,13 @@ begin
   if not CreatePipe(outr, outw, nil, 0) then
     exit;
   if roStdinPipe in options then
-    CreatePipe(inr, inw, nil, 0)
+  begin
+    if fStdinPosition <> 0 then
+      n := 65536 // allow several nonblocking 4 KiB writes per poll
+    else
+      n := 0;
+    CreatePipe(inr, inw, nil, n);
+  end
   else if roStdinNull in options then
     inr := CreateFileW('NUL', GENERIC_READ, FILE_SHARE_READ or FILE_SHARE_WRITE,
       nil, OPEN_EXISTING, 0, 0)
@@ -5267,7 +5287,11 @@ begin
     errw := outw
   else
     errw := DuplicateStdHandle(STD_ERROR_HANDLE);
-  if ((roStdinPipe in options) and
+  flags := PIPE_NOWAIT;
+  if ((fStdinPosition <> 0) and
+      ((inw = 0) or
+       not SetNamedPipeHandleState(inw, flags, nil, nil))) or
+     ((roStdinPipe in options) and
       (inw = 0)) or
      ((roStderrPipe in options) and
       (errr = 0)) then
@@ -5363,13 +5387,28 @@ begin
   // put the process in its own job, to terminate it with its children
   if roCloseChildren in options then
     fJob := CreateJobToClose(pi.dwProcessId, 'ExternalProcess',
-      {allowSilentBreakaway=}false) // false: children should stay in the job
+      {allowSilentBreakaway=}false, {allowBreakaway=}false)
   else
     fJob := CreateJobObjectA(nil, nil);
   if (fJob <> 0) and
-     not AssignProcessToJobObject(fJob, pi.hProcess) then
-    CloseValid(fJob); // e.g. before Windows 8 in a job with no breakaway
-  ResumeThread(pi.hThread);
+     not AssignJobToProcess(fJob, pi.hProcess, 'ExternalProcess') then
+    CloseValid(fJob);
+  // with roCloseChildren, never resume a child if containment failed
+  created := not ((roCloseChildren in options) and (fJob = 0));
+  if created then
+    created := ResumeThread(pi.hThread) <> cardinal(-1);
+  if not created then
+  begin
+    TerminateProcess(pi.hProcess, 255);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseValid(fJob);
+    CloseValid(inw);
+    CloseValid(outr);
+    CloseValid(errr);
+    CloseValid(fWakeUpRead);
+    exit; // fState is still epsFailed
+  end;
   CloseHandle(pi.hThread);
   fProcess := pi.hProcess;
   fPid := pi.dwProcessId;
@@ -5430,6 +5469,7 @@ function TExternalProcess.DoPump(timeoutms: integer): integer;
 var
   endtix: Int64;
   ms: cardinal;
+  wrote: boolean;
   buf: TBuffer64K;
 
   // anonymous pipes can't be waited for: peek, and read what is available
@@ -5471,17 +5511,25 @@ begin
     if (fStdout = 0) and
        (fStderr = 0) then
     begin
+      if fStdinPosition <> 0 then
+        EndStdinContent;
       SetFlag(fOutputEof);
       if result = 0 then
         result := -1;
       exit;
     end;
+    wrote := (fStdinPosition <> 0) and PumpStdin;
     if (result > 0) or
        IsSet(fTerminated) or
        (timeoutms = 0) or
        ((endtix <> 0) and
         (GetTickCount64 >= endtix)) then
       exit;
+    if wrote then
+    begin
+      ms := 1;
+      continue;
+    end;
     if fWakeUpRead <> 0 then
       WaitForSingleObject(fWakeUpRead, ms) // DoWakeUp
     else
@@ -5489,6 +5537,16 @@ begin
     if ms < 16 then
       ms := ms shl 1; // poll up to every 16 ms when idle
   until false;
+end;
+
+function TExternalProcess.DoWriteSome(p: pointer; len: integer): integer;
+var
+  n: cardinal;
+begin
+  if WriteFile(fStdin, p^, len, n, nil) then
+    result := n
+  else
+    result := -1;
 end;
 
 function TExternalProcess.DoWrite(p: pointer; len: PtrInt): boolean;
@@ -5644,7 +5702,7 @@ begin
     RedirectCode(@MoveFast, @System.Move);
     {$endif ISDELPHI}
     RedirectCode(@SynLZdecompress1, @SynLZdecompress1Pas); // bypass SSE2 code
-    RedirectCode(@ByteScanIndex,    @ByteScanIndexPas);
+    ByteScanIndex := @ByteScanIndexPas;
     RedirectCode(@IntegerScanIndex, @IntegerScanIndexPas);
     RedirectCode(@WordScanIndex,    @WordScanIndexPas);
     // note: FillCharFast is handled by mormot.core.base via ERMSB, but some
@@ -5818,9 +5876,9 @@ begin
   end;
   if (OSVersion in [wEleven, wEleven_64]) or
      (OSVersion >= wServer2022_64) then
-    // TLS 1.3 is officially supported starting in Windows 11 and Server 2022.
-    // Enabling TLS 1.3 on earlier versions of Windows is possible through the
-    // registry, but is explictly documented as unsafe by Microsoft.
+    // TLS 1.3 is officially supported starting in Windows 11 and Server 2022:
+    // enabling TLS 1.3 on earlier versions of Windows is possible through the
+    // registry, but is explictly documented as unsafe by Microsoft
     include(WindowsSpecs, wsTls13);
   h := GetModuleHandle(ntdll); // late binding over unstable / altered API
   if h > 0 then

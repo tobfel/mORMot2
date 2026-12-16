@@ -218,10 +218,11 @@ type
   /// exception raised by TAlgoCompress classes
   EAlgoCompress = class(ESynException);
 
-  /// define the implementation used by TAlgoCompress.Decompress()
+  /// decompression policy used by TAlgoCompress.Decompress()
+  // - aclNormal checks CRCs and uses bounded decompression
+  // - aclNoCrcFast is for trusted content only (no CRC nor bounds guarantee)
   TAlgoCompressLoad = (
     aclNormal,
-    aclSafeSlow,
     aclNoCrcFast);
 
   /// abstract low-level parent class for generic compression/decompression algorithms
@@ -246,8 +247,9 @@ type
     /// this method will compress the supplied data
     function AlgoCompress(Plain: pointer; PlainLen: integer;
       Comp: pointer): integer; virtual; abstract;
-    /// this method will return the size of the decompressed data
-    function AlgoDecompressDestLen(Comp: pointer): integer; virtual; abstract;
+    /// return the decompressed size, or 0 on invalid/truncated input
+    // - CompLen is the available size of the raw compressed buffer
+    function AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer; virtual; abstract;
     /// this method will decompress the supplied data
     function AlgoDecompress(Comp: pointer; CompLen: integer;
       Plain: pointer): integer; virtual; abstract;
@@ -259,7 +261,8 @@ type
     // - 0 is reserved for stored, 1 for TAlgoSynLz, 2/3 for TAlgoDeflate/Fast
     // (in mormot.core.zip.pas), 4/5/6 for TAlgoLizard/Fast/Huffman
     // (in mormot.lib.lizard.pas), 7/8 for TAlgoRleLZ/TAlgoRle, 9/10 for limited
-    // TAlgoGZ/TAlgoGZFast (in mormot.core.zip.pas)
+    // TAlgoGZ/TAlgoGZFast (in mormot.core.zip.pas), 11 for TAlgoZstd (in
+    // mormot.lib.zstd.pas), 12 for TAlgoBzip2 (in mormot.lib.bzip2.pas)
     property AlgoID: byte
       read fAlgoID;
     /// the usual file extension of this algorithm
@@ -479,7 +482,7 @@ type
     /// compress the supplied data using SynLZ
     function AlgoCompress(Plain: pointer; PlainLen: integer; Comp: pointer): integer; override;
     /// return the size of the SynLZ decompressed data
-    function AlgoDecompressDestLen(Comp: pointer): integer; override;
+    function AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer; override;
     /// decompress the supplied data using SynLZ
     function AlgoDecompress(Comp: pointer; CompLen: integer; Plain: pointer): integer; override;
     /// partial (and safe) decompression of the supplied data using SynLZ
@@ -506,7 +509,7 @@ type
     /// performs the compression, storing PlainLen and calling protected RawProcess
     function AlgoCompress(Plain: pointer; PlainLen: integer; Comp: pointer): integer; override;
     /// return the size of the decompressed data (using FromVarUInt32)
-    function AlgoDecompressDestLen(Comp: pointer): integer; override;
+    function AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer; override;
     /// performs the decompression, retrieving PlainLen and calling protected RawProcess
     function AlgoDecompress(Comp: pointer; CompLen: integer; Plain: pointer): integer; override;
     /// performs the decompression, retrieving PlainLen and calling protected RawProcess
@@ -595,9 +598,12 @@ const
   SYNLZTRIG: array[boolean] of integer = (
     100, maxInt);
 
-  /// used e.g. as when ALGO_SAFE[SafeDecompression] for TAlgoCompress.Decompress
+  /// backward source compatibility: normal decompression is now bounded
+  aclSafeSlow = aclNormal;
+
+  /// legacy SafeDecompression flag: always use bounded decoding with CRCs
   ALGO_SAFE: array[boolean] of TAlgoCompressLoad = (
-    aclNormal, aclSafeSlow);
+    aclNormal, aclNormal);
 
   // the current reserved AlgoID raw values
   COMPRESS_STORED      = #0;
@@ -611,6 +617,8 @@ const
   COMPRESS_RLE         = 8;
   COMPRESS_GZ          = 9;
   COMPRESS_GZFAST      = 10;
+  COMPRESS_ZSTD        = 11;
+  COMPRESS_BZIP2       = 12;
 
 
 /// fast concatenation of several AnsiStrings
@@ -1866,7 +1874,12 @@ type
     mtDicom,
     mtZstd,
     mtAvif,
-    mtHeic);
+    mtHeic,
+    mtWoff2,
+    mtWebManifest,
+    mtTtf,
+    mtOtf,
+    mtJxl);
   PMimeType = ^TMimeType;
 
 const
@@ -1919,7 +1932,12 @@ const
     'application/dicom',             // mtDicom
     'application/zstd',              // mtZstd RFC 8878
     'image/avif',                    // mtAvif
-    'image/heic');                   // mtHeic
+    'image/heic',                    // mtHeic
+    'font/woff2',                    // mtWoff2
+    'application/manifest+json',     // mtWebManifest
+    'font/ttf',                      // mtTtf
+    'font/otf',                      // mtOtf
+    'image/jxl');                    // mtJxl
 
 /// retrieve the MIME content type from its file name
 function GetMimeContentTypeFromExt(const FileName: TFileName;
@@ -5550,6 +5568,8 @@ begin
   if (self = nil) or
      (CompLen <= 9) or
      (Comp = nil) or
+     (Partial = nil) or
+     (PartialLen <= 0) or
      (PartialLenMax < PartialLen) then
     exit;
   EnsureAlgoHasNoForcedFormat('DecompressPartial');
@@ -5559,8 +5579,10 @@ begin
     else
       exit
   else if Comp[4] = AnsiChar(AlgoID) then
-    BodyLen := AlgoDecompressDestLen(Comp + 9)
+    BodyLen := AlgoDecompressDestLen(Comp + 9, CompLen - 9)
   else
+    exit;
+  if BodyLen <= 0 then
     exit;
   if PartialLen > BodyLen then
     PartialLen := BodyLen;
@@ -5740,6 +5762,9 @@ begin
   resultSize := 0;
   repeat
     // read next chunk from Source
+    if (head.CompressedSize <= 0) or
+       (head.UnCompressedSize <= 0) then
+      exit;
     inc(sourcePosition, SizeOf(head));
     S := GetStreamBuffer(Source);
     if S <> nil then
@@ -5762,7 +5787,7 @@ begin
     stored := (head.CompressedSize = head.UnCompressedSize) and
               (head.CompressedHash = head.UncompressedHash);
     if not stored then
-      if AlgoDecompressDestLen(S) <> head.UnCompressedSize then
+      if AlgoDecompressDestLen(S, head.CompressedSize) <> head.UnCompressedSize then
         break;
     if AlgoHash(ForceHash32, S, head.CompressedSize) <> head.CompressedHash then
       break;
@@ -5780,7 +5805,8 @@ begin
     end;
     if stored then
       MoveFast(S^, D^, head.CompressedSize)
-    else if (AlgoDecompress(S, head.CompressedSize, D) <> head.UnCompressedSize) or
+    else if (AlgoDecompressPartial(S, head.CompressedSize, D,
+               head.UnCompressedSize, head.UnCompressedSize) <> head.UnCompressedSize) or
        (AlgoHash(ForceHash32, D, head.UnCompressedSize) <> head.UncompressedHash) then
       break; // invalid decompression
     if D = pointer({%H-}tmpd) then
@@ -5934,32 +5960,35 @@ begin
       result := CompLen - 9;
   end
   else if Comp[4] = AnsiChar(AlgoID) then
-    result := AlgoDecompressDestLen(Comp + 9);
+    result := AlgoDecompressDestLen(Comp + 9, CompLen - 9);
 end;
 
 function TAlgoCompress.DecompressBody(Comp, Plain: PAnsiChar;
   CompLen, PlainLen: integer; Load: TAlgoCompressLoad): boolean;
 begin
   result := false;
-  if PlainLen <= 0 then
+  if (Comp = nil) or
+     (CompLen <= 9) or
+     (Plain = nil) or
+     (PlainLen <= 0) then
     exit;
   if Comp[4] = COMPRESS_STORED then
-    MoveFast(Comp[9], Plain[0], PlainLen)
-  else if Comp[4] = AnsiChar(AlgoID) then
-    case Load of
-      aclNormal:
-        if (AlgoDecompress(Comp + 9, CompLen - 9, Plain) <> PlainLen) or
-           (AlgoHash(0, Plain, PlainLen) <> PCardinal(Comp)^) then
-          exit;
-      aclSafeSlow:
-        if (AlgoDecompressPartial(Comp + 9, CompLen - 9,
-            Plain, PlainLen, PlainLen) <> PlainLen) or
-           (AlgoHash(0, Plain, PlainLen) <> PCardinal(Comp)^) then
-          exit;
-      aclNoCrcFast:
-        if AlgoDecompress(Comp + 9, CompLen - 9, Plain) <> PlainLen then
-          exit;
-    end;
+  begin
+    if PlainLen <> CompLen - 9 then
+      exit;
+    MoveFast(Comp[9], Plain[0], PlainLen);
+  end
+  else if Comp[4] <> AnsiChar(AlgoID) then
+    exit
+  else if Load = aclNoCrcFast then
+  begin
+    if AlgoDecompress(Comp + 9, CompLen - 9, Plain) <> PlainLen then
+      exit;
+  end
+  else if (AlgoDecompressPartial(Comp + 9, CompLen - 9,
+              Plain, PlainLen, PlainLen) <> PlainLen) or
+          (AlgoHash(0, Plain, PlainLen) <> PCardinal(Comp)^) then
+    exit;
   result := true;
 end;
 
@@ -5989,14 +6018,27 @@ begin
   result := SynLZdecompress1(Comp, CompLen, Plain);
 end;
 
-function TAlgoSynLZ.AlgoDecompressDestLen(Comp: pointer): integer;
+function TAlgoSynLZ.AlgoDecompressDestLen(Comp: pointer; CompLen: integer): integer;
 begin
+  result := 0;
+  if (Comp = nil) or
+     (CompLen < 2) then
+    exit;
+  if (PWord(Comp)^ and $8000 <> 0) and
+     (CompLen < 4) then
+    exit;
   result := SynLZdecompressdestlen(Comp);
 end;
 
 function TAlgoSynLZ.AlgoDecompressPartial(Comp: pointer; CompLen: integer;
   Partial: pointer; PartialLen, PartialLenMax: integer): integer;
 begin
+  result := 0;
+  if (Comp = nil) or
+     (Partial = nil) or
+     (PartialLen <= 0) or
+     (PartialLen > PartialLenMax) then
+    exit;
   result := SynLZdecompress1partial(Comp, CompLen, Partial, PartialLen);
 end;
 
@@ -6023,24 +6065,47 @@ begin
     result := 0;
 end;
 
-function TAlgoCompressWithNoDestLen.AlgoDecompressDestLen(Comp: pointer): integer;
+function TAlgoCompressWithNoDestLen.AlgoDecompressDestLen(Comp: pointer;
+  CompLen: integer): integer;
+var
+  src, last: PByte;
+  n: cardinal;
 begin
-  if Comp = nil then
-    result := 0
-  else
-    result := FromVarUInt32(PByte(Comp));
+  result := 0;
+  if (Comp = nil) or
+     (CompLen <= 0) then
+    exit;
+  last := PByte(PAnsiChar(Comp) + CompLen);
+  src := FromVarUInt32Safe(PByte(Comp), last, n);
+  if (src <> nil) and
+     (src <> last) and
+     (n <= cardinal(MaxInt)) then
+    result := integer(n);
 end;
 
 function TAlgoCompressWithNoDestLen.AlgoDecompressPartial(Comp: pointer;
   CompLen: integer; Partial: pointer; PartialLen, PartialLenMax: integer): integer;
 var
-  start: PAnsiChar;
+  src, last: PByte;
+  n: cardinal;
 begin
-  start := Comp;
-  result := FromVarUInt32(PByte(Comp));
-  if PartialLenMax > result then
-    PartialLenMax := result;
-  result := RawProcess(Comp, Partial, CompLen + (start - Comp),
+  result := 0;
+  if (Comp = nil) or
+     (CompLen <= 0) or
+     (Partial = nil) or
+     (PartialLen <= 0) or
+     (PartialLenMax < PartialLen) then
+    exit;
+  last := PByte(PAnsiChar(Comp) + CompLen);
+  src := FromVarUInt32Safe(PByte(Comp), last, n);
+  if (src = nil) or
+     (src = last) or
+     (n < cardinal(PartialLen)) or
+     (n > cardinal(MaxInt)) then
+    exit;
+  if PartialLenMax > integer(n) then
+    PartialLenMax := integer(n);
+  result := RawProcess(src, Partial, PAnsiChar(last) - PAnsiChar(src),
     PartialLen, PartialLenMax, doUncompressPartial);
 end;
 
@@ -6091,20 +6156,40 @@ begin
       end;
     doUncompressPartial:
       begin
+        result := 0;
+        if (src = nil) or
+           (dst = nil) or
+           (srcLen < 3) or
+           (dstLen <= 0) or
+           (dstMax < dstLen) then
+          exit;
         rle := PByte(src)^;
         inc(PByte(src));
         dec(srcLen);
-        if rle <> 0 then
-        begin
-          // process full SynLZ with partial RLE pass (not optimal, but works)
-          tmp.Init(SynLZdecompressdestlen(src));
-          rle := SynLZdecompress1(src, srcLen, tmp.buf);
-          result := RleUnCompressPartial(tmp.buf, dst, rle, dstLen);
-          tmp.Done;
-        end
-        else
+        if rle = 0 then
           // only SynLZ was used
-          result := SynLZDecompress1Partial(src, srcLen, dst, dstLen);
+          result := SynLZdecompress1partial(src, srcLen, dst, dstLen)
+        else if rle = 1 then
+        begin
+          // validate the two/four-byte SynLZ length before reading it
+          if (PWord(src)^ and $8000 <> 0) and
+             (srcLen < 4) then
+            exit;
+          rle := SynLZdecompressdestlen(src);
+          if rle <= 0 then
+            exit;
+          // each valid RLE token consumes at most 3 bytes per output byte:
+          // limit intermediate allocation even for a genuine prefix request
+          if dstLen <= (rle - 1) div 3 then
+            rle := dstLen * 3; // no integer overflow with the above condition
+          tmp.Init(rle);
+          try
+            if SynLZdecompress1partial(src, srcLen, tmp.buf, rle) = rle then
+              result := RleUnCompressPartial(tmp.buf, dst, rle, dstLen);
+          finally
+            tmp.Done;
+          end;
+        end;
       end;
   else
     result := 0{%H-};
@@ -7719,9 +7804,9 @@ begin
       Finalize(part);
       // decode section header
       repeat
-        if IdemPChar(P, 'CONTENT-DISPOSITION: ') then
+        if IdemPChar(P, 'CONTENT-DISPOSITION:') then
         begin
-          inc(P, 21);
+          P := GotoNextNotSpaceSameLine(P + 20);
           if IdemPCharAndGetNextItem(P, 'FORM-DATA; NAME="', part.Name, '"') then
             IdemPCharAndGetNextItem(P, '; FILENAME="', part.FileName, '"')
           else if IdemPChar(P, 'FILE; ') then
@@ -7735,16 +7820,21 @@ begin
             IdemPCharAndGetNextItem(P, 'FILENAME="', part.FileName, '"');
           end;
         end
-        else if IdemPCharAndGetNextItem(P, HEADER_CONTENT_TYPE_UPPER, part.ContentType) then
+        else if IdemPChar(P, HEADER_CONTENT_TYPE_NAME_UPPER) then
         begin
+          P := GotoNextNotSpaceSameLine(P + 13);
+          GetNextItem(P, #13, part.ContentType);
           if IdemPChar(pointer(part.ContentType), 'MULTIPART/MIXED') then
             if GetBoundary(part.ContentType) then
               part.ContentType := 'files'
             else
               exit;
         end
-        else
-          IdemPCharAndGetNextItem(P, 'CONTENT-TRANSFER-ENCODING: ', part.Encoding);
+        else if IdemPChar(P, 'CONTENT-TRANSFER-ENCODING:') then
+        begin
+          P := GotoNextNotSpaceSameLine(P + 26);
+          GetNextItem(P, #13, part.Encoding);
+        end;
         if P = nil then
           exit;
         P := GotoNextLineSmall(P);
@@ -8932,18 +9022,20 @@ begin
 end;
 
 const // https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/MIME_types/Common_types
-  MIME_EXT = 'PNG|GIF|TIF|JP|BMP|DOC|HTM|CSS|JSON|ICO|WOF|TXT|SVG|ATOM|RDF|' +
+  MIME_EXT = 'PNG|GIF|TIF|JP|BMP|DOC|HTM|CSS|WOFF2|WEBMANIFEST|TTF|OTF|JXL|' +
+    'JSON|ICO|WOF|TXT|SVG|ATOM|RDF|' +
     'RSS|WEBP|APPC|MANI|XML|JS|MJS|OGA|OGV|MP4|M2V|M2P|MP3|H264|TEXT|LOG|' +
-    'GZ|WEBM|MKV|RAR|7Z|BZ2|WMA|WMV|AVI|PPT|XLS|PDF|DCM|DICOM|SQLIT|DB3|' +
-    'HEIC|H265|AVIF|AAC|CSV|MD|ICS|OGX|OGG|OPUS|';
-  MIME_EXT_TYPE: array[0 .. 56] of TMimeType = (
+    'GZ|WEBM|MKV|RAR|7Z|BZ2|WMA|WMV|AVIF|AVI|PPT|XLS|PDF|DCM|DICOM|SQLIT|DB3|' +
+    'HEIC|H265|AAC|CSV|MD|ICS|OGX|OGG|OPUS|';
+  MIME_EXT_TYPE: array[0 .. 61] of TMimeType = (
     mtPng,  mtGif,  mtTiff,  mtJpg,  mtBmp,  mtDoc,  mtHtml, mtCss,
+    mtWoff2, mtWebManifest, mtTtf, mtOtf, mtJxl,
     mtJson, mtXIcon, mtFont, mtText, mtSvg,  mtXml,  mtXml,  mtXml,
     mtWebp, mtManifest, mtManifest,  mtXml,  mtJS,   mtJS, mtOga, mtOgv,
     mtMp4,  mtMp2,   mtMp2,  mtMpeg, mtH264, mtText, mtText, mtGzip,
-    mtWebm, mtWebm,  mtRar,  mt7z,   mtBz2,  mtWma,  mtWmv, mtAvi, mtPpt,
+    mtWebm, mtWebm, mtRar, mt7z, mtBz2, mtWma, mtWmv, mtAvif, mtAvi, mtPpt,
     mtXls,   mtPdf, mtDicom, mtDicom, mtSQlite3, mtSQlite3, mtHeic, mtH265,
-    mtAvif,  mtAac,  mtCsv,  mtMarkdown, mtICalendar, mtOgg,  mtOga, mtOga);
+    mtAac,  mtCsv,  mtMarkdown, mtICalendar, mtOgg,  mtOga, mtOga);
 
 function GetMimeTypeFromExt(const Ext: RawUtf8): TMimeType;
 var
@@ -10566,7 +10658,7 @@ begin
   if (current = 0) and
      aStream.InheritsFrom(TRawByteStringStream) and
      ((aSize < 0) or
-      (aSize = length(TRawByteStringStream(aStream).DataString))) then
+      (aSize = aStream.Size)) then
   begin
     result := TRawByteStringStream(aStream).DataString; // fast COW
     exit;
@@ -10784,7 +10876,7 @@ begin
     end;
     pointer(Values[0].Value) := tmp; // absolute compaction ;)
     if Count > 255 then
-      Values := nil; // not too many void pointers
+      SetLength(Values, 1); // keep the compacted value
     Count := 1;
     LastFind := 0;
   end;

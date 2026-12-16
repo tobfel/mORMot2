@@ -8662,7 +8662,7 @@ begin
     SetCase(p^.Name, pointer(p^.fOrigName), length(p^.fOrigName), NewCase);
     if NestedClasses then // recursive change case
       if p^.Value.Props.Count <> 0 then // e.g. class/record
-        p^.Value.Props.NameChangeCase(NewCase, NestedEnums)
+        p^.Value.Props.NameChangeCase(NewCase, NestedClasses, NestedEnums)
       else if p^.Value.ArrayRtti.PropsCount <> 0 then // e.g. TObjArray
         p^.Value.ArrayRtti.Props.NameChangeCase(NewCase, NestedClasses, NestedEnums);
     if NestedEnums and
@@ -8718,7 +8718,7 @@ end;
 function TRttiCustomProps.FromTextPrepare(const PropName: RawUtf8): integer;
 begin
   if PropName = '' then
-    ERttiException.RaiseUtF8('FromTextPrepare: Void property name', []);
+    ERttiException.RaiseU('FromTextPrepare: Void property name');
   if Find(PropName) <> nil then
     ERttiException.RaiseUtf8('Duplicated % property name', [PropName]);
   result := Count;
@@ -8751,7 +8751,7 @@ begin
        (p^.OffsetGet >= 0) then
     begin
       if not Assigned(p^.Value.fCopy) then
-        ERttiException.RaiseUtf8('Paranoid managed Value.Copy', []);
+        ERttiException.RaiseU('Paranoid managed Value.Copy');
       include(result, rcfHasNestedManagedProperties);
       Managed[n] := p;
       inc(n);
@@ -8907,7 +8907,8 @@ var
   i: integer;
 begin
   p := pointer(List);
-  result := (p = nil) or (Data = nil);
+  result := (p = nil) or
+            (Data = nil);
   if result then
     exit;
   for i := 1 to Count do
@@ -9677,9 +9678,9 @@ begin
     exit;
   fCustomNames := nil;
   if (NewCase <> scNoTrim) and
-     (Cache.EnumMin = 0) and
-     ((Kind = rkEnumeration) and (Cache.Size in [1, 2])) or // up to 65536 items
-     ((Kind = rkSet) and (Cache.Size <> 0)) then            // up to 64-bit
+     (((Kind = rkEnumeration) and (Cache.EnumMin = 0) and
+       (Cache.Size in [1, 2])) or // up to 65536 items
+      ((Kind = rkSet) and (Cache.Size <> 0))) then // up to 64-bit
     Cache.EnumInfo.GetEnumNames(fCustomNames, NewCase);
   fCache.EnumCustomText := pointer(fCustomNames);
 end;

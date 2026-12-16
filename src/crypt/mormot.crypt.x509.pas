@@ -133,7 +133,8 @@ type
 
   /// supported X.509 Signature Algorithms
   // - implement RSA, RSA-PSS and ECC-256 asymmetric algorithms using our units
-  // - ECC-384, ECC-512 and EdDSA are available if mormot.crypt.openssl is set
+  // - ECC-384, ECC-512, EdDSA and ML-DSA are available if mormot.crypt.openssl
+  // is set - the latter with OpenSSL 3.5+
   // - for safety, any unsafe algorithms (e.g. MD5 or SHA-1) are not defined
   TXSignatureAlgorithm = (
     xsaNone,
@@ -146,7 +147,10 @@ type
     xsaSha256Ecc256,
     xsaSha384Ecc384,
     xsaSha512Ecc512,
-    xsaSha512EdDSA);
+    xsaSha512EdDSA,
+    xsaMlDsa44,
+    xsaMlDsa65,
+    xsaMlDsa87);
 
   /// supported TX509.SubjectPublicKeyAlgorithm values
   TXPublicKeyAlgorithm = (
@@ -156,7 +160,10 @@ type
     xkaEcc256,
     xkaEcc384,
     xkaEcc512,
-    xkaEdDSA);
+    xkaEdDSA,
+    xkaMlDsa44,
+    xkaMlDsa65,
+    xkaMlDsa87);
 
   /// store the CSV of the values of each kind of known attributes
   // - as used in TXName.Name and TX509.Issuer
@@ -235,12 +242,22 @@ type
 /// convert a X.501 name ASN.1 binary as a single line Distinguished Name text
 function XNameAsDN(const Der: TAsnObject): RawUtf8;
 
+/// format a DER X.501 name in RFC 2253 order, with unescaped UTF-8 bytes
+// - matches OpenSSL XN_FLAG_RFC2253 without ASN1_STRFLGS_ESC_MSB for XA_TEXT[]
+// - unknown attributes or non-text values are preserved as #hex DER values
+// - returns '' on malformed DER; does not change TXName.AsDNText() ordering
+function XNameAsRfc2253(const Der: TAsnObject): RawUtf8;
+
 /// normalize a X.501 name text into lowercase, removing unneeded spaces
-// - d is in fact of PShortString format, with d[0]=length and result=length+1
+// - d^ should have at least send-s+4 bytes available
+// - store a 32-bit big-endian length followed by the normalized UTF-8
+// - returns the total number of bytes written, including the length prefix
 function XNameNormalize(s, send, d: PUtf8Char): PtrInt;
 
 /// append an escaped X.501 name text according to RFC 4514 rules
-procedure XNameRfc4514(var tmp: TSynTempAdder; p, pend: PUtf8Char);
+// - Rfc2253 selects OpenSSL-style boundary escaping and uppercase hex
+procedure XNameRfc4514(var tmp: TSynTempAdder; p, pend: PUtf8Char;
+  Rfc2253: boolean = false);
 
 function ToText(e: TXExtension): PShortString; overload;
 function ToText(u: TXKeyUsage): PShortString; overload;
@@ -264,7 +281,10 @@ const
     xkaEcc256,   // xsaSha256Ecc256
     xkaEcc384,   // xsaSha384Ecc384
     xkaEcc512,   // xsaSha512Ecc512
-    xkaEdDSA);   // xsaSha512EdDSA
+    xkaEdDSA,    // xsaSha512EdDSA
+    xkaMlDsa44,  // xsaMlDsa44
+    xkaMlDsa65,  // xsaMlDsa65
+    xkaMlDsa87); // xsaMlDsa87
 
   /// internal lookup table from X.509 Signature to Hash Algorithms
   XSA_TO_HF: array[TXSignatureAlgorithm] of THashAlgo = (
@@ -278,7 +298,10 @@ const
     hfSha256,    // xsaSha256Ecc256
     hfSha384,    // xsaSha384Ecc384
     hfSha512,    // xsaSha512Ecc512
-    hfSha512);   // xsaSha512EdDSA - the hash is embedded with OpenSSL
+    hfSha512,    // xsaSha512EdDSA - the hash is embedded with OpenSSL
+    hfSha512,    // xsaMlDsa44 - has no digest: SHA-512 as RFC 9882 for CMS
+    hfSha512,    // xsaMlDsa65
+    hfSha512);   // xsaMlDsa87
 
   /// internal lookup table from X.509 Signature to ICryptCert Algorithms
   XSA_TO_CAA: array[TXSignatureAlgorithm] of TCryptAsymAlgo = (
@@ -292,7 +315,10 @@ const
     caaES256,    // xsaSha256Ecc256
     caaES384,    // xsaSha256Ecc384
     caaES512,    // xsaSha256Ecc512
-    caaEdDSA);   // xsaSha512EdDSA
+    caaEdDSA,    // xsaSha512EdDSA
+    caaMlDsa44,  // xsaMlDsa44
+    caaMlDsa65,  // xsaMlDsa65
+    caaMlDsa87); // xsaMlDsa87
 
   /// internal lookup table from ICryptCert Algorithms to X.509 Signature
   CAA_TO_XSA: array[TCryptAsymAlgo] of TXSignatureAlgorithm = (
@@ -306,7 +332,10 @@ const
     xsaSha256RsaPss,  // caaPS256
     xsaSha384RsaPss,  // caaPS384
     xsaSha512RsaPss,  // caaPS512
-    xsaNone);         // caaEdDSA
+    xsaSha512EdDSA,   // caaEdDSA
+    xsaMlDsa44,       // caaMlDsa44
+    xsaMlDsa65,       // caaMlDsa65
+    xsaMlDsa87);      // caaMlDsa87
 
   /// internal lookup table from X.509 Signature Algorithm as text
   XSA_TXT: array[TXSignatureAlgorithm] of RawUtf8 = (
@@ -320,7 +349,10 @@ const
     'SHA256 with prime256v1 ECDSA',   // xsaSha256Ecc256
     'SHA384 with secp384r1 ECDSA',    // xsaSha384Ecc384
     'SHA512 with secp521r1 ECDSA' ,   // xsaSha512Ecc512
-    'SHA512 with Ed25519 ECDSA');     // xsaSha512EdDSA
+    'SHA512 with Ed25519 ECDSA',      // xsaSha512EdDSA
+    'ML-DSA-44',                      // xsaMlDsa44
+    'ML-DSA-65',                      // xsaMlDsa65
+    'ML-DSA-87');                     // xsaMlDsa87
 
   /// internal lookup table from X.509 Public Key Algorithm as text
   XKA_TXT: array[TXPublicKeyAlgorithm] of RawUtf8 = (
@@ -330,7 +362,10 @@ const
     'prime256v1 ECDSA',    // xkaEcc256
     'secp384r1 ECDSA',     // xkaEcc384
     'secp521r1 ECDSA',     // xkaEcc512
-    'Ed25519 ECDSA');      // xkaEdDSA
+    'Ed25519 ECDSA',       // xkaEdDSA
+    'ML-DSA-44',           // xkaMlDsa44
+    'ML-DSA-65',           // xkaMlDsa65
+    'ML-DSA-87');          // xkaMlDsa87
 
   /// internal lookup table from X.509 Public Key Algorithm to our key algorithm
   XKA_TO_CKA: array[TXPublicKeyAlgorithm] of TCryptKeyAlgo = (
@@ -340,7 +375,10 @@ const
     ckaEcc256,    // xkaEcc256
     ckaEcc384,    // xkaEcc384
     ckaEcc512,    // xkaEcc512
-    ckaEdDSA);    // xkaEdDSA
+    ckaEdDSA,     // xkaEdDSA
+    ckaMlDsa44,   // xkaMlDsa44
+    ckaMlDsa65,   // xkaMlDsa65
+    ckaMlDsa87);  // xkaMlDsa87
 
   /// internal lookup table from our key algorithm to X.509 Public Key Algorithm
   // - this unit does not support all key types yet
@@ -352,7 +390,13 @@ const
     xkaEcc384,    // ckaEcc384
     xkaEcc512,    // ckaEcc512
     xkaNone,      // ckaEcc256k
-    xkaEdDSA);    // ckaEdDSA
+    xkaEdDSA,     // ckaEdDSA
+    xkaMlDsa44,   // ckaMlDsa44
+    xkaMlDsa65,   // ckaMlDsa65
+    xkaMlDsa87,   // ckaMlDsa87
+    xkaNone,      // ckaMlKem512
+    xkaNone,      // ckaMlKem768
+    xkaNone);     // ckaMlKem1024
 
   /// internal lookup table from X.509 Public Key Algorithm to our key algorithm
   // - this unit does not support all key types yet
@@ -364,7 +408,10 @@ const
     caaES256,  // xkaEcc256
     caaES384,  // xkaEcc384
     caaES512,  // xkaEcc512
-    caaEdDSA); // xkaEdDSA
+    caaEdDSA,    // xkaEdDSA
+    caaMlDsa44,  // xkaMlDsa44
+    caaMlDsa65,  // xkaMlDsa65
+    caaMlDsa87); // xkaMlDsa87
 
   /// the OID of all known TX509Name attributes, as defined in RFC 5280 A.1
   XA_OID: array[TXAttr] of PUtf8Char = (
@@ -435,7 +482,10 @@ const
      '1.2.840.10045.4.3.2',    // xsaSha256Ecc256 = sha256ECDSA
      '1.2.840.10045.4.3.3',    // xsaSha384Ecc384 = sha384ECDSA
      '1.2.840.10045.4.3.4',    // xsaSha512Ecc512 = sha512ECDSA
-     '1.3.101.110');           // xsaSha512EdDSA
+     '1.3.101.112',            // xsaSha512EdDSA = CKA_OID[ckaEdDSA]
+     '2.16.840.1.101.3.4.3.17', // xsaMlDsa44 = CKA_OID[ckaMlDsa44]
+     '2.16.840.1.101.3.4.3.18', // xsaMlDsa65 = CKA_OID[ckaMlDsa65]
+     '2.16.840.1.101.3.4.3.19'); // xsaMlDsa87 = CKA_OID[ckaMlDsa87]
 
   ASN1_OID_PKCS1_MGF       = '1.2.840.113549.1.1.8';
   ASN1_OID_PKCS9_EXTREQ    = '1.2.840.113549.1.9.14';
@@ -638,6 +688,9 @@ type
     function GetSubjectDN: RawUtf8;
       {$ifdef HASINLINE} inline; {$endif}
     function GetSubjectPublicKeyAlgorithm: RawUtf8;
+    function VerifyData(Algorithm: TCryptAsymAlgo; Sig, Data: pointer;
+      SigLen, DataLen: integer; IgnoreError: TCryptCertValidities;
+      TimeUtc: TDateTime): TCryptCertValidity;
   public
     /// setup this instance
     constructor Create; override;
@@ -697,6 +750,7 @@ type
     /// return the associated Public Key instance
     // - initialize it from stored Signed.SubjectPublicKey, if needed
     // - may be a faster TCryptPublicKeyOpenSsl, if available
+    // - returns nil if the key is missing, invalid or not supported
     function PublicKey: ICryptPublicKey;
     /// compute the number of security bits of the digital signature
     // - e.g. 112 for RSA-2048, 128 for ECC-256
@@ -1185,7 +1239,8 @@ function TX509Parse(const Cert: RawByteString; out Info: TX509Parsed): boolean;
 /// compute a new ICryptCert instance from DER or PEM input
 // - returns nil if the input is not correct or not supported
 // - or returns a TCryptCertX509 instance from function TX509.LoadFromDer()
-// - will guess the proper TCryptCertAlgoX509 to use for the ICryptCert
+// - will guess the proper TCryptCertAlgoX509 to use for the ICryptCert from
+// its subject public key - or from its issuer if this key is not registered
 // - called e.g. by TCryptCertCacheX509 which is the preferred factory
 function X509Load(const Cert: RawByteString): ICryptCert;
 
@@ -1194,7 +1249,8 @@ function X509Load(const Cert: RawByteString): ICryptCert;
 // - is called once in this unit initialization section to register the already
 // known algorithms, i.e. ckaRsa, ckaRsaPss and ckaEcc256
 // - can be called after RegisterOpenSsl from mormot.crypt.openssl to register
-// TCryptCertAlgoX509 with the ckaEcc384, ckaEcc512 and ckaEdDSA algorithms
+// TCryptCertAlgoX509 with the ckaEcc384, ckaEcc512, ckaEdDSA and ckaMlDsa44/65/87
+// algorithms
 procedure RegisterX509;
 
 {
@@ -1351,7 +1407,7 @@ begin
             Asn(ASN1_CTC2, [Asn(HASH_SIZE[XSA_TO_HF[xsa]])]) // saltLength
           ])
         ]);
-    xsaSha256Ecc256 .. xsaSha512EdDSA:
+    xsaSha256Ecc256 .. xsaMlDsa87: // with no parameters
       result := Asn(ASN1_SEQ, [
                   AsnOid(pointer(ASN1_OID_SIGNATURE[xsa]))
                 ]);
@@ -1359,7 +1415,7 @@ begin
 end;
 
 function AsnNextAlgoOid(var pos: integer; const der: TAsnObject;
-  var oid, oid2: RawByteString): boolean;
+  var oid, oid2: RawByteString; subjectkey: boolean = false): boolean;
 var
   posseq: integer;
   seq: RawByteString;
@@ -1368,16 +1424,28 @@ begin
   posseq := 1;
   result := (AsnNextRaw(pos, der, seq) = ASN1_SEQ) and
             (AsnNext(posseq, seq, @oid) = ASN1_OBJID); // decode OID as text
+  if result and
+     (OidToCka(oid, '') in [ckaMlDsa44 .. ckaMlDsa87]) then
+  begin
+    result := posseq > length(seq); // RFC 9881: parameters MUST be absent
+    exit;
+  end;
   if result then
     case AsnNext(posseq, seq, @oid2) of
       ASN1_OBJID:
         ; // e.g. xkaEcc256 or xsaSha256Ecc256 will check oid2 = ECDSA_P256
       ASN1_SEQ:
+        // the native key representation does not retain RSA-PSS restrictions
+        if subjectkey and
+           (oid = CKA_OID[ckaRsaPss]) then
+          result := false // use OpenSSL for parameter-restricted PSS keys
         // e.g. for xsaSha256RsaPss
-        if (AsnNext(posseq, seq) <> ASN1_CTC0) or
+        else if (AsnNext(posseq, seq) <> ASN1_CTC0) or
            (AsnNext(posseq, seq) <> ASN1_SEQ) or
            (AsnNext(posseq, seq, @oid2) <> ASN1_OBJID) then
           oid2 := ''
+        else if OidToCka(oid2, '') in [ckaMlDsa44 .. ckaMlDsa87] then
+          result := false // ML-DSA is not an RSA-PSS hash algorithm
         else
           // ASN1_OID_SIGNATURE[xsa] is the hash algorithm for RSA-PSS
           oid := oid2;
@@ -1582,10 +1650,41 @@ end;
 const
   RFC4514_ESC = [',', '+', '"', '\', '<', '>', ';'];
 
-procedure XNameRfc4514(var tmp: TSynTempAdder; p, pend: PUtf8Char);
+procedure XNameRfc4514(var tmp: TSynTempAdder; p, pend: PUtf8Char;
+  Rfc2253: boolean);
 var
+  c: AnsiChar;
   trailingspaces: integer;
+  first: PUtf8Char;
 begin
+  if Rfc2253 then
+  begin
+    // X509_NAME_print_ex(RFC2253 and not ESC_MSB): only the first/last
+    // space is escaped, controls use uppercase hex, and UTF-8 is preserved
+    first := p;
+    while p < pend do
+    begin
+      c := p^;
+      if (c < ' ') or
+         (c = #127) then
+      begin
+        tmp.Add('\');
+        tmp.AddByteHexUpper(byte(c));
+      end
+      else
+      begin
+        if (c in RFC4514_ESC) or
+           ((p = first) and
+            (c in [' ', '#'])) or
+           ((p = pend - 1) and
+            (c = ' ')) then
+          tmp.Add('\');
+        tmp.Add(c);
+      end;
+      inc(p);
+    end;
+    exit;
+  end;
   trailingspaces := 0;
   while (p < pend) and
         (pend[-1] = ' ') do
@@ -1627,14 +1726,108 @@ begin
   end;
 end;
 
+// decode just the Name with our existing bounded DER reader: do not construct
+// a TX509 or ICryptCert (its signature/key algorithm is irrelevant here)
+function XNameAsRfc2253(const Der: TAsnObject): RawUtf8;
+var
+  input, seq, rdn, entry, oid, value, raw: TAsnBuffer;
+  rdns, entries: array of TAsnBuffer;
+  i, k, typ, rdns_, entries_: PtrInt;
+  xa: TXAttr;
+  text: RawUtf8;
+  tmp: TSynTempAdder;
+begin
+  FastAssignNew(result);
+  input.Data := pointer(Der);
+  input.Len := length(Der);
+  if (AsnNextDer(input, seq) <> ASN1_SEQ) or
+     (input.Len <> 0) then
+    exit;
+  // match OpenSSL XN_FLAG_DN_REV: traverse the Name in reverse entry order
+  rdns_ := 0;
+  while seq.Len > 0 do
+  begin
+    if (AsnNextDer(seq, rdn) <> ASN1_SETOF) or
+       (rdn.Len = 0) then
+      exit;
+    if rdns_ = length(rdns) then
+      SetLength(rdns, NextGrow(rdns_));
+    rdns[rdns_] := rdn;
+    inc(rdns_);
+  end;
+  dec(rdns_);
+  tmp.Init;
+  try
+    for i := rdns_ downto 0 do // reverse order
+    begin
+      rdn := rdns[i];
+      if i <> rdns_ then
+        tmp.Add(',');
+      entries_ := 0;
+      while rdn.Len > 0 do
+      begin
+        if AsnNextDer(rdn, entry) <> ASN1_SEQ then
+          exit;
+        if entries_ = length(entries) then
+          SetLength(entries, NextGrow(entries_));
+        entries[entries_] := entry;
+        inc(entries_);
+      end;
+      dec(entries_);
+      // preserve the multivalued RDN grouping, reversing its entry order too
+      for k := entries_ downto 0 do
+      begin
+        entry := entries[k];
+        if (AsnNextDer(entry, oid) <> ASN1_OBJID) or
+           (oid.Len = 0) then
+          exit;
+        raw := entry; // keep the entire value TLV for unknown attributes/types
+        typ := AsnNextDer(entry, value);
+        if (entry.Len <> 0) or
+           (entry.Data = raw.Data) then
+          exit;
+        if k <> entries_ then
+          tmp.Add('+');
+        xa := OidToXa(oid.Data, oid.Len);
+        if xa = xaNone then
+        begin
+          if not AsnDecOidAdd(oid.Data, oid.Len, tmp) then
+            exit; // invalid OID
+        end
+        else
+          tmp.Add(XA_TEXT[xa]);
+        tmp.Add('=');
+        if (xa = xaNone) or
+           (typ > 255) or
+           not (byte(typ) in ASN1_TEXT) then
+        begin
+          tmp.Add('#');
+          mormot.core.text.BinToHex(raw.Data, tmp.Add(raw.Len * 2), raw.Len);
+        end
+        else
+        begin
+          SetAsnText(text, typ, value.Data, value.Len);
+          XNameRfc4514(tmp, pointer(text), PUtf8Char(pointer(text)) + length(text),
+            {Rfc2253=}true);
+        end;
+      end;
+    end;
+    FastSetString(result, tmp.Buffer, tmp.Size);
+    if not IsValidUtf8(result) then
+      FastAssignNew(result);
+  finally
+    tmp.Store.Done;
+  end;
+end;
+
 procedure TXName.ComputeText;
 var
-  pos: integer;
+  pos, typ: integer;
   xa: TXAttr;
   first, multivaluerdn: boolean;
-  one, oid, v: TAsnBuffer; // no transient memory allocation
-  utf: ShortString;        // for ASN1_BMPSTRING conversion from UTF-16 BE
-  tmp: TSynTempAdder;      // 4KB work buffer on stack for the output text
+  one, oid, v: TAsnBuffer;
+  utf: RawUtf8;
+  tmp: TSynTempAdder; // 4KB work buffer on stack for the output text
 begin
   if fCachedAsn = '' then
     ComputeAsn; // we need some reference (before main fSafe.Lock)
@@ -1652,9 +1845,19 @@ begin
         while AsnNextBuffer(one) = ASN1_SEQ do
         begin
           if (AsnNextBuffer(one, oid) <> ASN1_OBJID) or
-             (oid.Len = 0) or
-             not (AsnNextBufferUtf8(one, v, utf) in ASN1_TEXT) then
+             (oid.Len = 0) then
             continue;
+          typ := AsnNextBuffer(one, v);
+          if not (typ in ASN1_TEXT) then
+            continue;
+          if (typ <> ASN1_UTF8STRING) and
+             ((typ in [ASN1_BMPSTRING, ASN1_UNIVERSALSTRING]) or
+              not IsAnsiCompatible(v.Data, v.Len)) then
+          begin
+            SetAsnText(utf, typ, v.Data, v.Len); // allocate only if needed
+            v.Data := pointer(utf);
+            v.Len := length(utf);
+          end;
           if multivaluerdn then
             tmp.AddDirect('+')
           else if not first then
@@ -1663,7 +1866,8 @@ begin
           if xa <> xaNone then   // known attribute e.g. CN=Toto
             tmp.Add(XA_TEXT[xa])
           else                   // as OID text e.g. 1.2.3.4=Something
-            AsnDecOidAdd(oid.Data, oid.Len, tmp);
+          if not AsnDecOidAdd(oid.Data, oid.Len, tmp) then
+            tmp.AddDirect('?');
           tmp.AddDirect('=');
           XNameRfc4514(tmp, v.Data, PUtf8Char(v.Data) + v.Len);
           multivaluerdn := true;
@@ -1723,52 +1927,63 @@ end;
 
 function TXName.FromAsn(const seq: TAsnObject): boolean;
 var
-  posseq: integer;
+  typ: integer;
   xa: TXAttr;
-  one, oid: TAsnBuffer;
-  v: RawByteString;
+  v: RawUtf8;
+  input, root, rdn, entry, oid, value: TAsnBuffer;
 begin
   result := false;
   Clear;
-  fCachedAsn := seq; // store exact binary to reuse for saving or comparison
-  posseq := 1;
-  if AsnNext(posseq, seq) <> ASN1_SEQ then
+  input.Data := pointer(seq);
+  input.Len := length(seq);
+  if (AsnNextDer(input, root) <> ASN1_SEQ) or
+     (input.Len <> 0) then
     exit;
-  while AsnNextBuffer(posseq, seq, one) = ASN1_SETOF do
-    while AsnNextBuffer(one) = ASN1_SEQ do
-      begin
-        if (AsnNextBuffer(one, oid) <> ASN1_OBJID) or
-           (oid.Len = 0) or
-           not (AsnNextBuffer(one, @v) in ASN1_TEXT) then
-          exit;
-        xa := OidToXa(oid.Data, oid.Len);
-        if (xa = xaNone) or
-           not IsValidUtf8Small(v) then
-          // unsupported OID or not true UTF-8 content
-          AddCustomExts(Other, oid, v)
-        else
-          // known attribute
-          AddToCsv(v, Name[xa]);
-      end;
+  while root.Len > 0 do
+  begin
+    if (AsnNextDer(root, rdn) <> ASN1_SETOF) or
+       (rdn.Len = 0) then
+      exit;
+    while rdn.Len > 0 do
+    begin
+      if (AsnNextDer(rdn, entry) <> ASN1_SEQ) or
+         (AsnNextDer(entry, oid) <> ASN1_OBJID) or
+         (oid.Len = 0) then
+        exit;
+      typ := AsnNextDer(entry, value);
+      if not (typ in ASN1_TEXT) or
+         (entry.Len <> 0) then
+        exit;
+      SetAsnText(v, typ, value.Data, value.Len);
+      xa := OidToXa(oid.Data, oid.Len);
+      if (xa = xaNone) or
+         not IsValidUtf8Small(v) then
+        AddCustomExts(Other, oid, v) // unsupported OID or not true UTF-8
+      else
+        AddToCsv(v, Name[xa]);       // known attribute
+    end;
+  end;
+  fCachedAsn := seq; // cache only after successful parsing
   result := true;
 end;
 
 function TXName.FromDNText(const text: RawUtf8): boolean;
 var
-  p: PUTf8Char;
-  n, v: RawUtf8;
+  p, pend, d: PUtf8Char;
+  n, v, work: RawUtf8;
   xa: TXAttr;
-  c, lastsep: AnsiChar;
+  lastsep: AnsiChar;
   tmp, oid, rdn: TAsnObject;
-  s: ShortString;
 begin
   result := false;
   if (text = '') or
-     not IsValidUtf8(text) then
+     not IsValidUtf8NotVoid(text) then
     exit;
   Clear;
   lastsep := #0;
   p := pointer(text);
+  pend := p + length(text);
+  SetLength(work, length(text)); // unescaping never increases the size
   repeat
     // find the attribute type
     GetNextItem(p, '=', n);
@@ -1783,34 +1998,34 @@ begin
     if oid = '' then
       exit;
     // parse the attribute value
-    s[0] := #0;
+    d := pointer(work);
     while not (p^ in [#0, ',', '+']) do
     begin
-      if s[0] = #255 then
-        exit;          // should usually be < 64 bytes
       if p^ = '\' then // unescape as expected by RFC 4514
-        if p[1] in RFC4514_ESC + [' ', '#', '=', ''''] then // more tolerant
+        if p[1] in RFC4514_ESC + [' ', '#', '=', ''''] then
           inc(p)
         else
         begin
-          if not HexToChar(@p[1], @c) then
-            exit;      // \z or \X are not valid
-          inc(p, 3);   // \## hexadecimal
-          AppendShortChar(c, @s);
+          if (p + 2 >= pend) or
+             not HexToChar(@p[1], d) then
+            exit; // invalid or truncated hexadecimal escape
+          inc(p, 3);
+          inc(d);
           continue;
         end;
-      AppendShortChar(p^, @s);
+      d^ := p^;
+      inc(d);
       inc(p);
     end;
-    FastSetString(v, @s[1], ord(s[0]));
-    if not IsValidUtf8Small(v) then
+    FastSetString(v, pointer(work), d);
+    if not IsValidUtf8NotVoid(v) then
       exit;
     // update internal high-level fields just like FromAsn()
     if xa <> xaNone then
       AddToCsv(v, Name[xa])
     else
       AddCustomExts(Other, oid, v);
-    // append the corresponding ASN.1 with proper multi-values RDN '+' support
+    // append the corresponding ASN.1 with multi-valued RDN support
     if lastsep = ',' then
     begin
       AsnAddRdn(tmp, rdn);
@@ -1828,68 +2043,109 @@ begin
 end;
 
 function XNameNormalize(s, send, d: PUtf8Char): PtrInt;
+var
+  p: PUtf8Char;
 begin
   result := 0;
+  p := d + 4; // reserve the length prefix
   if s <> nil then
   begin
     while (s < send) and
           (s^ = ' ') do
       inc(s); // trim left
-    repeat
-      while (s < send) and
+    while s < send do
+    begin
+      while (s + 1 < send) and
             (PWord(s)^ = $2020) do
         inc(s); // trim dual spaces
-      if s >= send then
-        break;
+      p[result] := NormToLowerAnsi7[s^];
       inc(result);
-      d[result] := NormToLowerAnsi7[s^]; // normalize case
       inc(s);
-    until result = 255;
+    end;
     while (result > 0) and
-          (d[result] = ' ') do
+          (p[result - 1] = ' ') do
       dec(result); // trim right
   end;
-  d[0] := AnsiChar(result);
-  inc(result); // return the total length including the initial length byte
+  PCardinal(d)^ := bswap32(result);
+  inc(result, 4); // total length including 32-bit prefix
 end;
 
 procedure TXName.ComputeCanonical;
 var
-  pos: integer;
   xa: TXAttr;
-  one, oid, v: TAsnBuffer; // no transient memory allocation
-  utf: ShortString;        // for ASN1_BMPSTRING conversion from UTF-16 BE
-  tmp: TSynTempAdder;      // 4KB work buffer on stack
+  pos, typ, count, i: integer;
+  start: PtrInt;
+  rdn, entry, oid, v: TAsnBuffer;
+  utf: RawUtf8;
+  attrs: TRawByteStringDynArray;
+  tmp: TSynTempAdder;
 begin
   if fCachedAsn = '' then
-    ComputeAsn; // we need some reference (before main fSafe.Lock)
+    ComputeAsn; // before main fSafe.Lock
+  tmp.Init;
   fSafe.Lock;
   try
     if fCachedCanonical <> '' then
       exit;
-    tmp.Init;
     pos := 1;
     if AsnNext(pos, fCachedAsn) = ASN1_SEQ then
-      while AsnNextBuffer(pos, fCachedAsn, one) = ASN1_SETOF do
+      while AsnNextBuffer(pos, fCachedAsn, rdn) = ASN1_SETOF do
       begin
         tmp.AddDirect(#255); // RDN marker
-        while AsnNextBuffer(one) = ASN1_SEQ do
+        count := 0;
+        while AsnNextBuffer(rdn, entry) = ASN1_SEQ do
         begin
-          if (AsnNextBuffer(one, oid) <> ASN1_OBJID) or
-             (oid.Len = 0) or
-             not (AsnNextBufferUtf8(one, v, utf) in ASN1_TEXT) then
+          if (AsnNextBuffer(entry, oid) <> ASN1_OBJID) or
+             (oid.Len = 0) then
             continue;
-          xa := OidToXa(oid.Data, oid.Len); // known attribute stored as #0..#19
+          typ := AsnNextBuffer(entry, v);
+          if not (typ in ASN1_TEXT) or
+             (entry.Len <> 0) then
+            continue;
+          if (typ <> ASN1_UTF8STRING) and
+             ((typ in [ASN1_BMPSTRING, ASN1_UNIVERSALSTRING]) or
+              not IsAnsiCompatible(v.Data, v.Len)) then
+          begin
+            SetAsnText(utf, typ, v.Data, v.Len); // allocate if needed
+            v.Data := pointer(utf);
+            v.Len := length(utf);
+          end;
+          // append one normalized attribute
+          start := tmp.Size;
+          xa := OidToXa(oid.Data, oid.Len);
           tmp.AddDirect(AnsiChar(xa));
-          if xa = xaNone then  // xaNone would store #0 + the binary OID
+          if xa = xaNone then
+          begin
+            tmp.Add32BigEndian(oid.Len);
             tmp.Add(oid.Data, oid.Len);
-          inc(tmp.Store.Added,
-            XNameNormalize(v.Data, PUtf8Char(v.Data) + v.Len, tmp.Prepare(256)));
+          end;
+          inc(tmp.Store.Added, XNameNormalize(
+            v.Data, PUtf8Char(v.Data) + v.Len, tmp.Prepare(v.Len + 4)));
+          // collect multi-valued RDN attributes for sorting
+          if (rdn.Len <> 0) or
+             (count <> 0) then
+          begin
+            if count = length(attrs) then
+              SetLength(attrs, NextGrow(count));
+            FastSetRawByteString(attrs[count],
+              PAnsiChar(tmp.Buffer) + start, tmp.Size - start);
+            inc(count);
+            tmp.Store.Added := start; // rollback the buffer for next attrs[]
+          end;
+        end;
+        // append multi-valued RDN attributes in canonical order
+        if count <> 0 then // no transient attrs[] for a single value
+        begin
+          if count > 1 then
+            QuickSortRawByteString(attrs, count); // full binary sort
+          for i := 0 to count - 1 do
+            tmp.Add(attrs[i]);
         end;
       end;
     tmp.Done(fCachedCanonical, CP_RAWBYTESTRING);
   finally
     fSafe.UnLock;
+    tmp.Store.Done;
   end;
 end;
 
@@ -1905,7 +2161,12 @@ procedure TXName.FromFields(const fields: TCryptCertFields);
 begin // do not use TrimU() because e.g. CN=' ' is accepted e.g. by OpenSSL
   if fields.DistinguishedName <> '' then
   begin
-    FromDNText(fields.DistinguishedName);
+    if not FromDNText(fields.DistinguishedName) then
+    begin
+      Clear; // discard any partially parsed attributes
+      EX509.RaiseUtf8('TXName.FromFields: invalid DistinguishedName=%',
+        [fields.DistinguishedName]);
+    end;
     exit; // exclusive to other single fields
   end;
   Name[xaC]   := fields.Country;
@@ -1918,6 +2179,7 @@ begin // do not use TrimU() because e.g. CN=' ' is accepted e.g. by OpenSSL
   Name[xaSN]  := fields.SurName;
   Name[xaGN]  := fields.GivenName;
   Name[xaSER] := fields.SerialNumber;
+  AfterModified; // invalidate any previously computed caches
 end;
 
 procedure TXName.ToFields(var fields: TCryptCertFields);
@@ -2016,7 +2278,8 @@ var
   rnd: THash256Rec;
 begin
   Random128(@rnd.l, @rnd.h);     // unpredictable
-  rnd.b[0] := rnd.b[0] and $7f;  // ensure > 0
+  // $40..$7f = positive ASN1_INT with no padding, as expected by DER
+  rnd.b[0] := (rnd.b[0] and $3f) or $40;
   ToHumanHex(result, @rnd, SizeOf(rnd.sha1)); // 20 bytes is the usual size
 end;
 
@@ -2426,7 +2689,7 @@ begin
      not AsnNextTime(pos, der, NotAfter) or
      not Subject.FromAsnNext(pos, der) or
      (AsnNext(pos, der) <> ASN1_SEQ) or // subjectPublicKeyInfo
-     not AsnNextAlgoOid(pos, der, oid, oid2) or
+     not AsnNextAlgoOid(pos, der, oid, oid2, {subjectkey=}true) or
      not OidToXka(oid, oid2, SubjectPublicKeyAlgorithm) or
      (AsnNextRaw(pos, der, SubjectPublicKey) <> ASN1_BITSTR) then
     exit;
@@ -2501,6 +2764,26 @@ begin
     result := cvUnknownAuthority;
 end;
 
+// the subject key selects the algorithm, e.g. caaES256 for a P-256 key signed
+// by a P-384 authority - but an RSA key keeps the digest of an RSA issuer
+function X509SubjectAlgo(x: TX509): TCryptAsymAlgo;
+var
+  issuer: TCryptAsymAlgo;
+begin
+  issuer := XSA_TO_CAA[x.SignatureAlgorithm];
+  result := XKA_TO_CAA[x.Signed.SubjectPublicKeyAlgorithm];
+  if [issuer, result] <= CAA_RSA then
+    while CAA_HF[result] <> CAA_HF[issuer] do
+      inc(result); // e.g. caaRS384 for an RSA key signed with caaPS384
+end;
+
+function X509KeyMatches(x: TX509; expected: TXPublicKeyAlgorithm): boolean;
+begin
+  result := (x.Signed.SubjectPublicKeyAlgorithm = expected) or
+            ([XKA_TO_CAA[x.Signed.SubjectPublicKeyAlgorithm],
+              XKA_TO_CAA[expected]] * CAA_PURESIGNATURE = []);
+end;
+
 function TX509.Verify(Authority: TX509; IgnoreError: TCryptCertValidities;
   TimeUtc: TDateTime): TCryptCertValidity;
 begin
@@ -2553,6 +2836,17 @@ end;
 function TX509.Verify(Sig, Data: pointer; SigLen, DataLen: integer;
   IgnoreError: TCryptCertValidities; TimeUtc: TDateTime): TCryptCertValidity;
 begin
+  if self = nil then
+    result := cvBadParameter
+  else
+    result := VerifyData(X509SubjectAlgo(self), Sig, Data, SigLen, DataLen,
+      IgnoreError, TimeUtc);
+end;
+
+function TX509.VerifyData(Algorithm: TCryptAsymAlgo; Sig, Data: pointer;
+  SigLen, DataLen: integer; IgnoreError: TCryptCertValidities;
+  TimeUtc: TDateTime): TCryptCertValidity;
+begin
   result := cvBadParameter;
   if (self = nil) or
      (SigLen <= 0) or
@@ -2561,8 +2855,7 @@ begin
     exit;
   result := CanVerify(self, cuDigitalSignature, false, IgnoreError, TimeUtc);
   if result = cvValidSigned then
-    if fPublicKey.Verify(
-         XSA_TO_CAA[SignatureAlgorithm], Data, Sig, DataLen, SigLen) then
+    if fPublicKey.Verify(Algorithm, Data, Sig, DataLen, SigLen) then
       if IsSelfSigned then
         result := cvValidSelfSigned
       else
@@ -2581,8 +2874,9 @@ begin
   result := fPublicKey;
   if (result <> nil) or
      (Signed.SubjectPublicKey = '') or
-     (Signed.SubjectPublicKeyAlgorithm = xkaNone) then
-    exit;
+     (Signed.SubjectPublicKeyAlgorithm = xkaNone) or
+     (CryptPublicKey[XKA_TO_CKA[Signed.SubjectPublicKeyAlgorithm]] = nil) then
+    exit; // e.g. xkaEcc384 with no OpenSSL
   fSafe.Lock;
   try
     if fPublicKey = nil then
@@ -2769,13 +3063,14 @@ begin
      (version = '0') and
      Signed.Subject.FromAsnNext(posnfo, nfo) and
      (AsnNext(posnfo, nfo) = ASN1_SEQ) and // subjectPublicKeyInfo
-     AsnNextAlgoOid(posnfo, nfo, oid, oid2) and
+     AsnNextAlgoOid(posnfo, nfo, oid, oid2, {subjectkey=}true) and
      OidToXka(oid, oid2, Signed.SubjectPublicKeyAlgorithm) and
      (AsnNextRaw(posnfo, nfo, Signed.SubjectPublicKey) = ASN1_BITSTR) and
      AsnNextAlgoOid(pos, der, oid, oid2) and
      OidToXsa(oid, xsa) and
      (AsnNextRaw(pos, der, sig) = ASN1_BITSTR) and
-     PublicKey.Verify(XSA_TO_CAA[xsa], nfo, sig) then // check self-signature
+     (PublicKey <> nil) and
+     fPublicKey.Verify(XSA_TO_CAA[xsa], nfo, sig) then // check self-signature
   begin
     // load any extensionRequest (PKCS #9 via CRMF)
     if (AsnNext(posnfo, nfo) = ASN1_CTC0) and // optional attributes sequence
@@ -3408,7 +3703,8 @@ begin
    result := CanVerify(
      Authority, cuCrlSign, {selfsigned=}false, IgnoreError, TimeUtc);
    if result = cvValidSigned then
-     if not Authority.PublicKey.Verify(XSA_TO_CAA[SignatureAlgorithm],
+     if (Authority.PublicKey = nil) or
+        not Authority.fPublicKey.Verify(XSA_TO_CAA[SignatureAlgorithm],
               Signed.ToDer, SignatureValue) then
        result := cvInvalidSignature;
 end;
@@ -4030,7 +4326,13 @@ end;
 function TCryptCertX509Abstract.Verify(Sign, Data: pointer; SignLen, DataLen: integer;
   IgnoreError: TCryptCertValidities; TimeUtc: TDateTime): TCryptCertValidity;
 begin
-  result := fX509.Verify(Sign, Data, SignLen, DataLen, IgnoreError, TimeUtc);
+  if (fX509 <> nil) and
+     (CAA_CKA[AsymAlgo] = XKA_TO_CKA[fX509.Signed.SubjectPublicKeyAlgorithm]) then
+    // as Sign(), e.g. an explicit RSA factory may select another digest
+    result := fX509.VerifyData(AsymAlgo, Sign, Data, SignLen, DataLen,
+      IgnoreError, TimeUtc)
+  else
+    result := fX509.Verify(Sign, Data, SignLen, DataLen, IgnoreError, TimeUtc);
 end;
 
 function TCryptCertX509Abstract.Verify(const Authority: ICryptCert;
@@ -4061,9 +4363,10 @@ end;
 function TCryptCertX509Abstract.Encrypt(const Message: RawByteString;
   const Cipher: RawUtf8): RawByteString;
 begin
-  if fX509.HasUsage(cuDataEncipherment) or
-     fX509.HasUsage(cuEncipherOnly) then
-    result := fX509.PublicKey.Seal(Message, Cipher)
+  if (fX509.HasUsage(cuDataEncipherment) or
+      fX509.HasUsage(cuEncipherOnly)) and
+     (fX509.PublicKey <> nil) then
+    result := fX509.fPublicKey.Seal(Message, Cipher)
   else
     FastAssignNew(result);
 end;
@@ -4103,7 +4406,8 @@ end;
 
 function TCryptCertX509Abstract.GetKeyParams(out x, y: RawByteString): boolean;
 begin
-  result := fX509.PublicKey.GetParams(x, y);
+  result := (fX509.PublicKey <> nil) and
+            fX509.fPublicKey.GetParams(x, y);
 end;
 
 
@@ -4177,7 +4481,8 @@ var
   instance: TCryptCertX509;
 begin
   if (Handle = nil) or
-     not TObject(Handle).InheritsFrom(TX509) then
+     not TObject(Handle).InheritsFrom(TX509) or
+     not X509KeyMatches(TX509(Handle), fXka) then
     instance := nil
   else
   begin
@@ -4301,6 +4606,8 @@ begin
     // fill the certificate fields from the supplied CSR information
     if not fX509.LoadFromCsr(Csr) then
       RaiseErrorGenerate('LoadFromCsr');
+    if not X509KeyMatches(fX509, AlgoXka) then
+      RaiseErrorGenerate('LoadFromCsr: unexpected key algorithm');
     fX509.Signed.Generate(ExpireDays, ValidDays);
     // (self-)sign this certificate
     if auth = self then
@@ -4341,7 +4648,9 @@ begin
           EnsureCanWrite('Load');
           Clear;
           fX509 := TX509.Create;
-          if fX509.LoadFromPem(Saved) then
+          // as with OpenSSL, an EdDSA or ML-DSA key requires its own factory
+          if fX509.LoadFromPem(Saved) and
+             X509KeyMatches(fX509, AlgoXka) then
             result := true
           else
             FreeAndNil(fX509);
@@ -4427,6 +4736,7 @@ procedure TCryptCertX509.Sign(const Authority: ICryptCert);
 var
   a: TCryptCert;
   u: TCryptCertUsage;
+  xsa: TXSignatureAlgorithm;
 begin
   EnsureCanWrite('Sign');
   if Assigned(Authority) and
@@ -4434,6 +4744,9 @@ begin
   begin
     // validate usage
     a := Authority.Instance; // may be self
+    xsa := CAA_TO_XSA[a.AsymAlgo]; // the issuer actually signs the certificate
+    if xsa = xsaNone then
+      RaiseError('Sign: unsupported % Authority algorithm', [a]);
     u := cuKeyCertSign;
     if a = self then
       u := GetFirstUsage(GetUsage(nil)) // any usage to let Sign() pass below
@@ -4446,11 +4759,11 @@ begin
       fX509.Signed.Extension[xeAuthorityKeyIdentifier] := a.GetSubjectKey;
     // compute the digital signature
     fX509.AfterModified;
-    fX509.Signed.Signature := AlgoXsa;
+    fX509.Signed.Signature := xsa;
     fX509.fSignatureValue := a.Sign(fX509.Signed.ToDer, u);
     if fX509.fSignatureValue = '' then
       RaiseError('Sign: % Authority failed its digital signature', [a]);
-    fX509.fSignatureAlgorithm := AlgoXsa;
+    fX509.fSignatureAlgorithm := xsa;
     fX509.ComputeCachedDer;
   end
   else
@@ -4476,7 +4789,7 @@ begin
   if auth.InheritsFrom(TCryptCertX509) then
     // quickly return the ICryptCert Authority of the expected type
     result := auth
-  else
+  else if CryptCertX509[Authority.AsymAlgo] <> nil then
   try
     // create a new temporary TCryptCertX509 instance from this Authority PEM
     pem := Authority.Save(Content, '', ccfPem); // e.g. a TCryptCertAlgoOpenSsl
@@ -4913,6 +5226,7 @@ function X509Load(const Cert: RawByteString): ICryptCert;
 var
   x: TX509;
   der: RawByteString;
+  algo: TCryptCertAlgo;
 begin
   result := nil;
   der := PemToDer(Cert);
@@ -4921,9 +5235,13 @@ begin
   x := TX509.Create;
   try
     if x.LoadFromDer(der) and
-       (x.SignatureAlgorithm <> xsaNone) then // support PEM or DER input
+       (x.SignatureAlgorithm <> xsaNone) then
     begin
-      result := CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]].FromHandle(x);
+      algo := CryptCertX509[X509SubjectAlgo(x)];
+      if algo = nil then // e.g. a P-384 key with no OpenSSL keeps the issuer
+        algo := CryptCertX509[XSA_TO_CAA[x.SignatureAlgorithm]];
+      if algo <> nil then
+        result := algo.FromHandle(x);
       if result <> nil then
         x := nil;
     end;
@@ -4987,6 +5305,9 @@ begin
   CryptStoreX509 := TCryptStoreAlgoX509.Create('x509-pki');
   // use our class for X.509 parsing - unless mormot.crypt.openssl is included
   X509Parse := @TX509Parse;
+  {$ifdef OSWINDOWS}
+  WinX509NameToRfc2253 := @XNameAsRfc2253;
+  {$endif OSWINDOWS}
 end;
 
 

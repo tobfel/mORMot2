@@ -175,6 +175,10 @@ function IsoUcsToUtf8(c: cardinal; Dest: PUtf8Char): PtrInt;
 // - return the number of bytes written into Dest (i.e. from 1 up to 6)
 function Ucs4ToUtf8(ucs4: Ucs4CodePoint; Dest: PUtf8Char): PtrInt;
 
+/// convert an open array of UCS-4 code points into a UTF-8 string
+// - supports the original UTF-8 range, as Ucs4ToUtf8()
+function Ucs4sToUtf8(const ucs4: array of Ucs4CodePoint): RawUtf8;
+
 type
   /// option set for RawUnicodeToUtf8() conversion
   TCharConversionFlags = set of (
@@ -1584,15 +1588,16 @@ function IdemPCharArray(p: PUtf8Char; const upArray: array of PAnsiChar): intege
 // (it will use a fast 16-bit comparison of initial 2 bytes)
 function IdemPPChar(p: PUtf8Char; up: PPAnsiChar): PtrInt;
 
-/// returns the index of a matching beginning of p^ in '|' separated up^ array
+/// returns the index of a matching beginning of p^ in a sep-delimited up^ array
 // - returns -1 if no item matched
-// - ignore case - up^ must be already Upper, delimited AND ENDED with '|'
+// - ignore case - up^ must be already Upper, delimited AND ENDED with sep
+// - up^ must be #0-terminated; sep must be non-zero and not occur within items
 // !  IdemPCharSep('tWo', 'ZERO|ONE|TWO|THREE|') = 2
 // - chars are compared as 7-bit Ansi only (no accentuated chars, nor UTF-8)
 // - warning: this function expects up^ items to have AT LEAST TWO CHARS
 // (it will use a fast 16-bit comparison of initial 2 bytes)
 // - slightly faster than IdemPPChar() since has better CPU L1 cache locality
-function IdemPCharSep(p, up: PUtf8Char): PtrInt;
+function IdemPCharSep(p, up: PUtf8Char; const sep: AnsiChar = '|'): PtrInt;
 
 /// returns the index of a matching beginning of p^ in upArray two characters
 // - returns -1 if no item matched
@@ -1849,6 +1854,9 @@ function UpperCopy255W(dest: PAnsiChar; const source: SynUnicode): PAnsiChar; ov
 // AnsiChar), replacing any non WinAnsi character by '?'
 function UpperCopy255W(dest: PAnsiChar; source: PWideChar; L: PtrInt): PAnsiChar; overload;
 
+/// copy raw buffers src^ into dest^ with ASCII 7-bit upper case conversion
+procedure UpperCopyBuffer(dest, src: PAnsiChar; n: PtrInt; up: PNormTable = nil);
+
 /// copy source into dest^ with ASCII 7-bit upper case conversion
 // - returns final dest pointer
 // - will copy up to the source buffer end: so Dest^ should be big enough -
@@ -2032,6 +2040,8 @@ function IsLower(const S: RawUtf8): boolean;
 // upper-case Unicode characters
 // - will use the available API (e.g. Win32 or ICU), so may not be consistent on
 // all systems - consider UpperCaseReference() to use our Unicode 10.0 tables
+// - on POSIX, ICU uses full case mapping if it fits the UTF-16 buffer, otherwise
+// simple case mapping; without ICU only ASCII letters are converted
 // - will temporary decode S into and from UTF-16 so is likely to be slower
 function UpperCaseUnicode(const S: RawUtf8): RawUtf8;
 
@@ -2039,6 +2049,8 @@ function UpperCaseUnicode(const S: RawUtf8): RawUtf8;
 // lower-case Unicode characters
 // - will use the available API (e.g. Win32 or ICU), so may not be consistent on
 // all systems - and also slower than LowerCase/LowerCaseU versions
+// - on POSIX, ICU uses full case mapping if it fits the UTF-16 buffer, otherwise
+// simple case mapping; without ICU only ASCII letters are converted
 function LowerCaseUnicode(const S: RawUtf8): RawUtf8;
 
 /// use the RTL to convert the SynUnicode text to UpperCase
@@ -2343,6 +2355,12 @@ function IdemPCharAndGetNextLine(var source: PUtf8Char; searchUp: PAnsiChar): bo
 // FindIniNameValue() is tuned for [section]-oriented INI files
 function FindNameValue(P: PUtf8Char; UpperName: PAnsiChar): PUtf8Char; overload;
 
+/// find a named line whose value starts with an uppercase prefix after OWS
+// - UpperName should include the separator (e.g. 'AUTHORIZATION:')
+// - returns a pointer just after UpperValue, or nil if no such line was found
+function FindNameValuePrefix(P: PUtf8Char; UpperName: PAnsiChar;
+  const UpperValue: RawUtf8): PUtf8Char;
+
 /// search and returns a value from its uppercased named entry
 // - i.e. iterate IdemPChar(source,UpperName) over every line of the source
 // - returns true and the trimmed text just after UpperName into Value
@@ -2362,6 +2380,11 @@ function FindNameValue(const NameValuePairs: RawUtf8; UpperName: PAnsiChar;
 // - won't make any memory allocation, so could be fine for a quick lookup
 function FindNameValuePointer(NameValuePairs: PUtf8Char; UpperName: PAnsiChar;
   out FoundLen: PtrInt; UpperNameSeparator: AnsiChar = #0): PUtf8Char;
+
+/// return the trimmed value of exactly one named entry without allocation
+// - nil and FoundLen=0 on missing or duplicate entries
+function FindNameValuePointerUnique(NameValuePairs: PUtf8Char; UpperName: PAnsiChar;
+  out FoundLen: PtrInt): PUtf8Char;
 
 /// compute the line length from source array of chars
 // - if PEnd = nil, end counting at either #0, #13 or #10
@@ -2831,6 +2854,9 @@ procedure QuickSortRawUtf8(var Values: TRawUtf8DynArray; ValuesCount: integer;
 procedure QuickSortRawUtf8(Values: PRawUtf8Array; L, R: PtrInt;
   caseInsensitive: boolean = false); overload;
 
+/// sort a dynamic array of binary strings, including embedded #0
+procedure QuickSortRawByteString(var Values: TRawByteStringDynArray; Count: integer);
+
 /// compute the sum of all length(Values^[0..n-1])
 function SumRawUtf8Length(Values: PRawUtf8; n: integer): TStrLen;
 
@@ -3142,6 +3168,17 @@ begin
       (((ucs4 shr 6) and $3f) shl 16) or ((ucs4 and $3f) shl 24) or $80808080;
     result := 6;
   end;
+end;
+
+function Ucs4sToUtf8(const ucs4: array of Ucs4CodePoint): RawUtf8;
+var
+  i: PtrInt;
+  tmp: TSynTempAdder;
+begin
+  tmp.Init;
+  for i := 0 to high(ucs4) do
+    inc(tmp.Store.added, Ucs4ToUtf8(ucs4[i], tmp.Prepare(6)));
+  tmp.Done(result);
 end;
 
 function Utf16SurrogateToUtf8(Dest: PUtf8Char; c1, c2: cardinal): PtrInt;
@@ -3833,40 +3870,49 @@ begin
   utf8 := @UTF8_TABLE;
   {$endif CPUX86NOTPIC}
   source := pointer(text);
-  if (source <> nil) and
-     (cardinal(maxUtf16) < cardinal(Length(text))) then
-    repeat
-      c := utf8.Lookup[byte(source^)];
-      inc(source);
-      if c = UTF8_ASCII then
-      begin
-        dec(maxUtf16);
-        if maxUtf16 <> 0 then
-          continue;     // fast path
-ok:     SetLength(text, source - pointer(text));
-        result := true; // reached end of requested UTF-16 input size
-        exit;
-      end
-      else if c > UTF8_MAX then
-        break; // UTF8_ZERO or outside of RFC 3629 / Unicode range
-      start := source - 1;
-      dec(maxUtf16, 1 + ord(c = UTF8_NEED_UTF16_SURROGATES));
-      if maxUtf16 < 0 then
-      begin
-trunc:  SetLength(text, start - pointer(text)); // truncated codepoint
-        result := true; // not enough place for this UTF-8 codepoint
-        exit;
-      end;
-      // check valid UTF-8 content
+  if source <> nil then
+    if maxUtf16 <= 0 then
+    begin
+      FastAssignNew(text);
+      result := true;
+      exit;
+    end
+    else if maxUtf16 < Length(text) then
       repeat
-        if byte(source^) and $c0 <> $80 then
-          goto trunc;
+        c := utf8.Lookup[byte(source^)];
         inc(source);
-        dec(c);
-      until c = 0;
-      if maxUtf16 = 0 then
-        goto ok; // reached end of requested UTF-16 input size
-    until false;
+        if c = UTF8_ASCII then
+        begin
+          dec(maxUtf16);
+          if maxUtf16 <> 0 then
+            continue;     // fast path
+  ok:     if TStrLen(source - pointer(text)) >=
+               PStrLen(PAnsiChar(pointer(Text)) - _STRLEN)^ then
+            break;
+          SetLength(text, source - pointer(text));
+          result := true;
+          exit;
+        end
+        else if c > UTF8_MAX then
+          break; // UTF8_ZERO or outside of RFC 3629 / Unicode range
+        start := source - 1;
+        dec(maxUtf16, 1 + ord(c = UTF8_NEED_UTF16_SURROGATES));
+        if maxUtf16 < 0 then
+        begin
+  trunc:  SetLength(text, start - pointer(text)); // truncated codepoint
+          result := true; // not enough place for this UTF-8 codepoint
+          exit;
+        end;
+        // check valid UTF-8 content
+        repeat
+          if byte(source^) and $c0 <> $80 then
+            goto trunc;
+          inc(source);
+          dec(c);
+        until c = 0;
+        if maxUtf16 = 0 then
+          goto ok; // reached end of requested UTF-16 input size
+      until false;
   result := false;
 end;
 
@@ -4307,19 +4353,22 @@ end;
 
 class function TSynAnsiConvert.Engine(aCodePage: cardinal): TSynAnsiConvert;
 begin
-  if aCodePage <> CP_ACP then
-    if aCodePage < CP_RAWBLOB then
-      if aCodePage <> CP_UTF8 then
-        if aCodePage <> CP_WINANSI then
-          result := GetEngine(SynAnsiConvertList, aCodePage) // from list
+  if SynAnsiConvertList.Count >= 0 then // -1 set in finalization below
+    if aCodePage <> CP_ACP then
+      if aCodePage < CP_RAWBLOB then
+        if aCodePage <> CP_UTF8 then
+          if aCodePage <> CP_WINANSI then
+            result := GetEngine(SynAnsiConvertList, aCodePage) // from list
+          else
+            result := WinAnsiConvert
         else
-          result := WinAnsiConvert
+          result := Utf8AnsiConvert
       else
-        result := Utf8AnsiConvert
+        result := RawByteStringConvert // CP_RAWBLOB is internal -> no engine
     else
-      result := RawByteStringConvert // CP_RAWBLOB is internal -> no engine
+      result := CurrentAnsiConvert
   else
-    result := CurrentAnsiConvert;
+    result := nil; // paranoid but could happen - see #913
 end;
 
 function TSynAnsiConvert.UnicodeBufferToAnsi(Dest: PAnsiChar;
@@ -6601,7 +6650,7 @@ begin
   result := -1;
 end;
 
-function IdemPCharSep(p, up: PUtf8Char): PtrInt;
+function IdemPCharSep(p, up: PUtf8Char; const sep: AnsiChar): PtrInt;
 var
   w: word;
   p2: PtrUInt;
@@ -6628,7 +6677,7 @@ begin
         inc(up, 2);
         repeat
           c := PByte(up)^;
-          if c = ord('|') then
+          if c = ord(sep) then
             exit   // found IdemPChar(p^, up^[result])
           else if tab[PtrUInt(up[p2])] <> c then
             break; // at least one char doesn't match
@@ -6639,7 +6688,7 @@ begin
         inc(up);
       repeat
         inc(up);
-      until up^ = '|'; // quickly go to the next value
+      until up^ = sep; // quickly go to the next value
       inc(result);
       inc(up);
     until up^ = #0;
@@ -8284,6 +8333,17 @@ begin
   result := dest;
 end;
 
+procedure UpperCopyBuffer(dest, src: PAnsiChar; n: PtrInt; up: PNormTable);
+begin
+  if up = nil then
+    up := @NormToUpperAnsi7;
+  while n > 0 do
+  begin
+    dec(n);
+    dest[n] := up[src[n]];
+  end;
+end;
+
 function UpperCopy(dest: PAnsiChar; const source: RawUtf8): PAnsiChar;
 var
   s: PAnsiChar;
@@ -9648,6 +9708,24 @@ eof:    result := nil; // reached P^=#0 -> not found
   until false;
 end;
 
+function FindNameValuePrefix(P: PUtf8Char; UpperName: PAnsiChar;
+  const UpperValue: RawUtf8): PUtf8Char;
+begin
+  result := nil;
+  repeat
+    P := FindNameValue(P, UpperName);
+    if P = nil then
+      exit;
+    P := GotoNextNotSpaceSameLine(P);
+    if IdemPChar(P, pointer(UpperValue)) then
+    begin
+      result := P + length(UpperValue);
+      exit;
+    end;
+    P := GotoNextLine(P);
+  until P = nil;
+end;
+
 function FindNameValuePointer(NameValuePairs: PUtf8Char; UpperName: PAnsiChar;
   out FoundLen: PtrInt; UpperNameSeparator: AnsiChar): PUtf8Char;
 var
@@ -9665,14 +9743,33 @@ begin
           break;
       while p^ in [#9, ' '] do // trim left
         inc(p);
-      while p[len] > #13 do // end of line/value
-        inc(len);
-      while p[len - 1] = ' ' do  // trim right
+      repeat
+        while p[len] > #13 do // fast path until end of line/value
+          inc(len);
+        if p[len] <> #9 then
+          break;
+        inc(len); // allow HTAB within a value
+      until false;
+      while (len > 0) and
+            (p[len - 1] in [#9, ' ']) do // trim right
         dec(len);
       FoundLen := len;
       break;
     until false;
   result := p;
+end;
+
+function FindNameValuePointerUnique(NameValuePairs: PUtf8Char; UpperName: PAnsiChar;
+  out FoundLen: PtrInt): PUtf8Char;
+begin
+  FoundLen := 0;
+  result := FindNameValuePointer(NameValuePairs, UpperName, FoundLen);
+  if (result <> nil) and
+     (FindNameValue(result + FoundLen, UpperName) <> nil) then
+  begin
+    result := nil;
+    FoundLen := 0;
+  end;
 end;
 
 function FindNameValue(const NameValuePairs: RawUtf8; UpperName: PAnsiChar;
@@ -11359,6 +11456,20 @@ begin
   qs.Sort(pointer(Values), L, R);
 end;
 
+function RawByteStringCompare(P1, P2: PUtf8Char): PtrInt;
+begin
+  result := SortDynArrayRawByteString(P1, P2); // needed for "const" parameters
+end;
+
+procedure QuickSortRawByteString(var Values: TRawByteStringDynArray; Count: integer);
+var
+  qs: TQuickSortRawUtf8;
+begin
+  qs.Compare := @RawByteStringCompare;
+  qs.CoValues := nil;
+  qs.Sort(pointer(Values), 0, Count - 1);
+end;
+
 function SumRawUtf8Length(Values: PRawUtf8; n: integer): TStrLen;
 begin
   result := 0;
@@ -12723,5 +12834,7 @@ end;
 initialization
   InitializeUnit;
 
+finalization
+  SynAnsiConvertList.Count := -1; // avoid GPF with delayed Engine() access
 
 end.

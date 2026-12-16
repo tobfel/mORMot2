@@ -1067,12 +1067,12 @@ type
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
-    procedure BindArray(Param: integer; const Values: array of Int64); overload;
+    procedure BindArrayInt(Param: integer; const Values: array of Int64);
     /// bind an array of double values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
-    procedure BindArray(Param: integer; const Values: array of double); overload;
+    procedure BindArrayDouble(Param: integer; const Values: array of double);
     /// bind an array of TDateTime values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - values are stored as in SQL (i.e. 'YYYY-MM-DD hh:mm:ss')
@@ -1742,7 +1742,7 @@ type
     // published property
     // - return e.g. property type information as:
     // ! 'Name: RawUtf8 read fName write fName index 20;';
-    class function GetFieldORMDefinition(const Column: TSqlDBColumnDefine): RawUtf8;
+    class function GetFieldOrmDefinition(const Column: TSqlDBColumnDefine): RawUtf8;
     /// check if the supplied text word is not a keyword for a given database engine
     class function IsSqlKeyword(aDB: TSqlDBDefinition; aWord: RawUtf8): boolean;
       overload; virtual;
@@ -2054,6 +2054,15 @@ type
     // - this default implementation will release all cached statements: so it
     // should be called in overridden methods BEFORE actual disconnection
     procedure Disconnect; virtual;
+    /// release all statements of the NewStatementPrepared() cache
+    // - statements still in use are not freed: they will be released with
+    // their last ISqlDBStatement reference, but won't be reused any more
+    // - is called by NewStatementPrepared() when the connection was lost without
+    // any Disconnect, e.g. TSqlDBZeosConnection after a "server has gone away":
+    // the cached statements belong to the broken connection and should not be
+    // reused once NewStatement or Connect reopened this same instance
+    // - returns the number of statements removed from the cache
+    function ClearStatementCache: integer; virtual;
     /// return TRUE if Connect has been already successfully called
     function IsConnected: boolean; virtual; abstract;
     /// initialize a new SQL query statement for the given connection
@@ -2362,13 +2371,12 @@ type
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
-    procedure BindArray(Param: integer;
-      const Values: array of Int64); overload; virtual;
+    procedure BindArrayInt(Param: integer; const Values: array of Int64); virtual;
     /// bind an array of double values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
-    procedure BindArray(Param: integer;
+    procedure BindArrayDouble(Param: integer;
       const Values: array of double); overload; virtual;
     /// bind an array of TDateTime values to a parameter
     // - the leftmost SQL parameter has an index of 1
@@ -2988,15 +2996,14 @@ type
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will call BindArray() after conversion into
     // RawUtf8 items, stored in TSqlDBParam.VArray
-    procedure BindArray(Param: integer;
-      const Values: array of Int64); overload; override;
+    procedure BindArrayInt(Param: integer; const Values: array of Int64); override;
     /// bind an array of double values to a parameter
     // - the leftmost SQL parameter has an index of 1
     // - this default implementation will raise an exception if the engine
     // does not support array binding
     // - this default implementation will call BindArray() after conversion into
     // RawUtf8 items, stored in TSqlDBParam.VArray
-    procedure BindArray(Param: integer;
+    procedure BindArrayDouble(Param: integer;
       const Values: array of double); overload; override;
     /// bind an array of TDateTime values to a parameter
     // - the leftmost SQL parameter has an index of 1
@@ -3979,7 +3986,7 @@ begin
     AppendShortToUtf8(' *', result);
 end;
 
-class function TSqlDBConnectionProperties.GetFieldORMDefinition(
+class function TSqlDBConnectionProperties.GetFieldOrmDefinition(
   const Column: TSqlDBColumnDefine): RawUtf8;
 begin
   // 'Name: RawUtf8 index 20 read fName write fName;';
@@ -6116,7 +6123,7 @@ begin
       [self, Param, ToText(ParamType)^]);
 end;
 
-procedure TSqlDBStatement.BindArray(Param: integer; const Values: array of Int64);
+procedure TSqlDBStatement.BindArrayInt(Param: integer; const Values: array of Int64);
 begin
   BindArray(Param, ftInt64, nil, 0); // will raise an exception (Values=nil)
 end;
@@ -6126,7 +6133,7 @@ begin
   BindArray(Param, ftUtf8, nil, 0); // will raise an exception (Values=nil)
 end;
 
-procedure TSqlDBStatement.BindArray(Param: integer; const Values: array of double);
+procedure TSqlDBStatement.BindArrayDouble(Param: integer; const Values: array of double);
 begin
   BindArray(Param, ftDouble, nil, 0); // will raise an exception (Values=nil)
 end;
@@ -7480,6 +7487,45 @@ begin
   end;
 end;
 
+function TSqlDBConnection.ClearStatementCache: integer;
+var
+  cache: TRawUtf8List;
+  obj: PPointerArray;
+  stmt: TSqlDBStatement;
+  i: PtrInt;
+begin
+  result := 0;
+  if fCache = nil then
+    exit;
+  InternalProcess(speActive);
+  fCacheSafe.Lock; // protect fCache access
+  try
+    cache := fCache;
+    fCache := nil; // the next NewStatementPrepared() will create a new list
+    fCacheLast := '';
+    fCacheLastIndex := 0;
+  finally
+    fCacheSafe.UnLock;
+    InternalProcess(speNonActive);
+  end;
+  if cache = nil then
+    exit;
+  try
+    cache.Flags := cache.Flags - [fObjectsOwned]; // follow the RefCount
+    obj := cache.ObjectPtr;
+    if obj <> nil then
+      for i := 0 to cache.Count - 1 do
+      begin
+        stmt := obj[i];
+        exclude(stmt.fCache, scOnClient);
+        stmt._Release; // owned by the cache: freed now unless still in use
+        inc(result);
+      end;
+  finally
+    cache.Free;
+  end;
+end;
+
 destructor TSqlDBConnection.Destroy;
 begin
   try
@@ -7591,6 +7637,7 @@ var
         if iscacheable then
           include(stmt.fCache, scPossible);
         stmt.Prepare(aSql, ExpectResults);
+        result := stmt; // acquire our reference before publishing to the cache
         if tocache then
         begin
           fCacheSafe.Lock; // protect fCache access
@@ -7613,7 +7660,6 @@ var
             fCacheSafe.UnLock;
           end;
         end;
-        result := stmt;
       finally
         InternalProcess(speNonActive);
       end;
@@ -7629,7 +7675,8 @@ var
           SynDBLog.Add.LogLines(sllSQL, pointer(cachedsql), self, '--');
         end;
         {$endif SYNDB_SILENCE}
-        stmt.Free;
+        if result = nil then
+          stmt.Free; // no interface reference acquired if Prepare failed
         result := nil;
         ExceptionUtf8(E, fErrorMessage);
         fErrorException := PPointer(E)^;
@@ -7645,6 +7692,12 @@ begin
   fErrorException := nil;
   if length(aSql) < 5 then
     exit;
+  // statements prepared on a lost connection are invalid: e.g. Zeos clears
+  // their bound parameters positions, so "select ... where id=?" executed
+  // as "1select ... where id=?" once NewStatement reopened this instance
+  if (fCache <> nil) and
+     not IsConnected then
+    ClearStatementCache;
   // first check if could be retrieved from cache
   cachedsql := aSql;
   stmt := nil;
@@ -8306,7 +8359,7 @@ begin
       end;
 end;
 
-procedure TSqlDBStatementWithParams.BindArray(Param: integer;
+procedure TSqlDBStatementWithParams.BindArrayDouble(Param: integer;
   const Values: array of double);
 var
   i: PtrInt;
@@ -8316,7 +8369,7 @@ begin
       DoubleToStr(Values[i], VArray[i]);
 end;
 
-procedure TSqlDBStatementWithParams.BindArray(Param: integer;
+procedure TSqlDBStatementWithParams.BindArrayInt(Param: integer;
   const Values: array of Int64);
 var
   i: PtrInt;

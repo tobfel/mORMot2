@@ -1245,7 +1245,7 @@ type
     /// initialize the RESTful authentication method and its TAesSignature instance
     constructor Create(aServer: TRestServer); override;
     /// will check the caller signature
-    // - retrieve the session ID from "Cookie: ModelRoot=..." HTTP header
+    // - retrieve the session ID from the ModelRoot cookie, respecting rsoCookieSecure
     // - method execution is protected by TRestServer.Sessions.ReadOnlyLock
     function RetrieveSession(Ctxt: TRestServerUriContext): TAuthSession; override;
     /// compute a cookie as expected by RetrieveSession()
@@ -1856,6 +1856,8 @@ type
     fServiceReleaseTimeoutMicrosec: integer;
     fOnNotifyCallback: TOnRestServerClientCallback;
     fAuthenticationBearerHeader: PAesSignature;
+    fAuthFakeMcf: TModularCryptFormat;
+    fAuthFakeMcfMutualAuth: boolean;
     procedure SetNoAjaxJson(const Value: boolean);
     function GetNoAjaxJson: boolean;
       {$ifdef HASINLINE}inline;{$endif}
@@ -2449,6 +2451,17 @@ type
     // - e.g. if HTTP_SUCCESS with no body should be translated into HTTP_NOCONTENT
     property Options: TRestServerOptions
       read fOptions write SetOptions;
+    /// fake MCF algorithm for rsoNoUnknownUserResponse - set at startup
+    // - mcfInvalid/mcfUnknown (default) selects a pseudo-random MCF format
+    // - for homogeneous accounts, specify their actual MCF algorithm instead
+    // - explicit mcfArgon2id works even with no local Argon2id KDF (SCRAM keys)
+    property AuthFakeMcf: TModularCryptFormat
+      read fAuthFakeMcf write fAuthFakeMcf;
+    /// use a '#' rather than '$' fake MCF prefix for SCRAM-like accounts
+    // - set along with AuthFakeMcf to match your stored credentials
+    // - mixed algorithms/parameters or prefixes can still disclose user existence
+    property AuthFakeMcfMutualAuth: boolean
+      read fAuthFakeMcfMutualAuth write fAuthFakeMcfMutualAuth;
     /// set to true if the server will handle per-user authentication and
     // access right management
     // - i.e. if the associated TOrmModel contains TAuthUser and
@@ -3595,8 +3608,7 @@ begin
   end;
   if TServiceFactoryServer(Service).ResultAsXMLObjectIfAcceptOnlyXML and
      FindNameValue(Call^.InHead, 'ACCEPT:', fTemp) and
-     (IdemPChar(pointer(fTemp), 'APPLICATION/XML') or
-      IdemPChar(pointer(fTemp), 'TEXT/XML')) then
+     (IdemPCharSep(pointer(fTemp), 'APPLICATION/XML|TEXT/XML|') >= 0) then
     ForceServiceResultAsXMLObject := true;
   try
     InternalExecuteSoaByInterfaceComputeResult;
@@ -4293,13 +4305,13 @@ begin
     else
     begin
       // regular name=value pair, to be decoded into Input[]
-      if n >= max then
+      if n >= MAX_INPUT * 2 then
+        EParsingException.RaiseUtf8(
+          'Security Policy: Accept up to % parameters for %.FillInput',
+          [MAX_INPUT, self]);
+      if n + 1 >= max then
       begin
-        if n >= MAX_INPUT * 2 then
-          EParsingException.RaiseUtf8(
-            'Security Policy: Accept up to % parameters for %.FillInput',
-            [MAX_INPUT, self]);
-        inc(max, NextGrow(max));
+        max := NextGrow(max);
         SetLength(fInput, max);
       end;
       P := UrlDecodeNextNameValue(P, fInput[n], fInput[n + 1]);
@@ -5672,7 +5684,7 @@ begin
   result := nil;
   if fServer.AuthenticationBearerHeader = nil then
     exit; // paranoid
-  c := Ctxt.InputCookies^.FindCookie(fServer.Model.Root);
+  c := Ctxt.InCookieSearch(fServer.Model.Root);
   if c = nil then
     exit; // no cookie
   Ctxt.fSession := fServer.AuthenticationBearerHeader^.
@@ -5834,7 +5846,7 @@ begin
     else
     begin
       // client is browser and should use HTTP headers to send auth data
-      FindNameValue(Ctxt.Call.InHead, 'AUTHORIZATION: ', data);
+      FindNameValue(Ctxt.Call.InHead, 'AUTHORIZATION:', data);
       if data = '' then
       begin
         // no auth data sent, reply with supported auth method(s)
@@ -6944,6 +6956,9 @@ var
   {$ifdef OSWINDOWS}
   mem: RawUtf8;
   {$endif OSWINDOWS}
+  {$ifdef OSLINUXANDROID}
+  cpu, mem: RawUtf8;
+  {$endif OSLINUXANDROID}
 begin
   // called by root/Timestamp/Info REST method
   now.Value := GetServerTimestamp(Ctxt.TickCount64);
@@ -6961,6 +6976,12 @@ begin
     {$endif OSWINDOWS}
     'memused',   GetMemoryInfoText,
     'diskfree',  GetDiskPartitionsVariant]);
+  {$ifdef OSLINUXANDROID}
+  // preserve loadavg and only expose history when SystemUseTrack() has samples
+  cpu := TSystemUse.CurrentHistoryText(0, 15, @mem);
+  if mem <> '' then
+    Info.AddNameValuesToObject(['cpuhist', cpu, 'memhist', mem]);
+  {$endif OSLINUXANDROID}
   Stats.Lock; // TLightLock
   try
     Info.AddNameValuesToObject([
@@ -7315,7 +7336,12 @@ begin
         usr.Free;
       end
     else if rsoNoUnknownUserResponse in fOptions then
-      modular := ModularCryptFakeInfo(UserName); // avoid client fuzzing
+    begin
+      modular := ModularCryptFakeInfo(UserName, fAuthFakeMcf); // avoid client fuzzing
+      if fAuthFakeMcfMutualAuth and
+         (modular <> '') then
+        modular[1] := '#';
+    end;
     if modular <> '' then
       Join(['{"result":"', nonce, '","mcf":"', modular, '"}'], response);
   end;
@@ -8332,13 +8358,14 @@ begin
             old := GetInt64(pointer(Ctxt.Call^.InBody));
             new := Ctxt.Call^.LowLevelConnectionID;
             n := 0;
-            if Ctxt.Session > CONST_AUTHENTICATION_NOT_USED then
-              n := soa.ClientReplaceConnectionID(old, new);
-            // note: LockedSessionAccess() did update TAuthSession.ConnectionID
+            if (Ctxt.Session > CONST_AUTHENTICATION_NOT_USED) and
+               (llfSecured in Ctxt.Call^.LowLevelConnectionFlags) then
+              n := soa.ClientReplaceConnectionID(old, new, Ctxt);
             if sllHTTP in fLogLevel then
               InternalLog('CacheFlush: replace connection % by % from %: soa=%',
                 [old, new, Ctxt.RemoteIPNotLocal, n], sllHTTP);
-            Ctxt.Returns(['n', n]);
+            // keep the legacy count and confirm the target of the rebind
+            Ctxt.Returns(['n', n, 'conn', new]);
           end;
       end;
   end;

@@ -2034,7 +2034,9 @@ const
   ASN1_OBJID           = $06;
   ASN1_ENUM            = $0a;
   ASN1_UTF8STRING      = $0c;
+  ASN1_NUMERICSTRING   = $12;
   ASN1_PRINTSTRING     = $13;
+  ASN1_T61STRING       = $14; // TeletexString
   ASN1_IA5STRING       = $16;
   ASN1_UTCTIME         = $17;
   ASN1_GENTIME         = $18;
@@ -2047,8 +2049,11 @@ const
 
   ASN1_TEXT = [
     ASN1_UTF8STRING,
+    ASN1_NUMERICSTRING,
     ASN1_PRINTSTRING,
+    ASN1_T61STRING,
     ASN1_IA5STRING,
+    ASN1_UNIVERSALSTRING,
     ASN1_BMPSTRING];
 
   ASN1_NUMBERS = [
@@ -2219,6 +2224,7 @@ function AsnSafeOct(const Content: array of TAsnObject): TAsnObject;
 procedure AsnAdd(var Data: TAsnObject; const Buffer: TAsnObject; AsnType: integer);
 
 /// decode the len of a ASN.1 binary item from a TAsnObject instance
+// - returns high(cardinal) without changing Start on an invalid length header
 function AsnDecLen(var Start: integer; const Buffer: TAsnObject): cardinal;
   {$ifdef HASINLINE} inline; {$endif}
 
@@ -2242,7 +2248,7 @@ procedure AsnDecOidBuffer(Bin: PByte; Len: PtrInt; var Dest: RawUtf8);
 procedure AsnDecOidShort(Bin: PByte; Len: PtrInt; var Dest: ShortString);
 
 /// decode an OID ASN.1 value into human-readable text added to a TSynTempAdder
-procedure AsnDecOidAdd(Bin: PByte; Len: PtrInt; var Dest: TSynTempAdder);
+function AsnDecOidAdd(Bin: PByte; Len: PtrInt; var Dest: TSynTempAdder): boolean;
 
 /// decode an OID ASN.1 value into human-readable text as RawUtf8
 function AsnDecOidText(const Buffer: TAsnObject): RawUtf8;
@@ -2287,11 +2293,10 @@ type
 // - this function is the fastest way to parse some ASN.1 content
 function AsnNextBuffer(var Input, Value: TAsnBuffer): integer; overload;
 
-/// parse the next ASN.1 value using TAsnBuffer as input/output into UTF-8 text
-// - same logic than SetAsnText() but into Value with no memory alloc
-// - convert UTF-16 BE ASN1_BMPSTRING into UTF-8 using tmp if necessary
-function AsnNextBufferUtf8(var Input, Value: TAsnBuffer;
-  var tmp: ShortString): integer;
+/// like AsnNextBuffer(), but also enforce definite, minimal DER lengths
+// - constructed values are consumed in full: use nested TAsnBuffer instances
+// - BIT STRING unused bits are still skipped, as in AsnNextBuffer()
+function AsnNextDer(var Input, Value: TAsnBuffer): integer;
 
 /// parse the next ASN.1 value as buffer and len, from TAsnObject input
 // - returns the ASN.1 value type, and pointers to the ASN.1 raw value itself
@@ -2472,6 +2477,28 @@ type
     pszObjId: PAnsiChar;
     Parameters: CRYPT_OBJID_BLOB;
   end;
+
+  // native Crypt32 structures for PKCS#8 and ASN.1 sequence decoding
+  TWinPkcs8PrivateKeyInfo = record
+    Version: cardinal;
+    Algorithm: CRYPT_ALGORITHM_IDENTIFIER;
+    PrivateKey: CRYPTOAPI_BLOB;
+    Attributes: pointer;
+  end;
+  TWinEncryptedPrivateKeyInfo = record
+    Algorithm: CRYPT_ALGORITHM_IDENTIFIER;
+    EncryptedKey: CRYPTOAPI_BLOB;
+  end;
+  PWinEncryptedPrivateKeyInfo = ^TWinEncryptedPrivateKeyInfo;
+  PWinAlgorithmIdentifier = ^CRYPT_ALGORITHM_IDENTIFIER;
+  PWinDataBlob = ^CRYPTOAPI_BLOB;
+  TWinSequenceItems = array[0..3] of CRYPTOAPI_BLOB;
+  PWinSequenceItems = ^TWinSequenceItems;
+  TWinSequence = record
+    Count: cardinal;
+    Items: PWinSequenceItems;
+  end;
+  PWinSequence = ^TWinSequence;
 
   CERT_PUBLIC_KEY_INFO = record
     Algorithm: CRYPT_ALGORITHM_IDENTIFIER;
@@ -2655,8 +2682,13 @@ const
   CRYPT_NEWKEYSET                 = 8;
   CRYPT_VERIFYCONTEXT             = DWord($F0000000);
   CRYPT_STRING_BASE64HEADER       = 0; // = PEM textual format
+  CRYPT_STRING_BASE64             = 1;
+  CRYPT_STRING_STRICT             = $20000000;
   CERT_FIND_ANY                   = 0;
+  CERT_STORE_PROV_MEMORY          = 2;
   CERT_STORE_PROV_SYSTEM_W        = 10;
+  CERT_STORE_ADD_USE_EXISTING     = 2;
+  CERT_CLOSE_STORE_DEFAULT        = 0;
   CERT_STORE_OPEN_EXISTING_FLAG   = $00004000;
   CERT_STORE_READONLY_FLAG        = $00008000;
   CERT_SYSTEM_STORE_CURRENT_USER  = $00010000;
@@ -2680,6 +2712,247 @@ const
 var
   /// direct access to the Windows CryptoApi - with late binding
   CryptoApi: TWinCryptoApi;
+
+type
+  /// abstract handle of the Windows CNG primitives API
+  BCRYPT_HANDLE     = pointer;
+  /// handle of a Windows CNG algorithm provider
+  BCRYPT_ALG_HANDLE = type BCRYPT_HANDLE;
+  /// handle of a Windows CNG key
+  BCRYPT_KEY_HANDLE = type BCRYPT_HANDLE;
+
+  /// direct access to the Windows CNG primitives API of bcrypt.dll (Vista+)
+  // - use the global WinBCrypt variable for asymmetric and symmetric operations
+  // - see TWinNCryptApi for the keys of a Key Storage Provider, and
+  // FillSystemRandom() in mormot.core.os which resolves BCryptGenRandom itself
+  // - all functions return STATUS_SUCCESS (0), or a NTSTATUS error code
+  {$ifdef USERECORDWITHMETHODS}
+  TWinBCryptApi = record
+  {$else}
+  TWinBCryptApi = object
+  {$endif USERECORDWITHMETHODS}
+  private
+    /// if the presence of this API has been tested
+    Tested: boolean;
+    /// if this API has been loaded
+    Handle: THandle;
+    /// used when inlining Available method
+    procedure Resolve;
+  public
+    /// load a CNG algorithm provider
+    // - the returned handle should be released by CloseAlgorithmProvider()
+    OpenAlgorithmProvider: function(var phAlgorithm: BCRYPT_ALG_HANDLE;
+      pszAlgId, pszImplementation: PWideChar; dwFlags: DWord): integer; stdcall;
+    /// release a CNG algorithm provider
+    CloseAlgorithmProvider: function(hAlgorithm: BCRYPT_ALG_HANDLE;
+      dwFlags: DWord): integer; stdcall;
+    /// create an empty key pair
+    // - call SetProperty() as needed, then FinalizeKeyPair() before using the key
+    GenerateKeyPair: function(hAlgorithm: BCRYPT_ALG_HANDLE;
+      var phKey: BCRYPT_KEY_HANDLE; dwLength, dwFlags: DWord): integer; stdcall;
+    /// set a property on a CNG algorithm provider or key
+    SetProperty: function(hObject: BCRYPT_HANDLE; pszProperty: PWideChar;
+      pbInput: pointer; cbInput, dwFlags: DWord): integer; stdcall;
+    /// compute the key pair created by GenerateKeyPair()
+    FinalizeKeyPair: function(hKey: BCRYPT_KEY_HANDLE;
+      dwFlags: DWord): integer; stdcall;
+    /// import a public key or a key pair from a key blob
+    // - the returned key should be released by DestroyKey()
+    ImportKeyPair: function(hAlgorithm: BCRYPT_ALG_HANDLE;
+      hImportKey: BCRYPT_KEY_HANDLE; pszBlobType: PWideChar;
+      var phKey: BCRYPT_KEY_HANDLE; pbInput: pointer;
+      cbInput, dwFlags: DWord): integer; stdcall;
+    /// export a key into a key blob
+    // - pbOutput = nil returns the expected size in pcbResult
+    ExportKey: function(hKey, hExportKey: BCRYPT_KEY_HANDLE;
+      pszBlobType: PWideChar; pbOutput: pointer; cbOutput: DWord;
+      var pcbResult: DWord; dwFlags: DWord): integer; stdcall;
+    /// release a CNG key
+    DestroyKey: function(hKey: BCRYPT_KEY_HANDLE): integer; stdcall;
+    /// create a signature of a hash - or of the message itself for ML-DSA
+    SignHash: function(hKey: BCRYPT_KEY_HANDLE; pPaddingInfo, pbInput: pointer;
+      cbInput: DWord; pbOutput: pointer; cbOutput: DWord;
+      var pcbResult: DWord; dwFlags: DWord): integer; stdcall;
+    /// verify a signature of a hash - or of the message itself for ML-DSA
+    VerifySignature: function(hKey: BCRYPT_KEY_HANDLE;
+      pPaddingInfo, pbHash: pointer; cbHash: DWord; pbSignature: pointer;
+      cbSignature, dwFlags: DWord): integer; stdcall;
+    /// retrieve a property from an algorithm provider or key
+    GetProperty: function(hObject: BCRYPT_HANDLE; pszProperty: PWideChar;
+      pbOutput: pointer; cbOutput: DWord; var pcbResult: DWord;
+      dwFlags: DWord): integer; stdcall;
+    /// create a symmetric key from supplied secret bytes
+    GenerateSymmetricKey: function(hAlgorithm: BCRYPT_ALG_HANDLE;
+      var phKey: BCRYPT_KEY_HANDLE; pbKeyObject: pointer; cbKeyObject: DWord;
+      pbSecret: pointer; cbSecret, dwFlags: DWord): integer; stdcall;
+    /// decrypt using a symmetric key; pbIV may be modified in-place
+    Decrypt: function(hKey: BCRYPT_KEY_HANDLE; pbInput: pointer;
+      cbInput: DWord; pPaddingInfo, pbIV: pointer; cbIV: DWord;
+      pbOutput: pointer; cbOutput: DWord; var pcbResult: DWord;
+      dwFlags: DWord): integer; stdcall;
+    /// derive a password-based key (Windows 7+)
+    DeriveKeyPBKDF2: function(hPrf: BCRYPT_ALG_HANDLE; pbPassword: pointer;
+      cbPassword: DWord; pbSalt: pointer; cbSalt: DWord; cIterations: Int64;
+      pbDerivedKey: pointer; cbDerivedKey, dwFlags: DWord): integer; stdcall;
+    /// generate a shared secret and its encapsulation for a public key
+    // - is nil before Windows 11 24H2
+    Encapsulate: function(hKey: BCRYPT_KEY_HANDLE; pbSecretKey: pointer;
+      cbSecretKey: DWord; var pcbSecretKey: DWord; pbCipherText: pointer;
+      cbCipherText: DWord; var pcbCipherText: DWord;
+      dwFlags: DWord): integer; stdcall;
+    /// retrieve a shared secret from its encapsulation with a private key
+    // - is nil before Windows 11 24H2
+    Decapsulate: function(hKey: BCRYPT_KEY_HANDLE; pbCipherText: pointer;
+      cbCipherText: DWord; pbSecretKey: pointer; cbSecretKey: DWord;
+      var pcbSecretKey: DWord; dwFlags: DWord): integer; stdcall;
+
+    /// try to load the CNG primitives API on this system
+    function Available: boolean;
+      {$ifdef HASINLINE}inline;{$endif}
+  end;
+
+var
+  /// direct access to the Windows CNG primitives API - with late binding
+  WinBCrypt: TWinBCryptApi;
+
+type
+  // define various CNG handles as abstract pointers
+  NCRYPT_HANDLE             = pointer;
+  NCRYPT_PROV_HANDLE        = type NCRYPT_HANDLE;
+  NCRYPT_KEY_HANDLE         = type NCRYPT_HANDLE;
+  NCRYPT_DESCRIPTOR_HANDLE  = type NCRYPT_HANDLE;
+  PNCRYPT_DESCRIPTOR_HANDLE = ^NCRYPT_DESCRIPTOR_HANDLE;
+
+  /// native NCryptBuffer / NCryptBufferDesc ABI
+  TWinNCryptBuffer = record
+    cbBuffer, BufferType: cardinal;
+    pvBuffer: pointer;
+  end;
+  TWinNCryptBufferDesc = record
+    ulVersion, cBuffers: cardinal;
+    pBuffers: ^TWinNCryptBuffer;
+  end;
+  PWinNCryptBufferDesc = ^TWinNCryptBufferDesc;
+
+const
+  MS_KEY_STORAGE_PROVIDER = 'Microsoft Software Key Storage Provider';
+  NCRYPT_SILENT_FLAG = $00000040;
+  NCRYPT_MACHINE_KEY_FLAG = $00000020;
+  NCRYPTBUFFER_PKCS_KEY_NAME = 45;
+  BCRYPT_ALG_HANDLE_HMAC_FLAG = 8;
+  BCRYPT_BLOCK_PADDING = 1;
+  X509_ASN_ENCODING = $00000001;
+  PKCS_7_ASN_ENCODING = $00010000;
+  CERT_KEY_PROV_INFO_PROP_ID = 2;
+  CERT_NCRYPT_KEY_SPEC = $ffffffff;
+  CRYPT_ACQUIRE_COMPARE_KEY_FLAG = $00000004;
+  CRYPT_ACQUIRE_SILENT_FLAG = $00000040;
+  CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG = $00040000;
+  CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT = 2;
+  CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT = 2;
+  PKCS_PRIVATE_KEY_INFO = 44;
+  PKCS_ENCRYPTED_PRIVATE_KEY_INFO = 45;
+  X509_SEQUENCE_OF_ANY = 34;
+  X509_ALGORITHM_IDENTIFIER = 74;
+  X509_OCTET_STRING = 25;
+  X509_INTEGER = 27;
+
+type
+  /// dynamically loaded raw ncrypt.dll key storage API (Vista+)
+  // - higher-level CNG helpers in mormot.lib.sspi.TNCrypt inherit this class
+  TWinNCryptApi = class(TSynLibrary)
+  public
+    /// open a CNG Key Storage Provider
+    // - pszProviderName may be e.g. MS_KEY_STORAGE_PROVIDER
+    // - returns ERROR_SUCCESS on success, or a NTE_* error code
+    // - the returned provider handle should be released by FreeObject()
+    OpenStorageProvider: function(var phProvider: NCRYPT_PROV_HANDLE;
+      pszProviderName: PWideChar; dwFlags: cardinal): integer; stdcall;
+    /// open an existing CNG key from a Key Storage Provider
+    // - the returned key should be released by FreeObject()
+    OpenKey: function(hProvider: NCRYPT_PROV_HANDLE;
+      var phKey: NCRYPT_KEY_HANDLE; pszKeyName: PWideChar;
+      dwLegacyKeySpec, dwFlags: cardinal): integer; stdcall;
+    /// create a new persisted or ephemeral CNG key
+    // - pszAlgId may be e.g. NCRYPT_RSA_ALGORITHM or NCRYPT_ECDSA_P256_ALGORITHM
+    // - pszKeyName=nil creates an ephemeral key, otherwise a persisted key
+    // - dwLegacyKeySpec is usually 0, or AT_KEYEXCHANGE/AT_SIGNATURE if needed
+    // - call SetProperty() as needed, then FinalizeKey() before using the key
+    // - the returned key handle should be released by FreeObject() or DeleteKey()
+    CreatePersistedKey: function(hProvider: NCRYPT_PROV_HANDLE;
+      var phKey: NCRYPT_KEY_HANDLE; pszAlgId, pszKeyName: PWideChar;
+      dwLegacyKeySpec, dwFlags: cardinal): integer; stdcall;
+    /// retrieve a property from a CNG provider or key object
+    GetProperty: function(hObject: NCRYPT_HANDLE; pszProperty: PWideChar;
+      pbOutput: pointer; cbOutput: cardinal; var pcbResult: cardinal;
+      dwFlags: cardinal): integer; stdcall;
+    /// set a property on a CNG provider or key object
+    // - pszProperty identifies the property, e.g. NCRYPT_LENGTH_PROPERTY
+    // - pbInput/cbInput contain the property value
+    // - some key properties should be set before FinalizeKey()
+    // - returns ERROR_SUCCESS on success, or a NTE_* error code
+    SetProperty: function(hObject: NCRYPT_HANDLE; pszProperty: PWideChar;
+      pbInput: pointer; cbInput, dwFlags: cardinal): integer; stdcall;
+    /// finalize a newly created or imported CNG key
+    // - applies the configured key properties and makes the key usable
+    // - should be called once after CreatePersistedKey() and SetProperty()
+    // - returns ERROR_SUCCESS on success, or a NTE_* error code
+    FinalizeKey: function(hKey: NCRYPT_KEY_HANDLE;
+      dwFlags: cardinal): integer; stdcall;
+    /// delete a persisted CNG key and release its handle
+    // - removes the key from its Key Storage Provider
+    // - the supplied handle should not be used after a successful call
+    // - returns ERROR_SUCCESS on success, or a NTE_* error code
+    DeleteKey: function(hKey: NCRYPT_KEY_HANDLE;
+      dwFlags: cardinal): integer; stdcall;
+    /// release a CNG provider or key handle
+    // - accepts handles returned by OpenStorageProvider(), CreatePersistedKey()
+    // and other NCrypt* functions
+    // - does not delete a persisted key from its provider
+    // - returns ERROR_SUCCESS on success, or a NTE_* error code
+    FreeObject: function(hObject: NCRYPT_HANDLE): integer; stdcall;
+    /// create a RSA or ECDSA signature over an already computed hash
+    SignHash: function(hKey: NCRYPT_KEY_HANDLE; pPaddingInfo: pointer;
+      pbHashValue: PByte; cbHashValue: cardinal; pbSignature: PByte;
+      cbSignature: cardinal; var pcbResult: cardinal;
+      dwFlags: cardinal): integer; stdcall;
+    /// decrypt one asymmetric encrypted block
+    Decrypt: function(hKey: NCRYPT_KEY_HANDLE; pbInput: PByte;
+      cbInput: cardinal; pPaddingInfo: pointer; pbOutput: PByte;
+      cbOutput: cardinal; var pcbResult: cardinal;
+      dwFlags: cardinal): integer; stdcall;
+    /// protect an in-memory secret using a CNG protection descriptor
+    // - hDescriptor defines how the secret is protected
+    // - pbData/cbData contain the clear-text input buffer
+    // - returns an allocated protected blob in ppbProtectedBlob/pcbProtectedBlob
+    // - release the returned buffer with LocalFree()
+    // - returns ERROR_SUCCESS on success, or a NTE_* / Win32 error code
+    ProtectSecret: function(hDescriptor: NCRYPT_DESCRIPTOR_HANDLE; dwFlags: cardinal;
+      pbData: pointer; cbData: cardinal; pMemPara: pointer; hWnd: HWND;
+      var ppbProtectedBlob: pointer; var pcbProtectedBlob: cardinal): integer; stdcall;
+    /// unprotect a blob previously generated by ProtectSecret()
+    // - returns the associated protection descriptor in phDescriptor
+    // - pbProtectedBlob/cbProtectedBlob contain the encrypted input blob
+    // - returns an allocated clear-text buffer in ppbData/pcbData
+    // - release the returned buffer with LocalFree()
+    // - close phDescriptor with CloseProtectionDescriptor() when done
+    // - returns ERROR_SUCCESS on success, or a NTE_* / Win32 error code
+    UnprotectSecret: function(phDescriptor: PNCRYPT_DESCRIPTOR_HANDLE; dwFlags: cardinal;
+      pbProtectedBlob: pointer; cbProtectedBlob: cardinal; pMemPara: pointer;
+      hWnd: HWND; var ppbData: pointer; var pcbData: cardinal): integer; stdcall;
+    /// release a CNG protection descriptor handle
+    // - accepts handles returned by protection descriptor APIs or UnprotectSecret()
+    // - the supplied handle should not be used after a successful call
+    // - returns ERROR_SUCCESS on success, or a NTE_* / Win32 error code
+    CloseProtectionDescriptor: function(
+      hDescriptor: NCRYPT_DESCRIPTOR_HANDLE): integer; stdcall;
+    /// import a key, optionally into a named CNG key container
+    ImportKey: function(hProvider: NCRYPT_PROV_HANDLE; hImportKey: NCRYPT_KEY_HANDLE;
+      BlobType: PWideChar; Parameters: PWinNCryptBufferDesc;
+      var hKey: NCRYPT_KEY_HANDLE; Data: pointer; DataLen, Flags: cardinal): integer; stdcall;
+    /// resolve the ncrypt.dll API; false on old Windows or incomplete Wine CNG
+    function Load(RaiseExceptionOnFailure: ExceptionClass = nil): boolean;
+  end;
 
 const
   crypt32 = 'crypt32.dll';
@@ -2711,6 +2984,43 @@ function CryptStringToBinaryA(pszString: PAnsiChar; cchString, dwFlags: cardinal
     stdcall; external crypt32;
 
 function CertCloseStore(hCertStore: HCERTSTORE; dwFlags: DWord): BOOL;
+    stdcall; external crypt32;
+
+// WinCrypt API for importing native identities; declarations of the existing
+// CertAddEncodedCertificateToStore/CryptAcquireCertificatePrivateKey exports
+// in mormot.lib.sspi remain for source compatibility
+
+function CertAddEncodedCertificateToStore(hCertStore: HCERTSTORE;
+  dwCertEncodingType: cardinal; pbCertEncoded: PByte; cbCertEncoded,
+  dwAddDisposition: cardinal; ppCertContext: PPCCERT_CONTEXT): BOOL;
+    stdcall; external crypt32;
+
+function CertSetCertificateContextProperty(pCertContext: PCCERT_CONTEXT;
+  dwPropId, dwFlags: cardinal; pvData: pointer): BOOL;
+    stdcall; external crypt32;
+
+function CryptAcquireCertificatePrivateKey(pCert: PCCERT_CONTEXT; dwFlags: cardinal;
+  pvReserved: pointer; var phCryptProv: HCRYPTPROV; var pdwKeySpec: cardinal;
+  var pfCallerFreeProv: BOOL): BOOL;
+    stdcall; external crypt32;
+
+function CryptDecodeObjectEx(Encoding: cardinal; StructType: PAnsiChar;
+  Encoded: pointer; EncodedLen, Flags: cardinal; DecodePara, StructInfo: pointer;
+  var StructLen: cardinal): BOOL;
+    stdcall; external crypt32;
+
+function CryptEncodeObjectEx(Encoding: cardinal; StructType: PAnsiChar;
+  StructInfo: pointer; Flags: cardinal; EncodePara, Encoded: pointer;
+  var EncodedLen: cardinal): BOOL;
+    stdcall; external crypt32;
+
+function CertCompareCertificateName(Encoding: cardinal;
+  Name1, Name2: pointer): BOOL;
+    stdcall; external crypt32;
+
+function CryptVerifyCertificateSignatureEx(Provider: HCRYPTPROV;
+  Encoding, SubjectType: cardinal; Subject: pointer; IssuerType: cardinal;
+  Issuer: pointer; Flags: cardinal; Extra: pointer): BOOL;
     stdcall; external crypt32;
 
 type
@@ -2771,6 +3081,55 @@ procedure WinCryptBinaryAppendAsText(Data: pointer; DataLen: cardinal;
 // - returns returns empty Der on invalid input
 function WinCryptTextToBinary(const Pem: RawUtf8;
   Flags: cardinal = CRYPT_STRING_BASE64HEADER): RawByteString;
+
+var
+  /// optional native X.501 name formatter, registered by mormot.crypt.x509
+  // - input is the DER Name, e.g. PCCERT_CONTEXT.pCertInfo.Subject, not a certificate
+  // - RFC 2253 order and UTF-8 escaping, as used by nginx ssl_client_s_dn
+  // - nil if mormot.crypt.x509 was not linked: no dependency on crypt or net units
+  WinX509NameToRfc2253: function(const Der: TAsnObject): RawUtf8;
+
+/// decode one PEM block at Pos using CryptStringToBinaryA()
+// - start with Pos=1, advances to the end of the block, false at end of input
+// - raises EOSSecurity on malformed PEM; caller should wipe private key DER
+function WinCryptPemNext(const Pem: RawByteString; var Pos: PtrInt;
+  out LabelText: RawUtf8; out Der: RawByteString): boolean;
+
+/// decrypt a PBES2/PBKDF2/AES-CBC encrypted PKCS#8 blob via BCrypt
+// - requires Windows 7+; raises EOSSecurity on invalid data or password
+// - caller should wipe the returned clear private key
+function WinCryptDecryptPkcs8(const Der: RawByteString;
+  const Password: SpiUtf8): RawByteString;
+
+/// normalize a PEM private key to unencrypted PKCS#8 using Windows APIs
+// - Cert supplies algorithm parameters for legacy PKCS#1/SEC1 input
+// - caller should wipe the returned clear private key
+function WinCryptPemPrivateKey(const Pem: RawByteString; const Password: SpiUtf8;
+  Cert: PCCERT_CONTEXT): RawByteString;
+
+type
+  /// owns a Windows TLS identity imported from a PEM leaf/chain and private key
+  // - requires Windows 7+ with Microsoft Software KSP
+  // - owns a unique persisted current-user CNG key and a private memory store
+  // - caches supplied non-root intermediates in CurrentUser\CA for Schannel
+  // - free only after all CredHandles/CtxtHandles using Certificate are released
+  // - Certificate and Store are borrowed; callers must not close them
+  TWinCertIdentity = class
+  protected
+    fCertificate: PCCERT_CONTEXT;
+    fStore: HCERTSTORE;
+    fApi: TWinNCryptApi;
+    fProvider: NCRYPT_PROV_HANDLE;
+    fKey: NCRYPT_KEY_HANDLE;
+  public
+    constructor CreatePem(const CertificateChain, PrivateKey: RawByteString;
+      const Password: SpiUtf8 = '');
+    destructor Destroy; override;
+    property Certificate: PCCERT_CONTEXT
+      read fCertificate;
+    property Store: HCERTSTORE
+      read fStore;
+  end;
 
 type
   /// TSynWindowsPrivileges enumeration synchronized with WinAPI
@@ -2973,6 +3332,12 @@ const
 
   NERR_Success = 0;
 
+  DSROLE_PRIMARY_DS_RUNNING          = $00000001;
+  DSROLE_PRIMARY_DS_MIXED_MODE       = $00000002;
+  DSROLE_UPGRADE_IN_PROGRESS         = $00000004;
+  DSROLE_PRIMARY_DS_READONLY         = $00000008;
+  DSROLE_PRIMARY_DOMAIN_GUID_PRESENT = $01000000;
+
 type
   TNetApiStatus = cardinal;
 
@@ -2983,7 +3348,41 @@ type
     jsWorkgroup,
     jsDomain);
 
-// published since used by mormot.lib.sspi
+type
+  /// the role of a computer in its primary domain or workgroup
+  TWinDomainRole = (
+    wdrStandaloneWorkstation,
+    wdrMemberWorkstation,
+    wdrStandaloneServer,
+    wdrMemberServer,
+    wdrBackupDomainController,
+    wdrPrimaryDomainController);
+
+  /// the local computer domain information as returned by WinPrimaryDomainInfo()
+  // - retrieved from the Windows DsRoleGetPrimaryDomainInformation() API
+  // - could also identify a standalone computer or a workgroup member
+  TWinDomainInfo = record
+    /// the role of the computer within its domain or workgroup
+    Role: TWinDomainRole;
+    /// the raw DSROLE_PRIMARY_* flags returned by the Windows API
+    Flags: cardinal;
+    /// the DNS name of the joined Active Directory domain
+    // - e.g. 'ad.mycompany.com', or '' if no AD domain is available
+    DomainName: RawUtf8;
+    /// the NetBIOS name of the domain or workgroup
+    // - e.g. 'MYCOMPANY' or 'WORKGROUP'
+    NetbiosDomain: RawUtf8;
+    /// the DNS name of the Active Directory forest root domain
+    // - may differ from DomainName if joined to a child domain
+    // - could be used to discover Global Catalog servers
+    ForestName: RawUtf8;
+    /// the unique identifier of the joined Active Directory domain
+    // - is not the computer, domain controller or forest GUID
+    // - equals GUID_NULL if DSROLE_PRIMARY_DOMAIN_GUID_PRESENT is not set
+    DomainGuid: TGuid;
+  end;
+
+/// published raw netapi32.dll function since needed by mormot.lib.sspi
 function NetApiBufferFree(Buffer: pointer): TNetApiStatus;
     stdcall; external netapi32;
 
@@ -2991,6 +3390,15 @@ function NetApiBufferFree(Buffer: pointer): TNetApiStatus;
 // - could return the associated joined workgroup or domain name
 // - the value is cached for the current computer (server = '')
 function WinJoinStatus(const server: RawUtf8 = ''; name: PRawUtf8 = nil): TJoinStatus;
+
+/// retrieve the local computer domain membership information
+// - returns false if the DsRol*() Windows API is unavailable or failed
+// - may return true on a standalone computer with no AD domain
+function WinPrimaryDomainInfo(var Info: TWinDomainInfo): boolean;
+
+/// retrieve the DNS name of the joined Active Directory domain
+// - returns '' if unavailable or not joined to an AD domain
+function WinPrimaryAdDomainName: RawUtf8;
 
 
 { some Windows API redefined here for Delphi and FPC consistency }
@@ -3493,7 +3901,8 @@ var
   p: PUtf8Char;
 begin
   p := pointer(text);
-  result := TextToSid(p, tmp) and (p^ = #0);
+  result := TextToSid(p, tmp) and
+            (p^ = #0);
   if result then
     ToRawSid(@tmp, sid);
 end;
@@ -4106,7 +4515,7 @@ const
     '1.2.840.10045.4.3.2',    // Sha256Ecc
     '1.2.840.10045.4.3.3',    // Sha384Ecc
     '1.2.840.10045.4.3.4',    // Sha512Ecc
-    '1.3.101.110');           // Sha512EdDSA
+    '1.3.101.112');           // Sha512EdDSA
   OID_CERT_NAME: array[-1 .. high(OID_CERT)] of RawUtf8 = (
     '',
     'md5RSA',        // Md5Rsa
@@ -6849,42 +7258,72 @@ end;
 { **************** Basic ASN.1 Support }
 
 // the longest OID described in the OID repository has 171 chars and 34 arcs
-// the greatest number for an OID arc has 39 digits, but we limit to 32-bit
-// see https://oid-base.com/faq.htm#size-limitations
+// the greatest number for an OID arc has 39 digits (to store 128-bit UUID),
+// but we limit to 32-bit - see https://oid-base.com/faq.htm#size-limitations
 
 procedure AsnEncOidShort(OidText: PUtf8Char; var Dest: ShortString);
 var
   r: PByte;
-  x, y: PtrUInt;
+  x, digit, first: cardinal;
+  len: PtrInt;
   tmp: THash128; // written in reverse order (big endian)
 begin
   Dest[0] := #0;
-  if (OidText = nil) or
-     not (OidText^ in ['0'..'9']) then // typically 0.xx 1.xx 2.xx
+  if OidText = nil then
     exit;
-  // first byte = two first numbers modulo 40
-  x := GetNextUInt32(OidText) * 40;
-  y := 0;
-  while OidText^ in ['0'..'9'] do
-  begin
-    y := GetNextUInt32(OidText); // warning: y=0 is a valid value
-    inc(x, y);
+  // first arc must be 0, 1 or 2
+  if not (OidText^ in ['0'..'2']) or
+     (OidText[1] <> '.') then
+    exit;
+  first := ord(OidText^) - ord('0');
+  inc(OidText, 2);
+  repeat
+    if not (OidText^ in ['0'..'9']) then
+      break;
+    x := 0;
+    repeat
+      digit := ord(OidText^) - ord('0');
+      if (x > 429496729) or
+         ((x = 429496729) and
+          (digit > 5)) then
+      begin
+        Dest[0] := #0; // 32-bit documented overflow
+        exit;
+      end;
+      x := x * 10 + digit;
+      inc(OidText);
+    until not (OidText^ in ['0'..'9']);
+    if Dest[0] = #0 then
+    begin
+      // first subidentifier combines the first two arcs
+      if ((first < 2) and
+          (x > 39)) or
+         (x > cardinal($ffffffff) - first * 40) then
+        break;
+      inc(x, first * 40);
+    end;
+    // encode the subidentifier as base-128 big endian
     r := @tmp[14];
     r^ := x and $7f;
-    x := x shr 7;
-    if x <> 0 then
-      repeat
-        dec(r);
-        r^ := byte(x) or $80;
-        x := x shr 7;
-      until x = 0;
-    AppendShortBuffer(pointer(r), PAnsiChar(@tmp[15]) - pointer(r),
-      high(Dest), @Dest);
-    x := 0;
-  end;
-  if (y = 0) or   // y=0 is not a valid last item
-     (Dest[0] < #3) then
-    Dest[0] := #0; // clearly invalid input
+    repeat
+      x := x shr 7;
+      if x = 0 then
+        break;
+      dec(r);
+      r^ := (x and $7f) or $80;
+    until false;
+    len := PAnsiChar(@tmp[15]) - PAnsiChar(r);
+    if len + ord(Dest[0]) > high(Dest) then
+      break; // prevent silent truncation
+    MoveFast(pointer(r)^, dest[ord(dest[0]) + 1], len);
+    inc(dest[0], len);
+    if OidText^ = #0 then
+      exit
+    else if OidText^ <> '.' then
+      break;
+    inc(OidText);
+  until false;
+  Dest[0] := #0; // invalid
 end;
 
 function AsnEncOid(OidText: PUtf8Char): TAsnObject;
@@ -6905,10 +7344,17 @@ begin
   if Len <= $ffff then
   begin
     dest.B[0] := $82;
+    dest.B[1] := Len shr 8;
     dest.B[2] := Len;
-    Len := Len shr 8;
-    dest.B[1] := Len;
     result := 3;
+  end
+  else if Len <= $ffffff then
+  begin
+    dest.B[0] := $83;
+    dest.B[1] := Len shr 16;
+    dest.B[2] := Len shr 8;
+    dest.B[3] := Len;
+    result := 4;
   end
   else
   begin
@@ -6938,15 +7384,27 @@ end;
 function AsnDecLen(var Start: integer; const Buffer: TAsnObject): cardinal;
 var
   p: PByteArray;
+  len, n: integer;
 begin
-  p := @PByteArray(Buffer)[Start - 1];
-  result := p^[0];
-  inc(Start);
-  if result <= $7f then             // most common case
+  result := high(cardinal);
+  len := length(Buffer);
+  if (Start <= 0) or
+     (Start > len) then
     exit;
-  result := result and $7f;         // $8x means x bytes of length
-  inc(Start, result);
-  result := bswapN(@p^[1], result); // efficiently inlined
+  p := @PByteArray(Buffer)[Start - 1];
+  n := p^[0];
+  if n <= $7f then             // most common case
+  begin
+    result := n;
+    inc(Start);
+    exit;
+  end;
+  n := n and $7f;              // $8x means x bytes of length
+  if (n > SizeOf(result)) or
+     (n > len - Start) then
+    exit; // truncated or wider than cardinal
+  result := bswapN(@p^[1], n); // preserve historical BER $80 handling
+  inc(Start, n + 1);
 end;
 
 function AsnEncInt(Value: Int64): TAsnObject;
@@ -7217,6 +7675,63 @@ begin
   tmp.Done;
 end;
 
+procedure AsnBmpToUtf8(var Dest: RawUtf8; p: pointer; len: PtrInt);
+var
+  tmp: TSynTempBuffer;
+begin
+  if len and 1 <> 0 then // len in bytes
+    exit;
+  tmp.Init(p, len);
+  len := len shr 1;
+  bswap16array(tmp.buf, len); // in-place LittleEndian conversion
+  Unicode_ToUtf8(tmp.buf, len, Dest);
+  tmp.Done;
+end;
+
+procedure AsnLatinToUtf8(var Dest: RawUtf8; p: pointer; len: PtrInt);
+var
+  i: PtrInt;
+  tmp: TSynTempBuffer;
+begin
+  tmp.Init(len * 2); // convert to UTF-16
+  for i := 0 to len - 1 do
+    PWordArray(tmp.buf)[i] := PByteArray(p)[i]; // CP_LATIN1 maps UTF-16
+  Unicode_ToUtf8(tmp.buf, len, Dest);
+  tmp.Done;
+end;
+
+procedure AsnUnivToUtf8(var Dest: RawUtf8; p: pointer; len: PtrInt);
+var
+  i, n: PtrInt;
+  c: cardinal;
+  w: PWordArray;
+  tmp: TSynTempBuffer;
+begin
+  if len and 3 <> 0 then // len in bytes
+    exit;
+  n := 0;
+  w := tmp.Init(len); // max size with only UTF-16 surrogate pairs
+  for i := 0 to (len shr 2) - 1 do
+  begin
+    c := bswap32(PCardinalArray(p)[i]);
+    if (c > $10ffff) or
+       ((c >= $d800) and
+        (c <= $dfff)) then
+      c := $fffd // invalid Unicode scalar
+    else if c > $ffff then
+    begin
+      dec(c, $10000);
+      w[n] := $d800 or (c shr 10); // encode as surrogate pairs
+      inc(n);
+      c := $dc00 or (c and $3ff);
+    end;
+    w[n] := c;
+    inc(n);
+  end;
+  Unicode_ToUtf8(tmp.buf, n, Dest);
+  tmp.Done;
+end;
+
 procedure SetAsnText(var Dest: RawUtf8; vt: integer; p: pointer; len: PtrInt);
 var
   tmp: TTemp24;
@@ -7232,16 +7747,21 @@ begin
       ASN1_NULL:
         ;
       ASN1_BMPSTRING:
-        if len and 1 = 0 then
-        begin
-          bswap16array(p, len); // in-place LittleEndian conversion
-          Unicode_ToUtf8(p, len shr 1, Dest);
-          bswap16array(p, len); // back to BigEndian
-        end;
+        AsnBmpToUtf8(Dest, p, len);
       ASN1_OBJID:
         AsnDecOidBuffer(p, len, Dest);
+      ASN1_UNIVERSALSTRING:
+        AsnUnivToUtf8(Dest, p, len);
+      ASN1_NUMERICSTRING,
+      ASN1_PRINTSTRING,
+      ASN1_T61STRING,
+      ASN1_IA5STRING:
+        if IsAnsiCompatible(p, len) then
+          FastSetString(Dest, p, len)
+        else
+          AsnLatinToUtf8(Dest, p, len);
     else
-      // ASN1_UTF8STRING, ASN1_OCTSTR or unknown/ASN1_CL_CTR - return as CP_UTF8
+      // ASN1_UTF8STRING, ASN1_OCTSTR or unknown/ASN1_CL_CTR as raw bytes
       FastSetString(Dest, p, len);
     end;
 end;
@@ -7274,36 +7794,56 @@ var
   b: byte;
   x, y: cardinal;
 begin // the longest OID described in the standard repository has 171 chars
-  Dest[0] := #0;
-  y := 0;
+  PCardinal(@Dest)^ := 0;
+  if (Bin = nil) or
+     (Len <= 0) then
+    exit;
   while Len > 0 do
   begin
+    if Bin^ = $80 then
+    begin
+      PCardinal(@Dest)^ := 0; // non-minimal encoding
+      exit;
+    end;
     x := 0;
     repeat
       x := x shl 7;
       b := Bin^;
       inc(Bin);
-      dec(Len);
       inc(x, cardinal(b) and $7F);
-    until (b and $80) = 0;
-    if y = 0 then
+      dec(Len);
+      if (b and $80) = 0 then
+        break;
+      if (x and $fe000000 = 0) and // avoid 32-bit overflow (UUID are 128-bit!)
+         (Len <> 0) then
+        continue;
+      PCardinal(@Dest)^ := 0; // invalid truncated input
+      exit;
+    until false;
+    if Dest[0] = #0 then
     begin
       y := x div 40; // first byte = two first numbers modulo 40
+      if y > 2 then
+        y := 2;
       dec(x, y * 40);
       AppendShortByte(y, @Dest); // in range '0'..'39'
     end;
     {%H-}AppendShortCharSafe('.', Dest);
     AppendShortCardinal(x, Dest);
   end;
-  Dest[ord(Dest[0]) + 1] := #0; // make ASCIIZ
+  if ord(Dest[0]) = high(Dest) then
+    PCardinal(@Dest)^ := 0
+  else
+    Dest[ord(Dest[0]) + 1] := #0; // make ASCIIZ
 end;
 
-procedure AsnDecOidAdd(Bin: PByte; Len: PtrInt; var Dest: TSynTempAdder);
+function AsnDecOidAdd(Bin: PByte; Len: PtrInt; var Dest: TSynTempAdder): boolean;
 var
   tmp: ShortString;
 begin
   AsnDecOidShort(Bin, Len, tmp);
   Dest.Addshort(tmp);
+  result := tmp[0] <> #0;
 end;
 
 procedure AsnDecOidBuffer(Bin: PByte; Len: PtrInt; var Dest: RawUtf8);
@@ -7336,17 +7876,23 @@ end;
 function AsnDecHeader(var Pos: integer; const Buffer: TAsnObject;
   out AsnType, AsnSize: integer): boolean;
 var
-  vtype, len: integer;
+  vtype, len, p: integer;
+  size: cardinal;
 begin
   result := false;
   len := length(Buffer);
-  if Pos > len then
+  if (Pos <= 0) or
+     (Pos >= len) then // at least tag and length
     exit;
   vtype := ord(Buffer[Pos]);
-  inc(Pos);
-  AsnSize := AsnDecLen(Pos, Buffer);
-  if (Pos + AsnSize - 1) > len then
-    exit; // avoid overflow
+  p := Pos + 1;
+  size := AsnDecLen(p, Buffer);
+  if (size > cardinal(len - (p - 1))) or
+     ((vtype = ASN1_BITSTR) and
+      (size = 0)) then
+    exit; // no signed overflow or missing BIT STRING unused-bits byte
+  Pos := p;
+  AsnSize := size;
   AsnType := vtype;
   result := true;
 end;
@@ -7415,9 +7961,10 @@ var
 begin // very optimized code
   result := ASN1_NULL;
   ilen := Input.Len;
-  dec(ilen, 2);
-  if ilen < 0 then
+  if (ilen < 2) or
+     (Input.Data = nil) then
     exit;
+  dec(ilen, 2);
   p := Input.Data;   // inlined AsnDecHeader()
   vlen := p[1];
   p := @p[2];
@@ -7426,9 +7973,10 @@ begin // very optimized code
     vlen := vlen and $7f;
     if vlen <> 0 then
     begin
+      if (vlen > SizeOf(n)) or
+         (vlen > ilen) then
+        exit; // truncated or wider than PtrInt
       dec(ilen, vlen);
-      if ilen < 0 then
-        exit;
       n := p[0];     // inlined bswapN()
       repeat
         p := @p[1];
@@ -7441,14 +7989,15 @@ begin // very optimized code
       vlen := n;
     end;
   end;
+  if (PtrUInt(vlen) > PtrUInt(ilen)) or
+     ((PByte(Input.Data)^ = ASN1_BITSTR) and
+      (vlen = 0)) then
+    exit; // avoid overflow or missing BIT STRING unused-bits byte
   dec(ilen, vlen);
-  if ilen < 0 then
-    exit;
   result := PByte(Input.Data)^; // return ASN.1 type on success
   Input.Data := @p[vlen];
   Input.Len := ilen;
-  if (result = ASN1_BITSTR) and
-     (vlen <> 0) then
+  if result = ASN1_BITSTR then
   begin
     p := @p[1];      // ignore bit length
     dec(vlen);
@@ -7457,33 +8006,28 @@ begin // very optimized code
   Value.Len := vlen;
 end;
 
-function AsnNextBufferUtf8(var Input, Value: TAsnBuffer;
-  var tmp: ShortString): integer;
+function AsnNextDer(var Input, Value: TAsnBuffer): integer;
+var
+  p: PByteArray;
+  n: PtrInt;
 begin
-  result := AsnNextBuffer(Input, Value);
-  case result of
-    ASN1_BMPSTRING:
-      begin
-        if Value.Len and 1 <> 0 then
-          exit;
-        bswap16array(Value.Data, Value.Len); // in-place LittleEndian conversion
-        Unicode_WideToShort(Value.Data, Value.Len shr 1, CP_UTF8, tmp);
-        bswap16array(Value.Data, Value.Len); // back to BigEndian
-      end;
-    ASN1_INT,
-    ASN1_ENUM,
-    ASN1_BOOL:
-      begin
-        tmp[0] := #0;
-        AppendShortInt64(AsnDecInt(Value.Data, Value.Len), tmp);
-      end;
-    ASN1_OBJID:
-      AsnDecOidShort(Value.Data, Value.Len, tmp);
-  else
-    exit; // assume already in UTF-8
+  result := ASN1_NULL;
+  if (Input.Len < 2) or
+     (Input.Data = nil) then
+    exit;
+  p := Input.Data;
+  if p[1] > $7f then
+  begin
+    n := p[1] and $7f;
+    if (n = 0) or
+       (n > SizeOf(PtrInt)) or
+       (n > Input.Len - 2) or
+       (p[2] = 0) or
+       ((n = 1) and
+        (p[2] < $80)) then
+      exit; // DER requires a definite length encoded in the fewest bytes
   end;
-  Value.Data := @tmp[1];
-  Value.Len := ord(tmp[0]);
+  result := AsnNextBuffer(Input, Value);
 end;
 
 function AsnNextBuffer(var Pos: integer; const Buffer: TAsnObject;
@@ -7492,7 +8036,8 @@ var
   p: PtrInt;
   input: TAsnBuffer;
 begin
-  if Buffer = '' then
+  if (Pos <= 0) or
+     (Pos > length(Buffer)) then
     result := ASN1_NULL
   else
   begin
@@ -7923,6 +8468,87 @@ begin
   end;
 end;
 
+
+{ TWinBCryptApi }
+
+function TWinBCryptApi.Available: boolean;
+begin
+  if not Tested then
+    Resolve;
+  result := Assigned(OpenAlgorithmProvider);
+end;
+
+procedure TWinBCryptApi.Resolve;
+const
+  NAMES: array[0..15] of PAnsiChar = (
+    'BCryptOpenAlgorithmProvider',
+    'BCryptCloseAlgorithmProvider',
+    'BCryptGenerateKeyPair',
+    'BCryptSetProperty',
+    'BCryptFinalizeKeyPair',
+    'BCryptImportKeyPair',
+    'BCryptExportKey',
+    'BCryptDestroyKey',
+    'BCryptSignHash',
+    'BCryptVerifySignature',
+    'BCryptGetProperty',
+    'BCryptGenerateSymmetricKey',
+    'BCryptDecrypt',
+    'BCryptDeriveKeyPBKDF2', // Windows 7+
+    'BCryptEncapsulate',  // Windows 11 24H2+ APIs
+    'BCryptDecapsulate');
+  OPTIONAL = 13;
+var
+  p: PPointer;
+  i: PtrInt;
+begin
+  Handle := LibraryOpen('bcrypt.dll'); // not available on XP
+  if Handle <> 0 then
+  begin
+    p := @@OpenAlgorithmProvider;
+    for i := 0 to high(NAMES) do
+    begin
+      p^ := LibraryResolve(Handle, NAMES[i]);
+      if (p^ = nil) and
+         (i < OPTIONAL) then
+      begin
+        PPointer(@@OpenAlgorithmProvider)^ := nil;
+        break;
+      end;
+      inc(p);
+    end;
+  end;
+  Tested := true; // should be set last
+end;
+
+
+{ TWinNCryptApi }
+
+function TWinNCryptApi.Load(RaiseExceptionOnFailure: ExceptionClass): boolean;
+const
+  NAMES: array[0 .. 14] of PAnsiChar = (
+    'OpenStorageProvider',
+    'OpenKey',
+    'CreatePersistedKey',
+    'GetProperty',
+    'SetProperty',
+    'FinalizeKey',
+    'DeleteKey',
+    'FreeObject',
+    'SignHash',
+    'Decrypt',
+    '?ProtectSecret', // Win8+ APIs
+    '?UnprotectSecret',
+    '?CloseProtectionDescriptor',
+    '?ImportKey',
+    nil);
+begin
+  result := (OSVersion >= wVista) and
+            not (wsWeakCng in WindowsSpecs) and
+            TryLoadResolve(['ncrypt.dll'], 'NCrypt', @NAMES,
+              @@OpenStorageProvider, RaiseExceptionOnFailure);
+end;
+
 const
   SDDL_REVISION_1 = 1;
   ALL_INFO = OWNER_SECURITY_INFORMATION or GROUP_SECURITY_INFORMATION or
@@ -8050,6 +8676,476 @@ begin
   end;
   FastSetRawByteString(result, tmp.buf, len);
   tmp.Done;
+end;
+
+
+{ Windows PEM and PKCS#8 helpers }
+
+const
+  WIN_PEM_BEGIN = '-----BEGIN ';
+  WIN_PEM_CERT = 'CERTIFICATE';
+  WIN_MAX_PBKDF2_ROUNDS = 10000000;
+  WIN_OID_RSA = '1.2.840.113549.1.1.1';
+  WIN_OID_EC = '1.2.840.10045.2.1';
+  WIN_OID_PBES2 = '1.2.840.113549.1.5.13';
+  WIN_OID_PBKDF2 = '1.2.840.113549.1.5.12';
+
+procedure WinPemCheck(const Api: ShortString; Status: integer);
+begin
+  if Status <> NO_ERROR then
+    raise EOSSecurity.CreateFmt('%s failed: 0x%.8x', [Api, cardinal(Status)]);
+end;
+
+procedure WinPemCheckBool(const Api: ShortString; Ok: BOOL);
+begin
+  if not Ok then
+    raise EOSSecurity.CreateFmt('%s failed: 0x%.8x', [Api, GetLastError]);
+end;
+
+procedure WinPemInvalid(const What: ShortString);
+begin
+  raise EOSSecurity.CreateFmt('Invalid or unsupported PEM %s', [What]);
+end;
+
+procedure WinPemSkip(const Pem: RawByteString; var Pos: PtrInt);
+begin
+  while (Pos <= length(Pem)) and
+        (Pem[Pos] in [#9, #10, #13, ' ']) do
+    inc(Pos);
+end;
+
+// decode exactly one block into an owned buffer, without copying private PEM
+// text into a temporary string: only the short, public label is copied
+function WinCryptPemNext(const Pem: RawByteString; var Pos: PtrInt;
+  out LabelText: RawUtf8; out Der: RawByteString): boolean;
+var
+  start, ending, labelEnd: PtrInt;
+  footer: RawUtf8;
+  len: cardinal;
+begin
+  result := false;
+  WinPemSkip(Pem, Pos);
+  if Pos > length(Pem) then
+    exit;
+  if PosEx(WIN_PEM_BEGIN, Pem, Pos) <> Pos then
+    WinPemInvalid('header');
+  start := Pos + length(WIN_PEM_BEGIN);
+  labelEnd := PosEx('-----', Pem, start);
+  if (labelEnd <= start) or
+     (labelEnd - start > 32) then
+    WinPemInvalid('label');
+  LabelText := copy(Pem, start, labelEnd - start);
+  footer := '-----END ' + LabelText + '-----';
+  start := labelEnd + 5;
+  ending := PosEx(footer, Pem, start);
+  if ending <= start then
+    WinPemInvalid('footer');
+  len := 0;
+  WinPemCheckBool('CryptStringToBinaryA(size)', CryptStringToBinaryA(
+    @Pem[start], ending - start,
+    CRYPT_STRING_BASE64 or CRYPT_STRING_STRICT, nil, len, nil, nil));
+  if len = 0 then
+    WinPemInvalid('empty block');
+  SetLength(Der, len);
+  WinPemCheckBool('CryptStringToBinaryA', CryptStringToBinaryA(
+    @Pem[start], ending - start, CRYPT_STRING_BASE64 or
+    CRYPT_STRING_STRICT, pointer(Der), len, nil, nil));
+  SetLength(Der, len);
+  Pos := ending + length(footer);
+  result := true;
+end;
+
+// CryptDecodeObjectEx writes both the decoded structure and its referenced
+// data into Buf: do not copy or resize this buffer while using its pointers
+function WinPemDecode(Kind: cardinal; Data: pointer; Len: cardinal;
+  out Buf: RawByteString): boolean;
+var
+  size: cardinal;
+begin
+  size := 0;
+  result := (Data <> nil) and
+            (Len <> 0) and
+            CryptDecodeObjectEx(X509_ASN_ENCODING or PKCS_7_ASN_ENCODING,
+              PAnsiChar(PtrUInt(Kind)), Data, Len, 0, nil, nil, size);
+  if not result or
+     (size = 0) then
+  begin
+    result := false;
+    exit;
+  end;
+  SetLength(Buf, size);
+  result := CryptDecodeObjectEx(X509_ASN_ENCODING or PKCS_7_ASN_ENCODING,
+    PAnsiChar(PtrUInt(Kind)), Data, Len, 0, nil, pointer(Buf), size);
+  if not result then
+    FillZero(Buf);
+end;
+
+procedure WinPemDecodeBlob(Kind: cardinal; const Blob: CRYPTOAPI_BLOB;
+  out Buf: RawByteString);
+begin
+  if not WinPemDecode(Kind, Blob.pbData, Blob.cbData, Buf) then
+    WinPemInvalid('ASN.1 parameters');
+end;
+
+function WinPemInteger(const Blob: CRYPTOAPI_BLOB): integer;
+var
+  size: cardinal;
+begin
+  size := SizeOf(result);
+  WinPemCheckBool('CryptDecodeObjectEx(integer)', CryptDecodeObjectEx(
+    X509_ASN_ENCODING, PAnsiChar(PtrUInt(X509_INTEGER)), Blob.pbData,
+    Blob.cbData, 0, nil, @result, size));
+end;
+
+// Decrypt PBES2/PBKDF2/AES-CBC using Windows, including the default encrypted
+// PKCS#8 emitted by mORMot and OpenSSL. No mormot.crypt unit is needed here.
+function WinCryptDecryptPkcs8(const Der: RawByteString;
+  const Password: SpiUtf8): RawByteString;
+var
+  enc, pbes, kdf, cipher, params, salt, iv, prf, secret, keyobj, plain: RawByteString;
+  e: PWinEncryptedPrivateKeyInfo;
+  s, p: PWinSequence;
+  hash, mode: SynUnicode;
+  oid: RawUtf8;
+  iterations, keylen, n: integer;
+  hmac, aes: BCRYPT_ALG_HANDLE;
+  key: BCRYPT_KEY_HANDLE;
+  size, outlen: cardinal;
+begin
+  result := '';
+  hmac := nil;
+  aes := nil;
+  key := nil;
+  try
+    if (OSVersion < wSeven) or
+       not WinPemDecode(PKCS_ENCRYPTED_PRIVATE_KEY_INFO,
+         pointer(Der), length(Der), enc) then
+      WinPemInvalid('encrypted PKCS#8');
+    e := pointer(enc);
+    if RawUtf8(e^.Algorithm.pszObjId) <> WIN_OID_PBES2 then
+      WinPemInvalid('encrypted key (expected PBES2)');
+    WinPemDecodeBlob(X509_SEQUENCE_OF_ANY, e^.Algorithm.Parameters, pbes);
+    s := pointer(pbes);
+    if s^.Count <> 2 then
+      WinPemInvalid('PBES2 parameters');
+    WinPemDecodeBlob(X509_ALGORITHM_IDENTIFIER, s^.Items^[0], kdf);
+    WinPemDecodeBlob(X509_ALGORITHM_IDENTIFIER, s^.Items^[1], cipher);
+    if RawUtf8(PWinAlgorithmIdentifier(pointer(kdf))^.pszObjId) <> WIN_OID_PBKDF2 then
+      WinPemInvalid('PBES2 key derivation (expected PBKDF2)');
+    WinPemDecodeBlob(X509_SEQUENCE_OF_ANY,
+      PWinAlgorithmIdentifier(pointer(kdf))^.Parameters, params);
+    p := pointer(params);
+    if (p^.Count < 2) or
+       (p^.Count > 4) then
+      WinPemInvalid('PBKDF2 parameters');
+    WinPemDecodeBlob(X509_OCTET_STRING, p^.Items^[0], salt);
+    iterations := WinPemInteger(p^.Items^[1]);
+    if (iterations <= 0) or
+       (iterations > WIN_MAX_PBKDF2_ROUNDS) or
+       (PWinDataBlob(pointer(salt))^.cbData = 0) then
+      WinPemInvalid('PBKDF2 salt/iterations');
+    oid := RawUtf8(PWinAlgorithmIdentifier(pointer(cipher))^.pszObjId);
+    keylen := 16;
+    if oid <> '2.16.840.1.101.3.4.1.2' then
+      if oid = '2.16.840.1.101.3.4.1.22' then
+        keylen := 24
+      else if oid = '2.16.840.1.101.3.4.1.42' then
+        keylen := 32
+      else
+        WinPemInvalid('PBES2 cipher (expected AES-CBC)');
+    n := 2;
+    if (p^.Count > 2) and
+       (p^.Items^[2].cbData <> 0) and
+       (p^.Items^[2].pbData^[0] = 2) then
+    begin
+      if WinPemInteger(p^.Items^[2]) <> keylen then
+        WinPemInvalid('PBKDF2 key length');
+      inc(n);
+    end;
+    hash := 'SHA1'; // PBKDF2's default PRF
+    if cardinal(n) < p^.Count then
+    begin
+      WinPemDecodeBlob(X509_ALGORITHM_IDENTIFIER, p^.Items^[n], prf);
+      oid := RawUtf8(PWinAlgorithmIdentifier(pointer(prf))^.pszObjId);
+      if oid = '1.2.840.113549.2.7' then
+        hash := 'SHA1'
+      else if oid = '1.2.840.113549.2.9' then
+        hash := 'SHA256'
+      else if oid = '1.2.840.113549.2.10' then
+        hash := 'SHA384'
+      else if oid = '1.2.840.113549.2.11' then
+        hash := 'SHA512'
+      else
+        WinPemInvalid('PBKDF2 PRF');
+      inc(n);
+    end;
+    if cardinal(n) <> p^.Count then
+      WinPemInvalid('PBKDF2 trailing parameters');
+    WinPemDecodeBlob(X509_OCTET_STRING,
+      PWinAlgorithmIdentifier(pointer(cipher))^.Parameters, iv);
+    if (PWinDataBlob(pointer(iv))^.cbData <> 16) or
+       (e^.EncryptedKey.cbData = 0) or
+       ((e^.EncryptedKey.cbData and 15) <> 0) then
+      WinPemInvalid('AES-CBC IV/ciphertext');
+    if not WinBCrypt.Available or
+       not Assigned(WinBCrypt.DeriveKeyPBKDF2) then
+      WinPemInvalid('PBKDF2 unavailable');
+    WinPemCheck('BCryptOpenAlgorithmProvider(HMAC)', WinBCrypt.OpenAlgorithmProvider(
+      hmac, pointer(hash), nil, BCRYPT_ALG_HANDLE_HMAC_FLAG));
+    SetLength(secret, keylen);
+    WinPemCheck('BCryptDeriveKeyPBKDF2', WinBCrypt.DeriveKeyPBKDF2(hmac,
+      pointer(Password), length(Password), PWinDataBlob(pointer(salt))^.pbData,
+      PWinDataBlob(pointer(salt))^.cbData, iterations, pointer(secret), keylen, 0));
+    WinPemCheck('BCryptOpenAlgorithmProvider(AES)', WinBCrypt.OpenAlgorithmProvider(
+      aes, 'AES', nil, 0));
+    mode := 'ChainingModeCBC';
+    WinPemCheck('BCryptSetProperty', WinBCrypt.SetProperty(aes, 'ChainingMode',
+      pointer(mode), (length(mode) + 1) * SizeOf(WideChar), 0));
+    WinPemCheck('BCryptGetProperty', WinBCrypt.GetProperty(aes, 'ObjectLength',
+      @size, SizeOf(size), outlen, 0));
+    SetLength(keyobj, size);
+    WinPemCheck('BCryptGenerateSymmetricKey', WinBCrypt.GenerateSymmetricKey(aes,
+      key, pointer(keyobj), size, pointer(secret), keylen, 0));
+    SetLength(plain, e^.EncryptedKey.cbData);
+    WinPemCheck('BCryptDecrypt', WinBCrypt.Decrypt(key, e^.EncryptedKey.pbData,
+      e^.EncryptedKey.cbData, nil, PWinDataBlob(pointer(iv))^.pbData, 16,
+      pointer(plain), length(plain), outlen, BCRYPT_BLOCK_PADDING));
+    if (outlen = 0) or
+       (outlen > cardinal(length(plain))) then
+      WinPemInvalid('decrypted PKCS#8 length');
+    FastSetRawByteString(result, pointer(plain), outlen);
+  finally
+    if key <> nil then
+      WinBCrypt.DestroyKey(key);
+    if aes <> nil then
+      WinBCrypt.CloseAlgorithmProvider(aes, 0);
+    if hmac <> nil then
+      WinBCrypt.CloseAlgorithmProvider(hmac, 0);
+    FillZero(plain);
+    FillZero(secret);
+    FillZero(keyobj);
+    FillZero(enc);
+    FillZero(pbes);
+    FillZero(kdf);
+    FillZero(cipher);
+    FillZero(params);
+    FillZero(salt);
+    FillZero(iv);
+    FillZero(prf);
+  end;
+end;
+
+// PKCS#1 and SEC1 keys are wrapped into PrivateKeyInfo by Crypt32, using the
+// algorithm parameters from the leaf; the CNG public-key comparison below
+// rejects a mismatched key; some older mORMot EC PEMs label PKCS#8 as SEC1
+function WinCryptPemPrivateKey(const Pem: RawByteString; const Password: SpiUtf8;
+  Cert: PCCERT_CONTEXT): RawByteString;
+var
+  pos: PtrInt;
+  labeltext: RawUtf8;
+  der, decoded, encoded: RawByteString;
+  info: TWinPkcs8PrivateKeyInfo;
+  size: cardinal;
+begin
+  result := '';
+  pos := 1;
+  try
+    if not WinCryptPemNext(Pem, pos, labeltext, der) then
+      WinPemInvalid('private key');
+    WinPemSkip(Pem, pos);
+    if pos <= length(Pem) then
+      WinPemInvalid('trailing private key data');
+    if labeltext = 'ENCRYPTED PRIVATE KEY' then
+      result := WinCryptDecryptPkcs8(der, Password)
+    else if (labeltext = 'PRIVATE KEY') or
+            (labeltext = 'RSA PRIVATE KEY') or
+            (labeltext = 'EC PRIVATE KEY') then
+    begin
+      if WinPemDecode(PKCS_PRIVATE_KEY_INFO, pointer(der), length(der), decoded) then
+        result := der
+      else
+      begin
+        if (Cert = nil) or
+           (Cert^.pCertInfo = nil) then
+          WinPemInvalid('missing certificate for traditional private key');
+        FillCharFast(info, SizeOf(info), 0);
+        info.Algorithm := Cert^.pCertInfo^.SubjectPublicKeyInfo.Algorithm;
+        if not (((labeltext = 'RSA PRIVATE KEY') and
+                 (RawUtf8(info.Algorithm.pszObjId) = WIN_OID_RSA)) or
+                ((labeltext = 'EC PRIVATE KEY') and
+                 (RawUtf8(info.Algorithm.pszObjId) = WIN_OID_EC))) then
+          WinPemInvalid('private key format');
+        info.PrivateKey.cbData := length(der);
+        info.PrivateKey.pbData := pointer(der);
+        size := 0;
+        WinPemCheckBool('CryptEncodeObjectEx(size)', CryptEncodeObjectEx(
+          X509_ASN_ENCODING or PKCS_7_ASN_ENCODING,
+          PAnsiChar(PtrUInt(PKCS_PRIVATE_KEY_INFO)), @info, 0, nil, nil, size));
+        SetLength(encoded, size);
+        WinPemCheckBool('CryptEncodeObjectEx(PKCS#8)', CryptEncodeObjectEx(
+          X509_ASN_ENCODING or PKCS_7_ASN_ENCODING,
+          PAnsiChar(PtrUInt(PKCS_PRIVATE_KEY_INFO)), @info, 0, nil, pointer(encoded), size));
+        SetLength(encoded, size);
+        result := encoded;
+      end;
+    end
+    else
+      WinPemInvalid('private key label');
+  finally
+    FillZero(der);
+    FillZero(decoded);
+    FillZero(encoded);
+  end;
+end;
+
+function WinPemIssuedBy(Child, Issuer: PCCERT_CONTEXT): boolean;
+begin
+  result := CertCompareCertificateName(X509_ASN_ENCODING,
+    @Child^.pCertInfo^.Issuer, @Issuer^.pCertInfo^.Subject) and
+    CryptVerifyCertificateSignatureEx(nil, X509_ASN_ENCODING,
+      CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, Child, CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT,
+      Issuer, 0, nil);
+end;
+
+
+{ TWinCertIdentity }
+
+constructor TWinCertIdentity.CreatePem(const CertificateChain,
+  PrivateKey: RawByteString; const Password: SpiUtf8);
+var
+  chain: array of PCCERT_CONTEXT;
+  cert: PCCERT_CONTEXT;
+  ca: HCERTSTORE;
+  der, pkcs8: RawByteString;
+  labeltext, uuid: RawUtf8;
+  provider, container: SynUnicode;
+  info: CRYPT_KEY_PROV_INFO;
+  buf: TWinNCryptBuffer;
+  desc: TWinNCryptBufferDesc;
+  guid: TGuid;
+  pos, i: PtrInt;
+  acquired: HCRYPTPROV;
+  keyspec: cardinal;
+  freeprov: BOOL;
+begin
+  inherited Create;
+  if OSVersion < wSeven then
+    WinPemInvalid('CNG support unavailable');
+  fApi := TWinNCryptApi.Create;
+  if not fApi.Load(EOSSecurity) or
+     not Assigned(fApi.ImportKey) then
+    WinPemInvalid('CNG support unavailable');
+  pos := 1;
+  ca := nil;
+  try
+    fStore := CertOpenStore(PAnsiChar(CERT_STORE_PROV_MEMORY),
+      X509_ASN_ENCODING or PKCS_7_ASN_ENCODING, nil, 0, nil);
+    if fStore = nil then
+      WinPemCheck('CertOpenStore(memory)', GetLastError);
+    while WinCryptPemNext(CertificateChain, pos, labeltext, der) do
+    begin
+      if labeltext <> WIN_PEM_CERT then
+        WinPemInvalid('certificate label');
+      i := length(chain);
+      SetLength(chain, i + 1);
+      WinPemCheckBool('CertAddEncodedCertificateToStore',
+        CertAddEncodedCertificateToStore(fStore, X509_ASN_ENCODING,
+          pointer(der), length(der), CERT_STORE_ADD_USE_EXISTING, @chain[i]));
+      if (i > 0) and not WinPemIssuedBy(chain[i - 1], chain[i]) then
+        WinPemInvalid('certificate chain (expected leaf first, ordered issuers)');
+    end;
+    if chain = nil then
+      WinPemInvalid('empty certificate chain');
+    fCertificate := CertDuplicateCertificateContext(chain[0]);
+    if fCertificate = nil then
+      WinPemCheck('CertDuplicateCertificateContext', GetLastError);
+    pkcs8 := WinCryptPemPrivateKey(PrivateKey, Password, fCertificate);
+    provider := MS_KEY_STORAGE_PROVIDER;
+    WinPemCheck('CreateGUID', CreateGUID(guid));
+    UuidToText(guid, uuid);
+    container := 'mORMot-TLS-' + SynUnicode(uuid);
+    WinPemCheck('NCryptOpenStorageProvider', fApi.OpenStorageProvider(
+      fProvider, pointer(provider), 0));
+    buf.cbBuffer := (length(container) + 1) * SizeOf(WideChar);
+    buf.BufferType := NCRYPTBUFFER_PKCS_KEY_NAME;
+    buf.pvBuffer := pointer(container);
+    desc.ulVersion := 0;
+    desc.cBuffers := 1;
+    desc.pBuffers := @buf;
+    // Unique current-user KSP container, no overwrite and no export policy.
+    WinPemCheck('NCryptImportKey(PKCS#8)', fApi.ImportKey(fProvider, nil,
+      'PKCS8_PRIVATEKEY', @desc, fKey, pointer(pkcs8), length(pkcs8),
+      NCRYPT_SILENT_FLAG));
+    FillCharFast(info, SizeOf(info), 0);
+    info.pwszContainerName := pointer(container);
+    info.pwszProvName := pointer(provider);
+    // dwProvType=0 and dwKeySpec=0 identify a native CNG key; the
+    // acquisition API (not the provider info) returns CERT_NCRYPT_KEY_SPEC.
+    info.dwFlags := NCRYPT_SILENT_FLAG;
+    WinPemCheckBool('CertSetCertificateContextProperty',
+      CertSetCertificateContextProperty(fCertificate, CERT_KEY_PROV_INFO_PROP_ID,
+        0, @info));
+    acquired := nil;
+    keyspec := 0;
+    freeprov := false;
+    WinPemCheckBool('CryptAcquireCertificatePrivateKey(compare)',
+      CryptAcquireCertificatePrivateKey(fCertificate,
+        CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG or CRYPT_ACQUIRE_COMPARE_KEY_FLAG or
+        CRYPT_ACQUIRE_SILENT_FLAG, nil, acquired, keyspec, freeprov));
+    if freeprov and
+       (acquired <> nil) then
+      if keyspec = CERT_NCRYPT_KEY_SPEC then
+        fApi.FreeObject(acquired)
+      else if CryptoApi.Available then
+        CryptoApi.ReleaseContext(acquired, 0);
+    if (acquired = nil) or
+       (keyspec <> CERT_NCRYPT_KEY_SPEC) then
+      WinPemInvalid('CNG private key');
+    // Schannel/LSASS may build its outgoing chain outside our process. Cache
+    // only supplied, signature-linked, non-self-signed intermediates in the
+    // current user's CA store, never in ROOT or in the client trust store.
+    // These are public shared cache entries; do not remove them at shutdown.
+    for i := 1 to high(chain) do
+    begin
+      cert := chain[i];
+      if WinPemIssuedBy(cert, cert) then
+        continue;
+      if ca = nil then
+      begin
+        ca := CertOpenStore(PAnsiChar(CERT_STORE_PROV_SYSTEM_W), 0, nil,
+          CERT_SYSTEM_STORE_CURRENT_USER, PWideChar(SynUnicode('CA')));
+        if ca = nil then
+          WinPemCheck('CertOpenStore(CurrentUser CA)', GetLastError);
+      end;
+      WinPemCheckBool('CertAddEncodedCertificateToStore(CurrentUser CA)',
+        CertAddEncodedCertificateToStore(ca, X509_ASN_ENCODING,
+          pointer(cert^.pbCertEncoded), cert^.cbCertEncoded,
+          CERT_STORE_ADD_USE_EXISTING, nil));
+    end;
+  finally
+    FillZero(pkcs8);
+    for i := 0 to high(chain) do
+      if chain[i] <> nil then
+        CertFreeCertificateContext(chain[i]);
+    if ca <> nil then
+      CertCloseStore(ca, CERT_CLOSE_STORE_DEFAULT);
+  end;
+end;
+
+destructor TWinCertIdentity.Destroy;
+begin
+  // The caller must release all Schannel contexts and credentials first.
+  if fCertificate <> nil then
+    CertFreeCertificateContext(fCertificate);
+  if fStore <> nil then
+    CertCloseStore(fStore, CERT_CLOSE_STORE_DEFAULT);
+  if fKey <> nil then
+    if fApi.DeleteKey(fKey, NCRYPT_SILENT_FLAG) <> NO_ERROR then
+      fApi.FreeObject(NCRYPT_HANDLE(fKey));
+  if fProvider <> nil then
+    fApi.FreeObject(NCRYPT_HANDLE(fProvider));
+  fApi.Free;
+  inherited Destroy;
 end;
 
 
@@ -9114,6 +10210,68 @@ begin
     win_join := result;
   win_safe.UnLock;
 end;
+
+type
+  PDsRolePrimaryDomainInfoBasic = ^TDsRolePrimaryDomainInfoBasic;
+  TDsRolePrimaryDomainInfoBasic = record
+    MachineRole: DWord;
+    Flags: DWord;
+    DomainNameFlat: PWideChar;
+    DomainNameDns: PWideChar;
+    DomainForestName: PWideChar;
+    DomainGuid: TGuid;
+  end;
+
+const
+  DsRolePrimaryDomainInfoBasic = 1;
+
+var
+  dsrolelib: THandle;
+  DsRoleGetPrimaryDomainInformation: function(Server: PWideChar;
+    InfoLevel: DWord; var Buffer: PDsRolePrimaryDomainInfoBasic): TNetApiStatus; stdcall;
+  DsRoleFreeMemory: procedure(Buffer: pointer); stdcall;
+
+function WinPrimaryDomainInfo(var Info: TWinDomainInfo): boolean;
+var
+  p: PDsRolePrimaryDomainInfoBasic;
+begin
+  result := false;
+  Finalize(Info);
+  FillCharFast(Info, SizeOf(Info), 0);
+  if not DelayedProc(DsRoleFreeMemory, dsrolelib, netapi32,
+       'DsRoleFreeMemory') or
+     not DelayedProc(DsRoleGetPrimaryDomainInformation, dsrolelib, netapi32,
+       'DsRoleGetPrimaryDomainInformation') then
+    exit;
+  p := nil;
+  if (DsRoleGetPrimaryDomainInformation(
+       nil, DsRolePrimaryDomainInfoBasic, p) = ERROR_SUCCESS) and
+     (p <> nil) then
+    try
+      if p^.MachineRole > byte(high(TWinDomainRole)) then
+        exit;
+      Info.Role := TWinDomainRole(p^.MachineRole);
+      Info.Flags := p^.Flags;
+      Win32PWideCharToUtf8(p^.DomainNameDns,    Info.DomainName);
+      Win32PWideCharToUtf8(p^.DomainNameFlat,   Info.NetbiosDomain);
+      Win32PWideCharToUtf8(p^.DomainForestName, Info.ForestName);
+      if Info.Flags and DSROLE_PRIMARY_DOMAIN_GUID_PRESENT <> 0 then
+        Info.DomainGuid := p^.DomainGuid;
+      result := true;
+    finally
+      DsRoleFreeMemory(p);
+    end;
+end;
+
+function WinPrimaryAdDomainName: RawUtf8;
+var
+  info: TWinDomainInfo;
+begin
+  result := '';
+  if WinPrimaryDomainInfo(info) then
+    result := info.DomainName;
+end;
+
 
 function GetNamedSecurityInfoW(pObjectName: PWideChar; ObjectType,
   SecurityInfo: cardinal; ppsidOwner, ppsidGroup, ppDacl, ppSacl: pointer;

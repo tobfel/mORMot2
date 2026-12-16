@@ -14,8 +14,10 @@ uses
   mormot.core.os,
   mormot.core.unicode,
   mormot.core.text,
+  mormot.core.rtti,
   mormot.core.json,
   mormot.core.fmt,
+  mormot.core.log,
   mormot.core.test,
   mormot.tools.jop;
 
@@ -47,6 +49,8 @@ type
     procedure Yaml;
     /// XML nodes, native output conventions, preprocessing and conversion errors
     procedure Xml;
+    /// TOML tables, native conversions, preprocessing and conversion errors
+    procedure Toml;
     /// CSV input and native relational CSV output
     procedure Csv;
     /// all native tables, shared options, remarks, Markdown and escaping
@@ -57,6 +61,8 @@ type
     procedure Validation;
     /// include policy, insert behavior, empty failures, depth and counters
     procedure Includes;
+    /// strict file preprocessing, variable defaults and independent contexts
+    procedure PreprocessConfig;
     /// caller ownership, appending, large output and accumulating counters
     procedure Writers;
     /// BOM-aware loading, replacement, failure preservation and dry runs
@@ -144,12 +150,14 @@ begin
   fFolder := EnsureDirectoryExists(TemporaryFileName(WorkDir, 'jop-tests'));
   Check(fFolder <> '');
   Check(DirectoryExists(fFolder));
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
 end;
 
 procedure TTestCoreJop.CleanUp;
 var
   i: PtrInt;
 begin
+  TSynLog.Family.ExceptionIgnoreCurrentThread := false;
   // remove only the exact paths created or planned by this test case
   for i := high(fFiles) downto 0 do
     if FileExists(fFiles[i]) then
@@ -244,6 +252,11 @@ begin
   Check(JopFormatFromFileName('nested/document.XML', resolved));
   Check(resolved = jfXml);
   Check(JOP_FORMAT_EXTENSIONS[jfXml] = '.xml', JOP_FORMAT_EXTENSIONS[jfXml]);
+  Check(JopFormatFromName('ToMl', resolved));
+  Check(resolved = jfToml);
+  Check(JopFormatFromFileName('nested/config.TOML', resolved));
+  Check(resolved = jfToml);
+  Check(JOP_FORMAT_EXTENSIONS[jfToml] = '.toml', JOP_FORMAT_EXTENSIONS[jfToml]);
   Check(JopFormatFromName('JsOn5', resolved));
   Check(resolved = jfJson5);
   Check(JopFormatFromName('yml', resolved));
@@ -357,6 +370,14 @@ begin
   Reject('{a:[1,2}', o, jeInvalidJson);
   Reject('{a:1', o, jeInvalidJson);
   Reject('[1,2', o, jeInvalidJson);
+  Reject('hello', o, jeInvalidJson); // stand-alone unquoted value
+  Reject('{a:hello', o, jeInvalidJson);
+  Reject('[hello', o, jeInvalidJson);
+  Reject('$$'#10 +
+    'name = O''Reilly'#10 +
+    'obj = {text:''$(name)''}'#10 +
+    '$$'#10 +
+    '{$(obj)}', o, jePreprocess);
   // The default path follows the relaxed native reformatter, including
   // duplicate names. Structural validation is a separate, explicit option.
   Expect('{a:1,a:2}', '{"a":1,"a":2}', o);
@@ -365,6 +386,10 @@ begin
   include(o.Flags, jofValidateJson);
   Reject('{}{}', o, jeInvalidJson);
   Reject('true false', o, jeInvalidJson);
+  Reject('{"y":}', o, jeInvalidJson);
+  Reject('{y:}', o, jeInvalidJson);
+  Reject('[{"a":}]', o, jeInvalidJson);
+  Reject('{"a":  ,"b":1}', o, jeInvalidJson);
   exclude(o.Flags, jofValidateJson);
   for f := jfJson to jfYaml do
   begin
@@ -385,6 +410,7 @@ begin
   CheckEqual(restored, NUMERIC_STRINGS, 'numeric strings retain their types');
   o := JopOptions(jfHjson, jfJson, [jofCompact]);
   Expect('answer: 42'#10'name: hello'#10, '{"answer":42,"name":"hello"}', o);
+  Expect('answer: 42'#10'name: hello', '{"answer":42,"name":"hello"}', o);
   o.InputFormat := jfMorml;
   Expect('answer = 42'#10'name = hello'#10, '{"answer":42,"name":"hello"}', o);
   o := JopOptions(jfJsonC, jfJson, [jofCompact]);
@@ -606,6 +632,115 @@ begin
   end;
   o := JopOptions(jfXml, jfCsv);
   Expect('<r><name>Alice</name></r>', '__rowid,r.name'#10'1,Alice'#10, o);
+end;
+
+procedure TTestCoreJop.Toml;
+const
+  TOMLDOC = 'name = "Alice"'#10'count = 2'#10#10'[owner]'#10'id = 1'#10#10 +
+    '[[items]]'#10'a = 1'#10#10'[[items]]'#10'a = 2'#10;
+  JSONDOC = '{"name":"Alice","count":2,"owner":{"id":1},' +
+    '"items":[{"a":1},{"a":2}]}';
+var
+  o: TJopOptions;
+  stats: TJopStatistics;
+  output, info, yamlText: RawUtf8;
+  source, dest: TFileName;
+  ok: boolean;
+begin
+  o := JopOptions(jfToml, jfJson, [jofCompact]);
+  Expect(TOMLDOC, JSONDOC, o);
+  Expect('d = 1979-05-27'#10'A = 1'#10'a = 2.5',
+    '{"d":"1979-05-27","A":1,"a":2.5}', o);
+  Expect('', '{}', o); // a void TOML document is a void table
+  Expect('', '', JopOptions(jfToml, jfToml));
+  Expect('', '', JopOptions(jfToml, jfToml, [jofValidateJson]));
+  Expect('', JsonToYaml('{}'), JopOptions(jfToml, jfYaml));
+  Expect('{}', '', JopOptions(jfJson, jfToml));
+  Expect('a = inf'#10'b = nan'#10, 'a = inf'#10'b = nan'#10,
+    JopOptions(jfToml, jfToml));
+  o.Flags := [jofCompact, jofValidateJson];
+  Expect(TOMLDOC, JSONDOC, o);
+  // [tables] and [[arrays of tables]] are written back from any input
+  Expect(JSONDOC, TOMLDOC, JopOptions(jfJson, jfToml));
+  Expect('{"pi":3.14159265,"A":1,"a":2}',
+    'pi = 3.14159265'#10'A = 1'#10'a = 2'#10, JopOptions(jfJson, jfToml));
+  Expect(TOMLDOC, TOMLDOC, JopOptions(jfToml, jfToml));
+  Expect(TOMLDOC, TOMLDOC, JopOptions(jfToml, jfToml, [jofValidateJson]));
+  yamlText := TestJopProcess(TOMLDOC, jfToml, jfYaml);
+  CheckEqual(yamlText, JsonToYaml(JSONDOC));
+  Expect(yamlText, TOMLDOC, JopOptions(jfYaml, jfToml));
+  Expect('[r]'#10'name = "Alice"', XMLUTF8_HEADER + '<r><name>Alice</name></r>',
+    JopOptions(jfToml, jfXml));
+  Expect('<r><name>Alice</name></r>', '[r]'#10'name = "Alice"'#10,
+    JopOptions(jfXml, jfToml));
+  Expect('[r]'#10'name = "Alice"', '__rowid,r.name'#10'1,Alice'#10,
+    JopOptions(jfToml, jfCsv));
+  // converted text is data, including macro syntax: expansion is opt-in
+  o := JopOptions(jfToml, jfJson, [jofCompact]);
+  SetLength(o.Defines, 1);
+  o.Defines[0] := 'name=Alice';
+  Expect('name = "$(name)"', '{"name":"$(name)"}', o);
+  include(o.Flags, jofPreprocessInput);
+  Expect('name = "$(name)"', '{"name":"Alice"}', o);
+  include(o.Flags, jofNoExpand);
+  Expect('name = "$(name)"', '{"name":"$(name)"}', o);
+  Reject(TOMLDOC, JopOptions(jfToml, jfJsonC, [jofDebugComments]),
+    jeInvalidOptions);
+  // core parser errors clear public results and are counted as failed input
+  o := JopOptions(jfToml, jfJson, [jofCompact]);
+  FillCharFast(stats, SizeOf(stats), 0);
+  output := 'old output';
+  Check(TestJopProcess('a = 1'#10'a = 2', o, output, @stats, @info) =
+    jeInvalidToml);
+  CheckEqual(output, '');
+  Check(PosEx('line 2', info) > 0, 'native TOML error context');
+  CheckEqual(stats.FilesFailed, 1);
+  CheckEqual(stats.FilesSucceeded, 0);
+  CheckEqual(stats.InputBytes, length('a = 1'#10'a = 2'));
+  CheckEqual(stats.OutputBytes, 0);
+  Reject('a = ', o, jeInvalidToml);
+  Reject('a = "' + TestJopBytes('e9') + '"', o, jeInvalidToml);
+  Reject('a = 1'#0, o, jeEmbeddedNul);
+  include(o.Flags, jofValidateUtf8);
+  Reject('a = "' + TestJopBytes('e9') + '"', o, jeInvalidUtf8);
+  // what TOML can not store is an error, not a silently altered document
+  Reject('[1,2]', JopOptions(jfJson, jfToml), jeInvalidToml);
+  Reject('{"a":[null]}', JopOptions(jfJson, jfToml), jeInvalidToml);
+  // file extensions select TOML input and output
+  source := FileName('config.toml');
+  dest := FileName('config.json');
+  Check(FileFromString(TOMLDOC, source));
+  o := JopOptions(jfAuto, jfAuto, [jofCompact]);
+  ok := JopProcessFile(source, dest, o, nil, @info) = jeSuccess;
+  CheckUtf8(ok, info);
+  CheckEqual(RawUtf8FromFile(dest), JSONDOC);
+  source := FileName('restored.toml');
+  ok := JopProcessFile(dest, source, o, nil, @info) = jeSuccess;
+  CheckUtf8(ok, info);
+  CheckEqual(RawUtf8FromFile(source), TOMLDOC);
+  Check(FileFromString('a = ', source));
+  Check(JopProcessFile(source, dest, o) = jeInvalidToml);
+  CheckEqual(RawUtf8FromFile(dest), JSONDOC, 'existing output survives');
+  // the native writer represents {} by a zero-byte TOML file
+  Check(FileFromString('{}', dest));
+  Check(JopProcessFile(dest, source, o) = jeSuccess);
+  Check(FileExists(source));
+  CheckEqual(FileSize(source), 0);
+  FillCharFast(stats, SizeOf(stats), 0);
+  Check(JopProcessFile(source, dest, o, @stats) = jeSuccess);
+  CheckEqual(RawUtf8FromFile(dest), '{}');
+  CheckEqual(stats.FilesSucceeded, 1);
+  CheckEqual(stats.InputBytes, 0);
+  CheckEqual(stats.OutputBytes, 2);
+  // retain the conservative file API policy for BOM-only input
+  Check(FileFromString(TestJopBytes('efbbbf'), source));
+  Check(JopProcessFile(source, dest, o) = jeRead);
+  CheckEqual(RawUtf8FromFile(dest), '{}');
+  // an output-side TOML error must also preserve the existing destination
+  Check(FileFromString('{"a":[null]}', dest));
+  Check(FileFromString(TOMLDOC, source));
+  Check(JopProcessFile(dest, source, o) = jeInvalidToml);
+  CheckEqual(RawUtf8FromFile(source), TOMLDOC);
 end;
 
 procedure TTestCoreJop.Csv;
@@ -1005,6 +1140,79 @@ begin
   Reject('{'#10'$$'#10'include broken.json'#10'$$'#10'}', o, jePreprocess);
   Reject('{'#10'$$'#10'insert broken.json'#10'$$'#10'}', o, jePreprocess);
   Reject('$$'#10'insert trailing.json'#10'$$'#10, o, jePreprocess);
+end;
+
+procedure TTestCoreJop.PreprocessConfig;
+var
+  settings: TPreprocSettings;
+  actual: RawUtf8;
+
+  procedure ExpectFile(const Source, Expected: RawUtf8);
+  begin
+    WriteFile('config.hjson', Source);
+    CheckEqual(JsonPreprocessFromFile(FileName('config.hjson'), settings), Expected);
+  end;
+
+  procedure RejectFile(const Source, Expected: RawUtf8);
+  var
+    failed: boolean;
+  begin
+    WriteFile('config.hjson', Source);
+    failed := false;
+    try
+      actual := JsonPreprocessFromFile(FileName('config.hjson'), settings);
+    except
+      on E: EPreprocException do
+      begin
+        failed := true;
+        Check(Pos(string(Expected), E.Message) <> 0, E.Message);
+        Check(Pos('config.hjson', E.Message) <> 0, E.Message);
+      end;
+    end;
+    Check(failed, 'strict configuration should fail');
+  end;
+
+begin
+  FillCharFast(settings, SizeOf(settings), 0);
+  settings.Flags := [jppStrictInclude, jppStrictVariables, jppValidateUtf8,
+    jppJsonImplicitObject];
+  SetLength(settings.Defines, 6);
+  settings.Defines[0] := 'name=first';
+  settings.Defines[1] := 'name=last';
+  settings.Defines[2] := 'empty=';
+  settings.Defines[3] := 'port=8443';
+  settings.Defines[4] := 'path=C:\temp\"quoted"';
+  settings.Defines[5] := 'literal=$(missing)';
+  ExpectFile('name: $(name)'#10'port: $(port)', '{"name":"last","port":8443}');
+  ExpectFile('{v:$(empty|fallback)}', '{"v":""}');
+  ExpectFile('{v:$(path)}', '{"v":"C:\\temp\\\"quoted\""}');
+  ExpectFile('{v:$(literal)}', '{"v":"$(missing)"}');
+  ExpectFile('{v:$(missing|fallback)}', '{"v":"fallback"}');
+  ExpectFile('{v:$(name|$(missing))}', '{"v":"last"}');
+  ExpectFile('{v:$(missing|$(name))}', '{"v":"last"}');
+  ExpectFile('{v:$(missing|$(also|fallback))}', '{"v":"fallback"}');
+  ExpectFile('{v:$"hi $(name)",literal:"$(missing)"}',
+    '{"v":"hi last","literal":"$(missing)"}');
+  ExpectFile('[$ifdef missing$ $(missing) $else$ 1 $endif$]', '[1]');
+  ExpectFile('$$'#10'name=source'#10'$$'#10'{v:$(name)}', '{"v":"source"}');
+  ExpectFile('{v:$(name)}', '{"v":"last"}'); // independent file context
+  RejectFile('{v:$(missing)}', 'Missing variable missing');
+  RejectFile('{v:$"hi $(missing)"}', 'Missing variable missing');
+  RejectFile('{v:$(missing|$(also))}', 'Missing variable missing');
+  RejectFile('$$'#10'v=$(missing)'#10'$$'#10'{v:$(v)}', 'Missing variable missing');
+  RejectFile('{v:$(missing}', 'Invalid preprocessed JSON');
+  WriteFile('fragment.hjson', 'v:$(name)');
+  ExpectFile('{'#10'$$'#10'include fragment.hjson'#10'$$'#10'}', '{"v":"last"}');
+  RejectFile('{'#10'$$'#10'include missing.hjson'#10'$$'#10'}', 'file not found');
+  RejectFile('{'#10'$$'#10'include $(missing)'#10'$$'#10'}', 'Missing variable missing');
+  RejectFile('{}'#0'{}', 'zero byte');
+  RejectFile('{v:"' + TestJopBytes('e9') + '"}', 'UTF-8');
+  ExpectFile(TestJopBytes('efbbbf') + '{v:$(name)}', '{"v":"last"}');
+  exclude(settings.Flags, jppStrictVariables);
+  ExpectFile('{v:$(missing)}', '{"v":null}');
+  ExpectFile('{v:$"hi $(missing)"}', '{"v":"hi "}');
+  ExpectFile('{v:$(missing|$(also))}', '{"v":null}');
+  RejectFile('{v:$(missing}', 'Invalid preprocessed JSON');
 end;
 
 procedure TTestCoreJop.Writers;

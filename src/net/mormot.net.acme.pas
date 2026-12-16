@@ -21,10 +21,6 @@ interface
 
 {$I ..\mormot.defines.inc}
 
-{$ifdef USE_OPENSSL}
-
-// compile as a void unit if USE_OPENSSL is not defined
-
 uses
   sysutils,
   classes,
@@ -45,11 +41,13 @@ uses
   mormot.crypt.jwt,
   mormot.crypt.secure,
   mormot.crypt.factory,
-  mormot.lib.openssl11, // for per-domain-name PSSL_CTX certificates
+  mormot.crypt.x509, // register the native X.509 factory (OpenSSL is optional)
   mormot.net.sock,
   mormot.net.http,
   mormot.net.client, // for TJwsHttpClient
-  mormot.net.server; // for HTTP-01 challenge server
+  mormot.net.server, // for the standalone HTTP-01 challenge server
+  mormot.net.async,
+  mormot.net.proxy;
 
 
 { **************** JWS HTTP-client implementation }
@@ -126,8 +124,8 @@ type
   // - is called once before the challenge process with non void Key
   // - is called once after the challenge process with Key = '', so that
   // you can remove the challenge content (e.g. files) from your web server
-  // - should publish the Key content into the expected HTTP server URI, i.e.
-  // http://<Domain>/.well-known/acme-challenge/<Token>
+  // - should publish the Key content into the expected HTTP server URI,
+  // i.e. http://<Domain>/.well-known/acme-challenge/<Token>
   TOnAcmeChallenge = procedure(Sender: TObject;
     const Domain, Key, Token: RawUtf8) of object;
 
@@ -283,15 +281,18 @@ type
   protected
     fDomainJson, fReferenceCert, fSignedCert, fPrivKey: TFileName;
     fOwner: TAcmeLetsEncrypt;
-    fSslCtx: PSSL_CTX; // shared for all server connections
+    fCredential: TNetTlsCredential; // owns the current TLS generation
     fRedirectHttps: RawUtf8;
     fRenewing: boolean;
     fServerContextTix32: cardinal;
     fSignedCertTime, fPrivKeyTime: TUnixTime;
-    // internal method called by TAcmeLetsEncrypt.OnNetTlsAcceptServerName
-    function GetServerContext: PSSL_CTX;
-    function NewServerContext(const Cert, Key: TFileName): PSSL_CTX;
-    procedure ReplaceContext(New: PSSL_CTX);
+    // called under Safe by the standalone server's SNI selector
+    procedure GetServerCredential(out Credential: TNetTlsCredential);
+    procedure NewServerCredential(const CertFile, KeyFile: TFileName;
+      out Credential: TNetTlsCredential);
+    procedure ReplaceCredential(const Credential: TNetTlsCredential);
+    // validate staged files with the actual TLS provider before replacing them
+    procedure InstallCertificate(const TempCert, TempKey: TFileName);
   public
     /// initialize certificate management with Let's Encrypt of one domain
     // - aDomainFile is the ##.json of this domain to be read from disk
@@ -301,10 +302,28 @@ type
     // optionally with a "eab" member e.g. for ZeroSSL:
     // $ { .. , "eab":{"algo":"Sha256","kid":"xxx","mac_key":"zzzzz'}}
     constructor Create(aOwner: TAcmeLetsEncrypt; const aDomainFile: TFileName); reintroduce;
-    /// finalize the information of this domain certificate
-    destructor Destroy; override;
+    /// path of the deployed certificate chain
+    property CertificateFile: TFileName
+      read fSignedCert;
+    /// path of the deployed private key
+    property PrivateKeyFile: TFileName
+      read fPrivKey;
   end;
   TAcmeLetsEncryptClientObjArray = array of TAcmeLetsEncryptClient;
+
+  /// legacy external publication callback after the validated files are installed
+  // - called during renewal, outside of the client's lock
+  // - must not publish a new credential then raise an exception
+  TOnAcmeCertificateRenewed = procedure(Client: TAcmeLetsEncryptClient) of object;
+
+  /// prepare the external server's complete credential from the staged PEM pair
+  TOnAcmePrepareCredential = procedure(Client: TAcmeLetsEncryptClient;
+    const CertFile, KeyFile: TFileName; out Credential: TNetTlsCredential) of object;
+
+  /// publish the already prepared generation after both files are installed
+  // - must perform any fallible validation before swapping the generation
+  TOnAcmePublishCredential = procedure(Client: TAcmeLetsEncryptClient;
+    const Credential: TNetTlsCredential) of object;
 
   /// handle one or several Let's Encrypt - ZeroSSL domains certificates
   // - with automated generation and renewal
@@ -320,8 +339,14 @@ type
     fRenewBeforeEndDays: integer;
     fRenewWaitForSeconds: integer;
     fClientsRenewing: boolean;
+    fRenewThread: TLoggedWorkThread;
+    fRenewThreadSafe: TLightLock;
     fShutdown: boolean;
     fOnChallenge: TOnAcmeChallenge;
+    fOnCertificateRenewed: TOnAcmeCertificateRenewed;
+    fOnPrepareCredential: TOnAcmePrepareCredential;
+    fOnPublishCredential: TOnAcmePublishCredential;
+    fTlsPolicy: TNetTlsContext; // common standalone listener policy
     function GetClient(const ServerName: RawUtf8): TAcmeLetsEncryptClient;
     function GetClientLocked(const ServerName: RawUtf8): TAcmeLetsEncryptClient;
     procedure WaitUntilNotRenewing(const Context: ShortString);
@@ -347,10 +372,10 @@ type
     // - follow RenewWaitForSeconds timeout for each certificate
     // - this blocking process could take some time (several seconds per domain)
     procedure CheckCertificates(Sender: TObject);
-    /// low-level TOnNetTlsAcceptServerName event for the HTTPS server SNI
-    // - as supplied to THttpServerGeneric.SetTlsServerNameCallback()
-    function OnNetTlsAcceptServerName(Context: PNetTlsContext; TLS: pointer;
-      ServerName: PUtf8Char): pointer;
+    /// provider-independent SNI selection of a prepared certificate generation
+    // - unknown or absent SNI is rejected, as for the proxy's virtual hosts
+    function OnSelectCredential(const Name: RawUtf8; Context: PNetTlsContext;
+      var Tls: INetTls): integer;
     /// compute the challenge to be returned by the HTTP server on port 80
     // - ACME typical uri is '/.well-known/acme-challenge/<TOKEN>'
     function HttpServerChallenge(const domain, uri: RawUtf8;
@@ -403,10 +428,12 @@ type
     fHttpsServer: THttpServerGeneric;
     fNextCheckTix: Int64;
     fRedirectHttpsCount: integer; // how many active custom Redirect()
-    // (un)assign the TNetTlsContext.OnAcceptServerName callback to this instance
+    fSelectorInstalled: boolean;
+    // install the provider-neutral selector before the listener's TLS AfterBind
     procedure SetCallbackForLoadFromKeyStoreFolder(Enabled: boolean); override;
     // main entry point for all HTTP requests on port 80
     function OnHeaderParsed(Request: THttpServerSocket): THttpServerSocketGetRequestResult;
+    procedure Http01Response(var Http: THttpRequestContext);
     // will check twice a day if any certificate is to be renewed
     procedure OnAcceptIdle(Sender: TObject; Tix64: Int64);
   public
@@ -418,15 +445,32 @@ type
     // - a global aPrivateKeyPassword could be set to protect ##.key.pem files
     // - you can specify the associated main HTTPS server into aHttpsServer so
     // that our plain HTTP server will follow its configuration (e.g. logging)
+    // - set the socket TLS policy, then LoadFromKeyStoreFolder before TLS binding
+    // or exposing the listener; ACME must outlive that HTTPS listener
     // - by default, the port 80 HTTP server will consume a single thread, but
     // you can set e.g. aHttpServerThreadCount = 2 on a production server
     // - aPort can be set to something else than 80, e.g. behind a reverse proxy
-    // - will raise an exception if port 80 is not available for binding (e.g.
-    // if the user is not root on Linux/POSIX)
+    // - will raise an exception if port 80 is not available for binding
+    // (e.g. if the user is not root on Linux/POSIX)
     constructor Create(aLog: TSynLogClass; const aKeyStoreFolder: TFileName;
       const aDirectoryUrl, aAlgo: RawUtf8; const aPrivateKeyPassword: SpiUtf8;
       aHttpsServer: THttpServerGeneric = nil;
       aHttpServerThreadCount: integer = -1; const aPort: RawUtf8 = ''); reintroduce;
+    /// serve HTTP-01 and HTTPS redirects on an existing async server's extra port
+    // - for ACME-owned SNI, set the socket TLS policy then LoadFromKeyStoreFolder
+    // before AfterBind or the first connection; no legacy default certificate fallback
+    // - an empty aPort means port 80 on the same interface as HTTPS
+    // - the HTTPS server owns the returned instance and frees it at shutdown
+    // - HttpServer is nil; HttpsServer refers to the supplied server
+    // - supply aOnPrepare and aOnPublish together to manage external credentials
+    // (e.g. a proxy), or the legacy aOnRenewed alone; ACME leaves SNI untouched
+    constructor CreateAsync(aHttpsServer: THttpAsyncServer;
+      const aKeyStoreFolder: TFileName; const aPort: RawUtf8 = '';
+      const aDirectoryUrl: RawUtf8 = ''; const aAlgo: RawUtf8 = '';
+      const aPrivateKeyPassword: SpiUtf8 = '';
+      const aOnRenewed: TOnAcmeCertificateRenewed = nil;
+      const aOnPrepare: TOnAcmePrepareCredential = nil;
+      const aOnPublish: TOnAcmePublishCredential = nil);
     /// finalize the certificates management and the associated HTTP server
     destructor Destroy; override;
     /// customize the https URI to redirect from any request on port 80
@@ -446,9 +490,66 @@ type
 
 { **************** HTTP/HTTPS Fully Featured Multi-Host Web Server }
 
+type
+  /// optional ACME HTTP-01 settings for a native OpenSSL reverse proxy
+  TAcmeProxySettings = class(TSynPersistent)
+  protected
+    fKeyStoreFolder: TFileName;
+    fHttpPort, fDirectoryUrl, fKeyAlgo: RawUtf8;
+    fPrivateKeyPassword: SpiUtf8;
+    fRenewBeforeEndDays, fRenewWaitForSeconds: integer;
+  public
+    constructor Create; override;
+  published
+    property KeyStoreFolder: TFileName
+      read fKeyStoreFolder write fKeyStoreFolder;
+    property HttpPort: RawUtf8
+      read fHttpPort write fHttpPort;
+    property DirectoryUrl: RawUtf8
+      read fDirectoryUrl write fDirectoryUrl;
+    property KeyAlgo: RawUtf8
+      read fKeyAlgo write fKeyAlgo;
+    property PrivateKeyPassword: SpiUtf8
+      read fPrivateKeyPassword write fPrivateKeyPassword;
+    property RenewBeforeEndDays: integer
+      read fRenewBeforeEndDays write fRenewBeforeEndDays;
+    property RenewWaitForSeconds: integer
+      read fRenewWaitForSeconds write fRenewWaitForSeconds;
+  end;
+
+  /// virtual-host proxy settings with an optional top-level Acme object
+  TAcmeHttpProxySettings = class(THttpProxyServerSettings)
+  protected
+    fAcme: TAcmeProxySettings;
+  public
+    procedure LoadVirtualHosts(const FileName: TFileName); override;
+  published
+    property Acme: TAcmeProxySettings
+      read fAcme;
+  end;
+
+  /// add HTTP-01, HTTPS redirects and certificate renewal to a reverse proxy
+  // - pass a TAcmeHttpProxySettings instance to Create and set Acme.KeyStoreFolder
+  // - each ACME domain JSON must match one host's names and PEM destination paths
+  // - a host awaiting its first credential rejects TLS until issuance succeeds
+  TAcmeHttpProxyServer = class(THttpProxyServer)
+  protected
+    function AcmeSettings: TAcmeProxySettings;
+    function AcmeHostIndex(const CertFile, KeyFile: TFileName;
+      const Subjects: TRawUtf8DynArray): integer;
+    procedure AcmePrepareCredential(Client: TAcmeLetsEncryptClient;
+      const CertFile, KeyFile: TFileName; out Credential: TNetTlsCredential);
+    procedure AcmePublishCredential(Client: TAcmeLetsEncryptClient;
+      const Credential: TNetTlsCredential);
+    procedure LoadHostCertificate(HostIndex: integer); override;
+    procedure AfterServerStarted; override;
+  public
+    /// validate domain definitions without creating ACME accounts or listeners
+    procedure CheckConfig; override;
+  end;
+
 
 implementation
-
 
 
 { **************** JWS HTTP-client implementation }
@@ -470,7 +571,7 @@ begin
     fLog.Add.Log(sllTrace, '% = % %',
        [fUri, fStatus, KBNoSpace(length(fBody))], self);
   // the server includes a Replay-Nonce header field in every response
-  FindNameValue(fHeaders, 'REPLAY-NONCE: ', fNonce);
+  {%H-}FindNameValue(fHeaders, 'REPLAY-NONCE:', fNonce);
   // validate the response
   if not (fStatus in [HTTP_SUCCESS, HTTP_CREATED, HTTP_NOCONTENT]) then
   begin
@@ -532,7 +633,7 @@ begin
   Request(aUrl, 'POST', '', data, 'application/jose+json');
   result := GetNonceAndBody;
   if fKid = '' then
-    FindNameValue(fHeaders, 'LOCATION: ', fKid);
+    FindNameValue(fHeaders, 'LOCATION:', fKid);
 end;
 
 function TJwsHttpClient.Post(const aUrl: RawUtf8;
@@ -546,14 +647,14 @@ end;
 
 function AcmeTextToStatus(p: PUtf8Char): TAcmeStatus;
 begin
-  if IdemPChar(p, 'VALID') or   // request has been successfully validated
-     IdemPChar(p, 'READY') then // request is ready for the next step
-    result := asValid
-  else if IdemPChar(p, 'PENDING') or      // request is still being processed
-          IdemPChar(p, 'PROCESSING') then
-    result := asPending
+  case IdemPCharSep(p, 'VALID|READY|PENDING|PROCESSING|') of
+    0, 1:
+      result := asValid;
+    2, 3:
+      result := asPending;
   else
     result := asInvalid;
+  end;
 end;
 
 function ToText(status: TAcmeStatus): PShortString;
@@ -568,7 +669,7 @@ var
   i, j: PtrInt;
   typ, val: RawUtf8;
 begin
-  VarClear(result);
+  VarClear(result{%H-});
   TDocVariantData(result).InitFast(length(aSubjects), dvArray);
   for i := 0 to length(aSubjects) - 1 do
   begin
@@ -703,7 +804,7 @@ begin
   // A client creates a new account with the server by sending a POST
   // request to the server's newAccount URL
   req := FormatJson('{"termsOfServiceAgreed":true,"contact":[?]%}',
-      [eab], [fContact]);
+      [{%H-}eab], [fContact]);
   resp := fHttpClient.Post(fNewAccount, req);
   status := JsonDecode(pointer(resp), 'status', nil, {handlejsonobjarr=} true);
   if AcmeTextToStatus(pointer(status)) <> asValid then
@@ -796,9 +897,9 @@ var
   c: ^TAcmeChallenge;
 begin
   result := 0; // return how many pending
-  // The client indicates to the server that it is ready for the challenge
-  // validation by sending an empty body aJson = '{}'.
-  // If aJson = '' then client requests validation state
+  // the client indicates to the server that it is ready for the challenge
+  // validation by sending an empty body aJson = {}
+  // - if aJson = '' then the client requests validation state
   c := pointer(fChallenges);
   for i := 1 to length(fChallenges) do
   begin
@@ -900,6 +1001,9 @@ begin
     // Generate a new private key and its PKCS#10 Certificate Signing Request
     csr := PemToDer(fHttpClient.fCert.CertAlgo.CreateSelfSignedCsr(
       fSubjects, aPrivateKeyPassword, pk));
+    if (csr = '') or
+       (pk = '') then
+      EAcmeClient.RaiseU('ACME certificate factory cannot generate a CSR and key');
     // Before sending a POST request to the server, an ACME client needs to
     // have a fresh anti-replay nonce to put in the "nonce" header of the JWS
     fHttpClient.Head(fNewNonce);
@@ -937,9 +1041,8 @@ begin
     result := AcmeTextToStatus(v[0].Text);
     if result = asValid then
     begin
-      // The server has issued the certificate and provisioned its
-      // URL to the "certificate" field of the order.
-      // Download the certificate
+      // the server has issued the certificate and provisioned its
+      // URL to the "certificate" field of the order - download the certificate
       aCert := fHttpClient.Post(v[1].ToUtf8, '');
       if IsPem(aCert) then
         fLog.Add.Log(sllDebug, 'CompleteDomainRegistration cert=%',
@@ -1017,8 +1120,9 @@ begin
       log.Log(sllDebug, 'CompleteDomainRegistration=%', [ToText(result)^], self);
     if result = asValid then
       try
-        FileFromString(cert, OutSignedCert);
-        FileFromString(pk,   OutPrivateKey);
+        if not FileFromString(cert, OutSignedCert) or
+           not FileFromString(pk, OutPrivateKey) then
+          result := asInvalid;
       finally
         FillZero(cert);
         FillZero(pk);
@@ -1051,151 +1155,314 @@ end;
 
 { ********** Let's Encrypt - ZeroSSL TLS / HTTPS Encryption Certificates Support }
 
+function LoadAcmeAccount(const Algo, Subject: RawUtf8;
+  const FileName: TFileName): ICryptCert;
+var
+  factory, fallback: TCryptCertAlgo;
+  previous, check: ICryptCert;
+  saved, pem: RawByteString;
+  jwk: RawUtf8;
+  tmp: TFileName;
+
+  function LoadAccount(aFactory: TCryptCertAlgo;
+    const Data: RawByteString): ICryptCert;
+  begin
+    result := nil;
+    if aFactory = nil then
+      exit;
+    try
+      result := aFactory.Load(Data, cccCertWithPrivateKey);
+      if (result <> nil) and not result.HasPrivateSecret then
+        result := nil;
+    except
+      result := nil;
+    end;
+  end;
+
+begin
+  factory := CertAlgo(Algo);
+  if factory = nil then
+    EAcmeLetsEncrypt.RaiseUtf8('Unsupported ACME certificate factory %', [Algo]);
+  try
+    if FileExists(FileName) then
+    begin
+      saved := StringFromFile(FileName);
+      result := LoadAccount(factory, saved);
+      if result = nil then
+      begin
+        // the preferred factory may have changed since a PKCS#12 account was
+        // written - use the best registered factory to migrate without rekeying
+        fallback := CryptCert[factory.AsymAlgo];
+        if fallback <> factory then
+          previous := LoadAccount(fallback, saved);
+        if previous = nil then
+          EAcmeLetsEncrypt.RaiseUtf8(
+            'Cannot load ACME account %: convert it to PEM using the original factory',
+            [FileName]);
+        pem := previous.Save(cccCertWithPrivateKey, '', ccfPem);
+        result := LoadAccount(factory, pem);
+        if (result = nil) or 
+           (result.JwkCompute <> previous.JwkCompute) then
+          EAcmeLetsEncrypt.RaiseUtf8('Cannot migrate ACME account %', [FileName]);
+      end
+      else if IsPem(saved) then
+      begin
+        if result.JwkCompute = '' then
+          EAcmeLetsEncrypt.RaiseUtf8('Invalid ACME account %', [FileName]);
+        exit; // a valid portable account need not be rewritten
+      end
+      else
+        pem := result.Save(cccCertWithPrivateKey, '', ccfPem);
+    end
+    else
+    begin
+      result := factory.Generate([cuDigitalSignature], Subject, nil, 3650);
+      if (result = nil) or not result.HasPrivateSecret then
+        EAcmeLetsEncrypt.RaiseUtf8('Cannot generate ACME account %', [FileName]);
+      pem := result.Save(cccCertWithPrivateKey, '', ccfPem);
+    end;
+    jwk := result.JwkCompute;
+    check := LoadAccount(factory, pem);
+    if (jwk = '') or
+       (check = nil) or
+       (check.JwkCompute <> jwk) or
+       not IsPem(pem) then
+      EAcmeLetsEncrypt.RaiseUtf8('Invalid PEM serialization of ACME account %', [FileName]);
+    // ReplaceFile replaces the original on both Windows and POSIX: a failed
+    // write/rename must not destroy the only copy of an existing account
+    tmp := FileName + '.tmp';
+    try
+      if not FileFromString(pem, tmp) or
+         not ReplaceFile(tmp, FileName) then
+        EAcmeLetsEncrypt.RaiseUtf8('Cannot persist ACME account %', [FileName]);
+    finally
+      DeleteFile(tmp);
+    end;
+  finally
+    FillZero(saved);
+    FillZero(pem);
+  end;
+end;
+
+
 { TAcmeLetsEncryptClient }
+
+procedure ReadAcmeDomain(const FileName: TFileName;
+  out Subjects: TRawUtf8DynArray; out Contact, Kid, MacKey: RawUtf8;
+  out EabAlgo: TSignAlgo);
+var
+  dom: TDocVariantData;
+  json, algo: RawUtf8;
+  eab: PDocVariantData;
+begin
+  json := StringFromFile(FileName);
+  dom.InitJsonInPlace(pointer(json), []);
+  dom.A['subjects'].ToRawUtf8DynArray(Subjects);
+  if Subjects = nil then
+    EAcmeLetsEncrypt.RaiseUtf8('Missing ACME subjects in %', [FileName]);
+  Contact := dom.U['contact'];
+  if Contact = '' then
+    EAcmeLetsEncrypt.RaiseUtf8('Missing ACME contact in %', [FileName]);
+  if dom.GetAsDocVariant('eab', eab) then
+  begin
+    algo := eab^.U['algo'];
+    if not TextToSignAlgo(algo, EabAlgo) then
+      EAcmeLetsEncrypt.RaiseUtf8('Unsupported ACME eab.algo in %', [FileName]);
+    Kid := eab^.U['kid'];
+    MacKey := eab^.U['mac_key'];
+  end;
+end;
 
 constructor TAcmeLetsEncryptClient.Create(
   aOwner: TAcmeLetsEncrypt; const aDomainFile: TFileName);
 var
   local: ICryptCert;
-  dom: TDocVariantData;
-  json, cont: RawUtf8;
+  cont: RawUtf8;
   sub: TRawUtf8DynArray;
-  eab: PDocVariantData;
-  algo: RawUtf8;
 begin
   fOwner := aOwner;
   fDomainJson    := aDomainFile + '.json';
   fReferenceCert := aDomainFile + '.acme.pem';
   fSignedCert    := aDomainFile + '.crt.pem';
   fPrivKey       := aDomainFile + '.key.pem';
-  // load the main domain.json global parameters
-  json := StringFromFile(fDomainJson);
-  fOwner.fLog.Add.Log(sllTrace, 'Create(%) %', [aDomainFile, json], self);
-  dom.InitJsonInPlace(pointer(json), []);
-  dom.A['subjects'].ToRawUtf8DynArray(sub);
-  if sub = nil then
-    EAcmeLetsEncrypt.RaiseUtf8(
-      '%.Create: void "subjects":[] in %', [self, fDomainJson]);
-  cont := dom.U['contact'];
-  if cont = '' then
-    EAcmeLetsEncrypt.RaiseUtf8(
-      '%.Create: missing "contact":"mailto:xx@yy.zz" in %',
-      [self, fDomainJson]);
-  if dom.GetAsDocVariant('eab', eab) then
-  begin
-    algo := eab^.U['algo'];
-    if not TextToSignAlgo(algo, fEabAlgo) then
-      EAcmeLetsEncrypt.RaiseUtf8(
-       '%.Create: unsupported "eab.algo":"%"', [self, algo]);
-    fEabKid    := eab^.U['kid'];
-    fEabMacKey := eab^.U['mac_key'];
-  end;
-  // load acme.pem local key (used to sign the JWK queries, not for TLS itself)
-  local := Cert(fOwner.fAlgo);
-  if local = nil then
-    EAcmeLetsEncrypt.RaiseUtf8('%.Create: unsupported %', [self, fOwner.fAlgo]);
-  if not FileExists(fSignedCert) or
-     not FileExists(fPrivKey) or
-     not local.LoadFromFile(fReferenceCert, cccCertWithPrivateKey) then
-  begin
-    fOwner.fLog.Add.Log(sllDebug, 'Create(%): invalid % -> recreate all',
-      [aDomainFile, fReferenceCert], self);
-    DeleteFile(fReferenceCert);
-    DeleteFile(fSignedCert);
-    DeleteFile(fPrivKey);
-    local.Generate([cuDigitalSignature], sub[0], nil, 3650);
-    local.SaveToFile(fReferenceCert, cccCertWithPrivateKey); // no password needed
-  end;
+  ReadAcmeDomain(fDomainJson, sub, cont, fEabKid, fEabMacKey, fEabAlgo);
+  // the account key signs JWK requests and is independent of the deployed TLS pair
+  local := LoadAcmeAccount(fOwner.fAlgo, sub[0], fReferenceCert);
   // initialize the process
   inherited Create(fOwner.fLog, local, fOwner.fDirectoryUrl,
     cont, RawUtf8ArrayToCsv(sub));
 end;
 
-destructor TAcmeLetsEncryptClient.Destroy;
-begin
-  ReplaceContext({new=}nil);
-  inherited Destroy;
-end;
-
-function TAcmeLetsEncryptClient.NewServerContext(const Cert, Key: TFileName): PSSL_CTX;
+procedure TAcmeLetsEncryptClient.NewServerCredential(
+  const CertFile, KeyFile: TFileName; out Credential: TNetTlsCredential);
 var
-  c, k: RawUtF8;
+  tls: TNetTlsContext;
 begin
-  StringToUtf8(Cert, c);
-  StringToUtf8(Key, k);
-  result := SSL_CTX_new_server(c);
-  try
-    result.SetCertificateFiles(c, k, fOwner.fPrivateKeyPassword);
-  except
-    result.Free; // release this invalid context on any EOpenSslNetTls
-    result := nil;
-  end;
-  fLog.Add.Log(sllTrace, 'NewServerContext=% for % and %',
-    [BOOL_STR[result <> nil], c, k], self);
+  tls := fOwner.fTlsPolicy;
+  tls.CertificateBin := StringFromFile(CertFile);
+  if tls.CertificateBin = '' then
+    EAcmeLetsEncrypt.RaiseUtf8('Missing ACME certificate %', [CertFile]);
+  if not FileExists(KeyFile) then
+    EAcmeLetsEncrypt.RaiseUtf8('Missing ACME private key %', [KeyFile]);
+  StringToUtf8(CertFile, tls.CertificateFile);
+  StringToUtf8(KeyFile, tls.PrivateKeyFile);
+  tls.CertificateRaw := nil;
+  tls.PrivateKeyRaw := nil;
+  tls.PrivatePassword := fOwner.fPrivateKeyPassword;
+  tls.OnPrivatePassword := nil;
+  PrepareNetTlsCredential(tls, fSubject[0], Credential);
 end;
 
-function TAcmeLetsEncryptClient.GetServerContext: PSSL_CTX;
+procedure TAcmeLetsEncryptClient.GetServerCredential(out Credential: TNetTlsCredential);
 var
   sc, pk: TUnixTime;
   tix32: cardinal;
+  next: TNetTlsCredential;
 begin
-  // client made fSafe.Lock and will eventually make fSafe.UnLock
-  sc := 0;
-  pk := 0;
+  // caller holds Safe: copy the retained provider, never a naked AcceptCert
+  Credential := fCredential;
   tix32 := GetTickSec;
-  // result <> nil will be attached to a TLS connection via SSL_set_SSL_CTX()
-  result := fSslCtx;
-  // immediate return from cache on a very active server or during renewal
   if fRenewing or
      (fServerContextTix32 = tix32) then
     exit;
-  fServerContextTix32 := tix32; // accessing files once per second is enough
-  if result <> nil then // we already have a PSSL_CTX: check it is still valid
-  begin
-    sc := FileAgeToUnixTimeUtc(fSignedCert); // ####.crt.pem
-    pk := FileAgeToUnixTimeUtc(fPrivKey);    // ####.key.pem
-    // unmodified key files will also return the cached PSSL_CTX (most often)
-    if (fSignedCertTime = sc) and
-       (fPrivKeyTime = pk) then
-      exit;
-    // missing key files would still return the cached PSSL_CTX
-    if (sc <= 0) or
-       (pk <= 0) then
-    begin
-      fLog.Add.Log(sllTrace, 'GetServerContext(%): unexpected %=% %=%',
-        [fSubjects, fSignedCert, sc, fPrivKey, pk], self);
-      exit;
-    end;
-  end;
-  // if we reached here, we have deprecated (or no) PSSL_CTX -> create one
-  result := NewServerContext(fSignedCert, fPrivKey);
-  if result <> nil then
-  begin
-    fSslCtx := result; // owned and cached - previous instance is leaked
-    if sc = 0 then
-      sc := FileAgeToUnixTimeUtc(fSignedCert); // ####.crt.pem
-    if pk = 0 then
-      pk := FileAgeToUnixTimeUtc(fPrivKey);   //  ####.key.pem
+  fServerContextTix32 := tix32;
+  sc := FileAgeToUnixTimeUtc(fSignedCert);
+  pk := FileAgeToUnixTimeUtc(fPrivKey);
+  if (sc <= 0) or
+     (pk <= 0) or
+     ((Credential.Provider <> nil) and
+      (fSignedCertTime = sc) and
+      (fPrivKeyTime = pk)) then
+    exit;
+  try
+    NewServerCredential(fSignedCert, fPrivKey, next);
+    fCredential := next;
     fSignedCertTime := sc;
     fPrivKeyTime := pk;
-  end
-  else
-    result := fSslCtx; // silently fallback to previous (maybe nil) PSSL_CTX
+    Credential := next;
+  except
+    on E: Exception do
+      fLog.Add.Log(sllWarning, 'GetServerCredential(%): %', [fSubjects, E], self);
+      // a broken external replacement must not discard the previous generation
+  end;
 end;
 
-procedure TAcmeLetsEncryptClient.ReplaceContext(New: PSSL_CTX);
+procedure TAcmeLetsEncryptClient.ReplaceCredential(const Credential: TNetTlsCredential);
 var
-  old: PSSL_CTX;
+  {%H-}previous: INetTls;
+  sc, pk: TUnixTime;
 begin
+  sc := FileAgeToUnixTimeUtc(fSignedCert);
+  pk := FileAgeToUnixTimeUtc(fPrivKey);
   fSafe.Lock;
   try
-    old := fSslCtx;
-    fSslCtx := New;
+    previous := fCredential.Provider;
+    fCredential := Credential;
+    fSignedCertTime := sc;
+    fPrivKeyTime := pk;
   finally
     fSafe.UnLock;
   end;
-  if old <> nil then
-    old.Free;
+  previous := nil;
+end;
+
+procedure TAcmeLetsEncryptClient.InstallCertificate(const TempCert, TempKey: TFileName);
+var
+  leaf: ICryptCert;
+  names: TRawUtf8DynArray;
+  credential: TNetTlsCredential;
+  bakCert, bakKey: TFileName;
+  savedCert, savedKey, newCert, newKey, restored: boolean;
+  i: PtrInt;
+
+  procedure MoveFile(const Source, Dest: TFileName);
+  begin
+    if not RenameFile(Source, Dest) then
+      EAcmeLetsEncrypt.RaiseUtf8('ACME cannot rename % to %', [Source, Dest]);
+  end;
+
+  function Restore(const Backup, Dest: TFileName;
+    Saved, Installed: boolean): boolean;
+  begin
+    if Saved then
+      result := ReplaceFile(Backup, Dest) // replaces any newly installed file
+    else if Installed then
+      result := DeleteFile(Dest)
+    else
+      result := true;
+  end;
+
+begin
+  leaf := Cert(fOwner.fAlgo);
+  if (leaf = nil) or
+     not leaf.LoadFromFile(TempCert) or
+     not leaf.IsValidDate then
+    EAcmeLetsEncrypt.RaiseUtf8('Invalid ACME leaf certificate %', [TempCert]);
+  names := leaf.GetSubjects;
+  if length(names) <> length(fSubject) then
+    EAcmeLetsEncrypt.RaiseUtf8('ACME certificate has unexpected subjects: %', [fSubjects]);
+  for i := 0 to high(fSubject) do
+    if FindPropName(pointer(names), fSubject[i], length(names)) < 0 then
+      EAcmeLetsEncrypt.RaiseUtf8('ACME certificate is missing subject %', [fSubject[i]]);
+  // prepare the REAL credential (including the proxy's client CA and mTLS
+  // policy) using temporary files. Do not construct a second TLS context
+  if Assigned(fOwner.fOnPrepareCredential) then
+    fOwner.fOnPrepareCredential(self, TempCert, TempKey, credential)
+  else
+    NewServerCredential(TempCert, TempKey, credential);
+  if (credential.Provider = nil) or
+     (credential.Context.AcceptCert = nil) then
+    EAcmeLetsEncrypt.RaiseU('ACME did not prepare a TLS credential');
+  StringToUtf8(fSignedCert, credential.Context.CertificateFile);
+  StringToUtf8(fPrivKey, credential.Context.PrivateKeyFile);
+  bakCert := fSignedCert + '.acme-bak';
+  bakKey := fPrivKey + '.acme-bak';
+  if FileExists(bakCert) or FileExists(bakKey) then
+    EAcmeLetsEncrypt.RaiseUtf8('ACME recovery required: backup exists for %', [fSubjects]);
+  savedCert := false;
+  savedKey := false;
+  newCert := false;
+  newKey := false;
+  try
+    if FileExists(fSignedCert) then
+    begin
+      MoveFile(fSignedCert, bakCert);
+      savedCert := true;
+    end;
+    if FileExists(fPrivKey) then
+    begin
+      MoveFile(fPrivKey, bakKey);
+      savedKey := true;
+    end;
+    MoveFile(TempCert, fSignedCert);
+    newCert := true;
+    MoveFile(TempKey, fPrivKey);
+    newKey := true;
+    // all fallible work is done before the atomic publication by the owner
+    if fOwner.fShutdown then
+      EAcmeLetsEncrypt.RaiseU('ACME is shutting down');
+    if Assigned(fOwner.fOnPublishCredential) then
+      fOwner.fOnPublishCredential(self, credential)
+    else if Assigned(fOwner.fOnCertificateRenewed) then
+      fOwner.fOnCertificateRenewed(self) // compatibility with external callers
+    else
+      ReplaceCredential(credential);
+  except
+    restored := Restore(bakCert, fSignedCert, savedCert, newCert);
+    if not Restore(bakKey, fPrivKey, savedKey, newKey) then
+      restored := false;
+    if not restored then
+      fLog.Add.Log(sllLastError, 'ACME rollback failed for %: keep .acme-bak files',
+        [fSubjects], self);
+    raise;
+  end;
+  // do not roll back a successful publication if backup cleanup fails
+  if savedCert and
+     not DeleteFile(bakCert) then
+    fLog.Add.Log(sllWarning, 'ACME cannot delete backup %', [bakCert], self);
+  if savedKey and
+     not DeleteFile(bakKey) then
+    fLog.Add.Log(sllWarning, 'ACME cannot delete backup %', [bakKey], self);
 end;
 
 
@@ -1219,6 +1486,7 @@ begin
     fDirectoryUrl := aDirectoryUrl;
   fKeyStoreFolder := EnsureDirectoryExists(aKeyStoreFolder, EAcmeLetsEncrypt);
   fPrivateKeyPassword := aPrivateKeyPassword;
+  InitNetTlsContext(fTlsPolicy, {server=}true);
   fRenewWaitForSeconds := 30;
   fRenewBeforeEndDays := 30;
 end;
@@ -1237,7 +1505,10 @@ end;
 
 destructor TAcmeLetsEncrypt.Destroy;
 begin
+  fRenewThreadSafe.Lock;
   fShutdown := true; // set flag to abort any background task
+  fRenewThreadSafe.UnLock;
+  FreeAndNil(fRenewThread); // joins even a worker which has not started yet
   if fClientsRenewing then
     WaitUntilNotRenewing('Destroy');
   FillZero(fPrivateKeyPassword);
@@ -1249,39 +1520,49 @@ procedure TAcmeLetsEncrypt.LoadFromKeyStoreFolder;
 var
   f: TSearchRec;
   fn: TFileName;
+  next: TAcmeLetsEncryptClientObjArray;
+  i: PtrInt;
   log: ISynLog;
 begin
   fLog.EnterLocal(log, self, 'LoadFromKeyStoreFolder');
   if fShutdown then
     exit;
   if fClientsRenewing then
-    WaitUntilNotRenewing('LoadFromKeyStoreFolder'); // paranoid
+    WaitUntilNotRenewing('LoadFromKeyStoreFolder');
   if fShutdown then
     exit;
-  SetCallbackForLoadFromKeyStoreFolder({enabled=}false);
   fSafe.WriteLock;
   try
-    ObjArrayClear(fClient);
-    if FindFirst(fKeyStoreFolder + '*.json', faAnyFile, f) = 0 then
-    begin
-      repeat
-         if SearchRecValidFile(f, {includehidden=}true) then
-           try
-             fn := fKeyStoreFolder + GetFileNameWithoutExt(f.Name);
-             ObjArrayAdd(fClient, TAcmeLetsEncryptClient.Create(self, fn));
-             if Assigned(log) then
-               log.Log(sllDebug, 'LoadFromKeyStoreFolder: added %', [fn], self);
-           except
-             on E: Exception do
-             begin
-               RenameFile(fn, fn + '.invalid'); // don't try it again
-               if Assigned(log) then
-                 log.Log(sllWarning, 'LoadFromKeyStoreFolder: renamed as ' +
-                   '%.invalid after %', [fn, PClass(E)^], self);
-             end;
-           end;
-      until FindNext(f) <> 0;
-      FindClose(f);
+    if fClientsRenewing then
+      EAcmeLetsEncrypt.RaiseU('Cannot reload ACME domains during renewal');
+    try
+      if FindFirst(fKeyStoreFolder + '*.json', faAnyFile, f) = 0 then
+      try
+        repeat
+          if SearchRecValidFile(f, {includehidden=}true) then
+          begin
+            fn := fKeyStoreFolder + GetFileNameWithoutExt(f.Name);
+            ObjArrayAdd(next, TAcmeLetsEncryptClient.Create(self, fn));
+            if Assigned(log) then
+              log.Log(sllDebug, 'LoadFromKeyStoreFolder: added %', [fn], self);
+          end;
+        until FindNext(f) <> 0;
+      finally
+        FindClose(f);
+      end;
+      // an unreadable account is a configuration error, not a reason to
+      // silently drop a domain or generate a different ACME account:
+      // no new GetClientLocked can enter while we own the write lock
+      for i := 0 to high(fClient) do
+      begin
+        fClient[i].Safe.Lock;
+        fClient[i].Safe.UnLock;
+      end;
+      ObjArrayClear(fClient);
+      fClient := next;
+      next := nil;
+    finally
+      ObjArrayClear(next);
     end;
   finally
     fSafe.WriteUnLock;
@@ -1298,7 +1579,6 @@ var
   i: PtrInt;
   c: TAcmeLetsEncryptClient;
   cc: ICryptCert;
-  ctx: PSSL_CTX;
   sub: RawUtf8;
   needed: TRawUtf8DynArray; // no long standing fSafe.Lock
   expired: TDateTime;
@@ -1328,7 +1608,8 @@ begin
         continue; // paranoid
       sub := c.Subject[0];
       if GetClient(sub) = c then // avoid duplicated names confusion
-        if not cc.LoadFromFile(c.fSignedCert) or // needs generation
+        if not FileExists(c.fPrivKey) or // incomplete certificate pair
+           not cc.LoadFromFile(c.fSignedCert) or // needs generation
            (cc.GetNotAfter < expired) then       // needs renewal
           AddRawUtf8(needed, sub);
     end;
@@ -1350,6 +1631,7 @@ begin
     fSafe.WriteUnLock;
   end;
   // renew all needed certifiates
+  res := asInvalid;
   try
     for i := 0 to length(needed) - 1 do
     begin
@@ -1365,41 +1647,46 @@ begin
       end;
       c.fRenewing := true;
       c.Safe.UnLock; // allow e.g. HttpServerChallenge() background lookup
+      tmpCert := c.fSignedCert + '.tmp';
+      tmpKey := c.fPrivKey + '.tmp';
       try
-        tmpCert := c.fSignedCert + '.tmp'; // apply challenge on transient files
-        tmpKey  := c.fPrivKey    + '.tmp';
-        res := c.RegisterAndWait(nil, tmpCert, tmpKey, fPrivateKeyPassword,
-                 fRenewWaitForSeconds, @fShutdown);
-        if (res = asValid) and
-           not fShutdown then
-        begin
-          // validate these new certificate and private key
-          res := asInvalid;
-          ctx := c.NewServerContext(tmpCert, tmpKey);
-          if ctx <> nil then
-            // we can safely replace the main files
-            DeleteFile(c.fSignedCert);
-            DeleteFile(c.fPrivKey);
-            if RenameFile(tmpCert, c.fSignedCert) and
-               RenameFile(tmpKey, c.fPrivKey) then
+        try
+          // do not accidentally validate leftover files from an earlier failure
+          if (FileExists(tmpCert) and
+              not DeleteFile(tmpCert)) or
+             (FileExists(tmpKey) and
+              not DeleteFile(tmpKey)) then
+            EAcmeLetsEncrypt.RaiseUtf8('Cannot remove stale ACME staging files for %',
+              [needed[i]]);
+          res := c.RegisterAndWait(nil, tmpCert, tmpKey, fPrivateKeyPassword,
+                   fRenewWaitForSeconds, @fShutdown);
+          if res = asValid then
+          begin
+            res := asInvalid;
+            if not fShutdown then
             begin
-              // GetServerContext should now use this new context
-              c.ReplaceContext(ctx);
+              c.InstallCertificate(tmpCert, tmpKey);
               res := asValid;
-            end
-            else
-            begin
-              if Assigned(log) then
-                log.Log(sllLastError,
-                  'CheckCertificates(%): impossible to replace % and %',
-                  [needed[i], c.fSignedCert, c.fPrivKey], self);
-              ctx.Free;
             end;
+          end;
+        except
+          on E: Exception do
+          begin
+            res := asInvalid;
+            if Assigned(log) then
+              log.Log(sllWarning, 'CheckCertificates(%): %', [needed[i], E], self);
+          end;
         end;
-      except
-        res := asInvalid;
+      finally
+        DeleteFile(tmpCert);
+        DeleteFile(tmpKey);
+        c.Safe.Lock;
+        try
+          c.fRenewing := false;
+        finally
+          c.Safe.UnLock;
+        end;
       end;
-      c.fRenewing := false;
       if Assigned(log) then
         log.Log(sllTrace, 'CheckCertificates: % = %',
           [needed[i], ToText(res)^], self);
@@ -1411,7 +1698,20 @@ end;
 
 procedure TAcmeLetsEncrypt.CheckCertificatesBackground;
 begin
-  TLoggedWorkThread.Create(fLog, 'CheckCertificates', self, CheckCertificates);
+  fRenewThreadSafe.Lock;
+  try
+    if fShutdown then
+      exit;
+    if fRenewThread <> nil then
+      if fRenewThread.Finished then
+        FreeAndNil(fRenewThread)
+      else
+        exit;
+    fRenewThread := TLoggedWorkThread.Create(fLog, 'CheckCertificates',
+      self, CheckCertificates, {suspended=}false, {ManualWaitForAndFree=}true);
+  finally
+    fRenewThreadSafe.UnLock;
+  end;
 end;
 
 function TAcmeLetsEncrypt.GetClient(
@@ -1444,24 +1744,45 @@ begin
   end;
 end;
 
-function TAcmeLetsEncrypt.OnNetTlsAcceptServerName(Context: PNetTlsContext;
-  TLS: pointer; ServerName: PUtf8Char): pointer;
+function TAcmeLetsEncrypt.OnSelectCredential(const Name: RawUtf8;
+  Context: PNetTlsContext; var Tls: INetTls): integer;
 var
+  i: PtrInt;
   client: TAcmeLetsEncryptClient;
-  name: RawUtf8;
+  credential: TNetTlsCredential;
 begin
-  result := nil;
-  if (fClient = nil) or
-     (ServerName = nil) then
+  result := 0;
+  Tls := nil;
+  if (Context = nil) or
+     not IsDnsHostName(pointer(Name)) or
+     (StrLen(pointer(Name)) <> length(Name)) then
     exit;
-  FastSetString(name, ServerName, StrLen(ServerName));
-  client := GetClientLocked(name); // case-insensitive search
-  if client <> nil then
-    try
-      result := client.GetServerContext; // returns the cached PSSL_CTX
-    finally
-      client.Safe.UnLock;
-    end
+  // keep the domain array and its index stable until the provider is retained
+  fSafe.ReadLock;
+  try
+    for i := 0 to high(fClient) do
+    begin
+      client := fClient[i];
+      if client.MatchAny(Name) then
+      begin
+        client.Safe.Lock;
+        try
+          client.GetServerCredential(credential);
+          if credential.Provider <> nil then
+          begin
+            Tls := credential.Provider;
+            Context^ := credential.Context;
+            result := i + 1;
+          end;
+        finally
+          client.Safe.UnLock;
+        end;
+        exit;
+      end;
+    end;
+  finally
+    fSafe.ReadUnLock;
+  end;
 end;
 
 const
@@ -1500,38 +1821,37 @@ end;
 
 { TAcmeLetsEncryptServer }
 
+function AcmeHttpPort(Https: THttpServerGeneric; const Port: RawUtf8): RawUtf8;
+var
+  address: RawUtf8;
+begin
+  result := Port;
+  if result = '' then
+    result := '80';
+  if (Https is THttpServerSocketGeneric) and
+     (PosExChar(':', result) = 0) then
+  begin
+    SplitRight(THttpServerSocketGeneric(Https).SockPort, ':', @address);
+    if address <> '' then
+      result := address + ':' + result;
+  end;
+end;
+
 constructor TAcmeLetsEncryptServer.Create(aLog: TSynLogClass;
   const aKeyStoreFolder: TFileName; const aDirectoryUrl, aAlgo: RawUtf8;
   const aPrivateKeyPassword: SpiUtf8; aHttpsServer: THttpServerGeneric;
   aHttpServerThreadCount: integer; const aPort: RawUtf8);
 var
   opt: THttpServerOptions;
-  i: PtrInt;
-  p, hp: RawUtf8;
+  p: RawUtf8;
   log: ISynLog;
 begin
-  // prepare the needed information for our HTTP server (on port 80 by default)
-  p := aPort;
-  if p = '' then
-    p := '80';
+  fHttpsServer := aHttpsServer;
+  p := AcmeHttpPort(aHttpsServer, aPort);
   opt := [hsoBan40xIP, hsoNoXPoweredHeader];
-  if aHttpsServer <> nil then
-  begin
-    // retrieve some information from the main HTTPS server
-    fHttpsServer := aHttpsServer;
-    // bind to the same interface/IP
-    if fHttpsServer.InheritsFrom(THttpServerSocketGeneric) then
-    begin
-      hp := THttpServerSocketGeneric(fHttpsServer).SockPort;
-      i := PosExChar(':', hp);
-      if (i <> 0) and
-         (PosExChar(':', p) = 0) then
-        p := copy(hp, 1, i) + p; // e.g. 'IP:443' into 'IP:80'
-    end;
-    // enable logging also into an "access80.log" file
-    if hsoEnableLogging in fHttpsServer.Options then
-      include(opt, hsoEnableLogging);
-  end;
+  if (fHttpsServer <> nil) and
+     (hsoEnableLogging in fHttpsServer.Options) then
+    include(opt, hsoEnableLogging); // also write "access80.log"
   // start a basic HTTP server on port 80
   aLog.EnterLocal(log, 'Create: start THttpServer on %', [p], self);
   fHttpServer := THttpServer.Create(p, nil, nil, 'Acme Server',
@@ -1558,6 +1878,33 @@ begin
   // log the current state
   if Assigned(log) then
     log.Log(sllTrace, self);
+end;
+
+constructor TAcmeLetsEncryptServer.CreateAsync(aHttpsServer: THttpAsyncServer;
+  const aKeyStoreFolder: TFileName; const aPort, aDirectoryUrl, aAlgo: RawUtf8;
+  const aPrivateKeyPassword: SpiUtf8; const aOnRenewed: TOnAcmeCertificateRenewed;
+  const aOnPrepare: TOnAcmePrepareCredential; const aOnPublish: TOnAcmePublishCredential);
+begin
+  if (aHttpsServer = nil) or
+     not (hsoEnableTls in aHttpsServer.Options) or
+     (aHttpsServer.Sock = nil) then
+    EAcmeLetsEncrypt.RaiseU('CreateAsync requires an HTTPS server');
+  if (Assigned(aOnPrepare) <> Assigned(aOnPublish)) or
+     (Assigned(aOnRenewed) and
+      Assigned(aOnPrepare)) then
+    EAcmeLetsEncrypt.RaiseU('Invalid ACME external credential callbacks');
+  if not Assigned(aOnRenewed) and not Assigned(aOnPrepare) and
+     (Assigned(aHttpsServer.Sock.TLS.OnSelectCredential) or
+      Assigned(aHttpsServer.Sock.TLS.OnAcceptServerName)) then
+    EAcmeLetsEncrypt.RaiseU('CreateAsync requires its own TLS credential selection');
+  inherited Create(aHttpsServer.LogClass, aKeyStoreFolder, aDirectoryUrl,
+    aAlgo, aPrivateKeyPassword);
+  fOnCertificateRenewed := aOnRenewed;
+  fOnPrepareCredential := aOnPrepare;
+  fOnPublishCredential := aOnPublish;
+  fHttpsServer := aHttpsServer;
+  aHttpsServer.AddHttpPort(AcmeHttpPort(aHttpsServer, aPort),
+    Http01Response, OnAcceptIdle, self);
 end;
 
 destructor TAcmeLetsEncryptServer.Destroy;
@@ -1590,74 +1937,71 @@ end;
 
 function TAcmeLetsEncryptServer.OnHeaderParsed(
   Request: THttpServerSocket): THttpServerSocketGetRequestResult;
+begin
+  Http01Response(Request.Http);
+  Request.SndLow(Request.Http.Content);
+  // no regular OnRequest() event or IP ban for an intercepted request
+  result := grIntercepted;
+end;
+
+procedure TAcmeLetsEncryptServer.Http01Response(var Http: THttpRequestContext);
 var
   client: TAcmeLetsEncryptClient;
-  body, redirect: RawUtf8;
+  host, port, body, redirect, headers, server: RawUtf8;
+  status, bodylen: integer;
 begin
-  // (very) quick process of HTTP requests on port 80 into HTTP/1.0 responses
-  // - a single thread is able to serve and scale a lot of incoming connections
   if fShutdown then
-    Request.SockSend('HTTP/1.0 503 Service Unavailable')
-  else if (Request.Http.CommandUri <> '') and
-          (PCardinal(Request.Http.CommandUri)^ =
-             ord('/') + ord('.') shl 8 + ord('w') shl 16 + ord('e') shl 24) then
-    // handle Let's Encrypt - ZeroSSL challenges on /.well-known/* URI
-    if fClientsRenewing and
-       HttpServerChallenge(Request.Http.Host, Request.Http.CommandUri, body) then
-      // return the HTTP-01 challenge content
-      Request.SockSend('HTTP/1.0 200 OK'#13#10 +
-                       BINARY_CONTENT_TYPE_HEADER)
+    status := HTTP_UNAVAILABLE
+  else if not HttpParseHostAuthority(Http.Host, host, port) or
+          (Http.CommandUri = '') or
+          (Http.CommandUri[1] <> '/') then
+    status := HTTP_BADREQUEST
+  else if StartWithExact(Http.CommandUri, '/.well-known/') then
+    if HttpServerChallenge(host, Http.CommandUri, body) then
+    begin
+      status := HTTP_SUCCESS;
+      headers := BINARY_CONTENT_TYPE_HEADER + #13#10;
+    end
     else
-      // no redirection for inactive /.well-known/acme-challenge/<Token> URIs
-      Request.SockSend('HTTP/1.0 404 Not Found')
+      status := HTTP_NOTFOUND // inactive or unknown token
   else
   begin
-    // redirect HTTP to HTTPS using 301 for GET/HEAD, or preserve method with 308
-    if IsGet(Request.Http.CommandMethod) or
-       IsHead(Request.Http.CommandMethod) then
-      Request.SockSend('HTTP/1.0 301 Moved Permanently')
+    if IsGet(Http.CommandMethod) or IsHead(Http.CommandMethod) then
+      status := HTTP_MOVEDPERMANENTLY
     else
-      Request.SockSend('HTTP/1.0 308 Permanent Redirect');
-    if fRedirectHttpsCount <> 0 then // same active custom Redirect()
+      status := HTTP_PERMANENTREDIRECT; // preserve the method
+    if fRedirectHttpsCount <> 0 then
     begin
-      client := GetClientLocked(Request.Http.Host);
+      client := GetClientLocked(host);
       if client <> nil then
-      begin
-        redirect := client.fRedirectHttps; // <> '' if customized
+      try
+        redirect := client.fRedirectHttps;
+      finally
         client.Safe.UnLock;
       end;
     end;
-    if redirect <> '' then
-      // redirect to the customized URI for this host
-      Request.SockSendLine([
-        'Location: ', redirect])
-    else
-      // redirect to the same URI but on HTTPS host
-      Request.SockSendLine([
-        'Location: https://', Request.Http.Host, Request.Http.CommandUri]);
-    // no response body for these redirects
+    if redirect = '' then
+      redirect := 'https://' + host + Http.CommandUri;
+    headers := 'Location: ' + redirect + #13#10;
   end;
-  // finalize the headers and send the response body
-  Request.SockSend([
-    'Server: ', fHttpServer.ServerName, #13#10 +
-    'Content-Length: ', length(body), #13#10 +
-    'Connection: Close'#13#10]);
-  if (body <> '') and
-     IsHead(Request.Http.CommandMethod) then
-    body := ''; // if the ACME server tries a HEAD (unlikely)
-  Request.SockSendFlush(body);
-  // no regular OnRequest() event: we have sent the response
-  result := grIntercepted;
-  // grIntercepted won't trigger any IP ban, just close the connection
-  // HeaderRetrieveAbortDelay=200 will trigger grTimeOut to ban the IP
+  if fHttpServer <> nil then
+    server := fHttpServer.ServerName
+  else
+    server := fHttpsServer.ServerName;
+  bodylen := length(body);
+  if IsHead(Http.CommandMethod) then
+    body := '';
+  Http.Content := FormatUtf8('HTTP/1.0 %'#13#10'%Server: %'#13#10 +
+    'Content-Length: %'#13#10'Connection: close'#13#10#13#10'%',
+    [StatusCodeToShort(status), headers, server, bodylen, body]);
 end;
 
 procedure TAcmeLetsEncryptServer.OnAcceptIdle(Sender: TObject; Tix64: Int64);
 begin
   if fClientsRenewing or
      fShutdown or
-     (fClient = nil) or
      (fRenewBeforeEndDays <= 0) or
+     (fClient = nil) or
      (fHttpsServer = nil) or
      (Tix64 < fNextCheckTix) then
     exit;
@@ -1666,27 +2010,257 @@ begin
 end;
 
 procedure TAcmeLetsEncryptServer.SetCallbackForLoadFromKeyStoreFolder(Enabled: boolean);
+var
+  server: THttpServerSocketGeneric;
+  bootstrap: TNetTlsContext;
 begin
-  if fHttpsServer <> nil then
-    if Enabled then
-      fHttpsServer.SetTlsServerNameCallback(OnNetTlsAcceptServerName)
-    else
-      fHttpsServer.SetTlsServerNameCallback(nil);
+  // the selector is immutable after AfterBind. Reload only changes its domain
+  // table under the owner lock; external proxies keep their own selector
+  if not Enabled or
+     fSelectorInstalled or
+    (fHttpsServer = nil) or
+     Assigned(fOnCertificateRenewed) or
+     Assigned(fOnPrepareCredential) then
+    exit;
+  if not (fHttpsServer is THttpServerSocketGeneric) or
+     not (hsoEnableTls in fHttpsServer.Options) then
+    EAcmeLetsEncrypt.RaiseU('ACME SNI requires a socket HTTPS server');
+  server := THttpServerSocketGeneric(fHttpsServer);
+  server.WaitStarted;
+  if (server.Sock = nil) or
+     server.Sock.TLS.Enabled or
+     Assigned(server.Sock.TLS.OnSelectCredential) or
+     Assigned(server.Sock.TLS.OnAcceptServerName) then
+    EAcmeLetsEncrypt.RaiseU('Install ACME SNI before binding TLS or accepting clients');
+  fTlsPolicy := server.Sock.TLS;
+  if not (fTlsPolicy.ClientCertificateAuthentication or
+          fTlsPolicy.ClientCertificateOptional) then
+    fTlsPolicy.IgnoreCertificateErrors := true;
+  // only listener-wide protocol and cipher settings are used by the bootstrap:
+  // per-host trust, callbacks and certificate inputs are in the selected context
+  bootstrap := fTlsPolicy;
+  bootstrap.CertificateFile := '';
+  bootstrap.CertificateBin := '';
+  bootstrap.CertificateRaw := nil;
+  bootstrap.PrivateKeyFile := '';
+  bootstrap.PrivateKeyRaw := nil;
+  bootstrap.PrivatePassword := '';
+  bootstrap.OnPrivatePassword := nil;
+  bootstrap.OnSelectCredential := OnSelectCredential;
+  server.WaitStarted(30, @bootstrap);
+  if not server.Sock.TLS.Enabled then
+    EAcmeLetsEncrypt.RaiseU('ACME TLS selector was not initialized');
+  fSelectorInstalled := true;
 end;
 
 
 { **************** HTTP/HTTPS Fully Featured Multi-Host Web Server }
 
+{ TAcmeHttpProxyServer }
 
+constructor TAcmeProxySettings.Create;
+begin
+  inherited Create;
+  fRenewBeforeEndDays := 30;
+  fRenewWaitForSeconds := 30;
+end;
 
-initialization
-  EnableOnNetTlsAcceptServerName := true; // this global variable should be set
+procedure TAcmeHttpProxySettings.LoadVirtualHosts(const FileName: TFileName);
+var
+  config: TFileName;
+begin
+  config := ExpandFileName(FileName);
+  inherited LoadVirtualHosts(config);
+  if (fAcme <> nil) and
+     (fAcme.KeyStoreFolder <> '') then
+  begin
+    if not IsExpandedPath(fAcme.KeyStoreFolder) then
+      fAcme.KeyStoreFolder := ExtractPath(config) + fAcme.KeyStoreFolder;
+    fAcme.KeyStoreFolder := ExpandFileName(fAcme.KeyStoreFolder);
+  end;
+end;
 
-{$else}
+function TAcmeHttpProxyServer.AcmeHostIndex(const CertFile, KeyFile: TFileName;
+  const Subjects: TRawUtf8DynArray): integer;
+var
+  i, j: integer;
+  host: THttpProxyVirtualHost;
+  samecert, samekey: boolean;
+begin
+  result := -1;
+  for i := 0 to high(Settings.Hosts) do
+  begin
+    host := Settings.Hosts[i];
+    samecert := AnsiCompareFileName(ExpandFileName(host.CertificateFile), CertFile) = 0;
+    samekey := AnsiCompareFileName(ExpandFileName(host.PrivateKeyFile), KeyFile) = 0;
+    if not (samecert or samekey) then
+      continue;
+    if not (samecert and samekey) or
+       (result >= 0) then
+      EHttpProxyServer.RaiseUtf8(
+        'ACME certificate and key must belong to one virtual host: %', [CertFile]);
+    result := i;
+  end;
+  if result < 0 then
+    EHttpProxyServer.RaiseUtf8(
+      'ACME certificate and key do not match any virtual host: %', [CertFile]);
+  host := Settings.Hosts[result];
+  if length(host.Names) <> length(Subjects) then
+    EHttpProxyServer.RaiseUtf8(
+      'ACME subjects must match the host names for %', [CertFile]);
+  for j := 0 to high(host.Names) do
+    if FindPropName(pointer(Subjects), host.Names[j], length(Subjects)) < 0 then
+      EHttpProxyServer.RaiseUtf8(
+        'ACME subjects must match the host names for %', [CertFile]);
+end;
 
-implementation
+procedure TAcmeHttpProxyServer.AcmePrepareCredential(Client: TAcmeLetsEncryptClient;
+  const CertFile, KeyFile: TFileName; out Credential: TNetTlsCredential);
+begin
+  PrepareHostCredential(AcmeHostIndex(Client.CertificateFile, Client.PrivateKeyFile,
+    Client.Subject), CertFile, KeyFile, Credential);
+end;
 
-{$endif USE_OPENSSL}
+procedure TAcmeHttpProxyServer.AcmePublishCredential(Client: TAcmeLetsEncryptClient;
+  const Credential: TNetTlsCredential);
+begin
+  // the HTTPS server joins the renewal worker before Stop clears the slots
+  PublishHostCredential(AcmeHostIndex(Client.CertificateFile, Client.PrivateKeyFile,
+    Client.Subject), Credential);
+end;
+
+function TAcmeHttpProxyServer.AcmeSettings: TAcmeProxySettings;
+begin
+  result := nil;
+  if Settings is TAcmeHttpProxySettings then
+    result := TAcmeHttpProxySettings(Settings).Acme;
+  if (result <> nil) and
+     (result.KeyStoreFolder = '') then
+    result := nil;
+end;
+
+procedure TAcmeHttpProxyServer.LoadHostCertificate(HostIndex: integer);
+var
+  host: THttpProxyVirtualHost;
+  tls: TNetTlsContext;
+begin
+  if AcmeSettings <> nil then
+  begin
+    host := Settings.Hosts[HostIndex];
+    if (host.CertificateFile <> '') and
+       (host.PrivateKeyFile <> '') and
+       (not FileExists(host.CertificateFile) or not FileExists(host.PrivateKeyFile)) then
+    begin
+      // check the configured mTLS mode now. The TLS provider loads the CA when
+      // the full credential is built. AfterServerStarted checks the ACME mapping
+      host.SetupTls(tls);
+      if (host.CACertificatesFile <> '') and
+         not FileExists(host.CACertificatesFile) then
+        EHttpProxyServer.RaiseUtf8('Missing client CA file for %', [host.Names[0]]);
+      exit; // the empty slot fails SNI selection until issuance
+    end;
+  end;
+  inherited LoadHostCertificate(HostIndex);
+end;
+
+procedure TAcmeHttpProxyServer.CheckConfig;
+var
+  config: TAcmeProxySettings;
+  host: THttpProxyVirtualHost;
+  managed: TBooleanDynArray;
+  subjects: TRawUtf8DynArray;
+  contact, kid, key: RawUtf8;
+  algo: TSignAlgo;
+  files: TSearchRec;
+  folder, base: TFileName;
+  i: integer;
+  found: boolean;
+begin
+  inherited CheckConfig;
+  config := AcmeSettings;
+  if config = nil then
+    exit;
+  if config.RenewWaitForSeconds <= 0 then
+    EHttpProxyServer.RaiseU('ACME renew-wait-for-seconds must be positive');
+  CheckListenAddress(config.HttpPort);
+  folder := IncludeTrailingPathDelimiter(config.KeyStoreFolder);
+  SetLength(managed, length(Settings.Hosts));
+  found := false;
+  if FindFirst(folder + '*.json', faAnyFile, files) = 0 then
+  try
+    repeat
+      if not SearchRecValidFile(files, {includehidden=}true) then
+        continue;
+      ReadAcmeDomain(folder + files.Name, subjects, contact, kid, key, algo);
+      FillZero(key);
+      base := folder + GetFileNameWithoutExt(files.Name);
+      i := AcmeHostIndex(base + '.crt.pem', base + '.key.pem', subjects);
+      if Settings.Hosts[i].PrivateKeyPassword <> config.PrivateKeyPassword then
+        EHttpProxyServer.RaiseUtf8('ACME and virtual host private key passwords differ for %',
+          [base]);
+      managed[i] := true;
+      found := true;
+    until FindNext(files) <> 0;
+  finally
+    FindClose(files);
+  end;
+  if not found then
+    EHttpProxyServer.RaiseU('No ACME domain definitions were loaded');
+  for i := 0 to high(managed) do
+  begin
+    host := Settings.Hosts[i];
+    if not managed[i] and
+       (host.CertificateFile <> '') and
+       (host.PrivateKeyFile <> '') and
+       (not FileExists(host.CertificateFile) or not FileExists(host.PrivateKeyFile)) then
+      EHttpProxyServer.RaiseUtf8('No ACME domain definition for host % with missing PEM files',
+        [host.Names[0]]);
+  end;
+end;
+
+procedure TAcmeHttpProxyServer.AfterServerStarted;
+var
+  config: TAcmeProxySettings;
+  acme: TAcmeLetsEncryptServer;
+  managed: TBooleanDynArray;
+  i, host: integer;
+begin
+  inherited AfterServerStarted;
+  config := AcmeSettings;
+  if config = nil then
+    exit;
+  if Settings.Hosts = nil then
+    EHttpProxyServer.RaiseU('ACME proxy requires virtual hosts');
+  if not Assigned(NewNetTls) then
+    EHttpProxyServer.RaiseU('ACME proxy requires a TLS provider');
+  if config.RenewWaitForSeconds <= 0 then
+    EHttpProxyServer.RaiseU('ACME renew-wait-for-seconds must be positive');
+  acme := TAcmeLetsEncryptServer.CreateAsync(Server, ExpandFileName(config.KeyStoreFolder),
+    config.HttpPort, config.DirectoryUrl, config.KeyAlgo,
+    config.PrivateKeyPassword, nil, AcmePrepareCredential, AcmePublishCredential);
+  acme.RenewBeforeEndDays := 0;
+  acme.RenewWaitForSeconds := config.RenewWaitForSeconds;
+  acme.LoadFromKeyStoreFolder;
+  if acme.Client = nil then
+    EHttpProxyServer.RaiseU('No ACME domain definitions were loaded');
+  SetLength(managed, length(Settings.Hosts));
+  for i := 0 to high(acme.Client) do
+  begin
+    host := AcmeHostIndex(acme.Client[i].CertificateFile,
+      acme.Client[i].PrivateKeyFile, acme.Client[i].Subject);
+    managed[host] := true;
+    if Settings.Hosts[host].PrivateKeyPassword <> config.PrivateKeyPassword then
+      EHttpProxyServer.RaiseUtf8('ACME and virtual host private key passwords differ for %',
+        [acme.Client[i].PrivateKeyFile]);
+  end;
+  for host := 0 to high(managed) do
+    if not managed[host] and
+       (fCredentials[host].Provider = nil) then
+      EHttpProxyServer.RaiseUtf8(
+        'No ACME domain definition for host % with missing PEM files',
+        [Settings.Hosts[host].Names[0]]);
+  acme.RenewBeforeEndDays := config.RenewBeforeEndDays;
+end;
 
 
 end.

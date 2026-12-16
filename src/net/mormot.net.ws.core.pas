@@ -131,7 +131,11 @@ procedure FrameSendEncode(const Frame: TWebSocketFrame;
   MaskSentFrames: cardinal; var ToSend: TSynTempBuffer);
 
 /// compute the SHA-1 signature of the given WebSockets upgrade challenge
-procedure ComputeChallenge(const Base64: RawByteString; out Digest: TSha1Digest);
+procedure ComputeChallenge(const Base64: RawByteString; out Digest: TSha1Digest); overload;
+
+/// compute the challenge directly from a borrowed base64 buffer
+procedure ComputeChallenge(Base64: PUtf8Char; Base64Len: PtrInt;
+  out Digest: TSha1Digest); overload;
 
 
 
@@ -167,6 +171,7 @@ type
     /// time in milliseconds between each focPing commands sent to the other end
     // - default is 0, i.e. no automatic ping sending on client side, and
     // 20000, i.e. 20 seconds, on server side
+    // - the async server checks this interval on its one-second timer
     HeartbeatDelay: cardinal;
     /// maximum period time in milliseconds when ProcessLoop thread will stay
     // idle before checking for the next pending requests
@@ -182,13 +187,10 @@ type
     // - setting 0 will disable any frame gathering (may be used on a loopback
     // or a local network for very low latency - not useful on the Internet)
     SendDelay: cardinal;
-    /// will close the connection after a given number of invalid Heartbeat sent
-    // - when a Hearbeat is failed to be transmitted, the class will start
-    // counting how many ping/pong did fail: when this property value is
-    // reached, it will release and close the connection
-    // - client could then try to reestablish the weak connection, e.g. if a
-    // mobile connection reconnects after a white zone and may change its IP
-    // - default value is 5
+    /// close after this many consecutive failed or unanswered PINGs
+    // - each matching PONG is expected within one HeartbeatDelay interval
+    // - default 5, or set to 0 to send keep-alives without a PONG deadline
+    // - allow for the longest handler running on the peer's reader thread
     DisconnectAfterInvalidHeartbeatCount: cardinal;
     /// how many milliseconds the callback notification should wait acquiring
     // the connection before failing
@@ -207,8 +209,9 @@ type
     /// if the WebSockets Client should be upgraded after socket reconnection
     // - default is TRUE
     ClientAutoUpgrade: boolean;
-    /// notify the server to move any callbacks to the renewed connection
-    // - default is FALSE
+    /// request SOA callback restoration within the same authenticated session
+    // - enabled by default for TRestHttpClientWebsockets, over WSS or an
+    // encrypted binary protocol - does not replay notifications lost in transit
     ClientRestoreCallbacks: boolean;
     /// call ProcessIncomingFrame method for all frames, e.g. focPing/focPong
     NotifyAllFrames: boolean;
@@ -245,6 +248,9 @@ type
     /// TWebSocketProtocol.SetEncryptKey 'password#xxxxxx.private' password rounds
     // - default is 60000, i.e. DEFAULT_ECCROUNDS
     EcdheRounds: integer;
+    /// reconnect an idle REST WebSocket client after a successful upgrade
+    // - enabled by default for TRestHttpClientWebsockets - set before WebSocketsUpgrade
+    ClientAutoReconnect: boolean;
     /// will set the default values
     // - will also reset the HeartbeatDelay to 0, as expected on client side
     procedure SetDefaults;
@@ -770,16 +776,20 @@ type
     fProcessEnded: boolean;
     fConnectionCloseWasSent: boolean;
     fNoLastSocketTicks: boolean;
+    fWaitingPong: boolean;
     fProcessCount: integer;
     fInvalidPingSendCount: cardinal;
     fSettings: PWebSocketProcessSettings;
     fSafeIn, fSafeOut: TOSLock;
     fLastSocketTicks: Int64;
+    fHeartbeatTicks: Int64; // independent of socket activity
     fProcessName: RawUtf8;
     procedure MarkAsInvalid;
     function LastPingDelay: Int64;
     procedure SetLastPingTicks;
-    procedure SendPing;
+    procedure SendPing(now: Int64 = 0);
+    // called from the reader, or under the async connection read lock
+    function CheckHeartbeat(now: Int64): boolean;
     /// callback methods run by ProcessLoop
     procedure ProcessStart; virtual;
     procedure ProcessStop; virtual;
@@ -887,7 +897,7 @@ type
     /// the associated process name
     property ProcessName: RawUtf8
       read fProcessName write fProcessName;
-    /// how many invalid heartbeat frames have been sent
+    /// consecutive failed or unanswered heartbeat frames
     // - a non 0 value indicates a connection problem
     property InvalidPingSendCount: cardinal
       read fInvalidPingSendCount;
@@ -1042,6 +1052,7 @@ var
   WebSocketsBinarySynLzThreshold: integer = 450;
 
   /// the allowed maximum size, in MB, of a WebSockets frame
+  // - also applies to the whole payload of a fragmented message
   WebSocketsMaxFrameMB: PtrUInt = 256;
 
 
@@ -1148,6 +1159,7 @@ type
     property PacketType: TSocketIOPacket
       read fPacketType;
     /// optional low-level Socket.IO acknowledge ID of this message
+    // - SIO_NO_ACK if there is none, since 0 is a valid ID
     property ID: TSocketIOAckID
       read fID;
     /// optional low-level Socket.IO binary attachement numbers in this message
@@ -1173,7 +1185,9 @@ type
 
 const
   /// constant used if no TSocketIOAckID is necessary
-  SIO_NO_ACK = 0;
+  // - not 0, which is a valid ID: socket.io-client and the Node.js server
+  // number their acknowledgments from 0
+  SIO_NO_ACK = -1;
 
   /// the TSocketIOPacket kinds which are followed by binary attachments
   SIO_BINARY = [sioBinaryEvent, sioBinaryAck];
@@ -1484,6 +1498,12 @@ begin
 end;
 
 procedure ComputeChallenge(const Base64: RawByteString; out Digest: TSha1Digest);
+begin
+  ComputeChallenge(pointer(Base64), length(Base64), Digest);
+end;
+
+procedure ComputeChallenge(Base64: PUtf8Char; Base64Len: PtrInt;
+  out Digest: TSha1Digest);
 const
   // see https://datatracker.ietf.org/doc/html/rfc6455#section-1.3
   SALT: PAnsiChar = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
@@ -1491,7 +1511,7 @@ var
   sha1: TSha1;
 begin
   sha1.Init;
-  sha1.Update(pointer(Base64), length(Base64));
+  sha1.Update(Base64, Base64Len);
   sha1.Update(SALT, 36);
   sha1.Final(Digest);
 end;
@@ -2324,11 +2344,13 @@ end;
 function TWebSocketProtocolBinary.Clone(
   const aClientUri: RawUtf8): TWebSocketProtocol;
 begin
-  result := TWebSocketProtocolBinary.Create(
-    fUri, {dummykey=}self, 0, fOptions);
+  result := TWebSocketProtocolBinary.Create(fUri, fOptions);
   TWebSocketProtocolBinary(result).fSequencing := fSequencing;
   if fEncryption <> nil then
+  begin
     result.fEncryption := fEncryption.Clone;
+    include(result.fConnectionFlags, hsrSecured);
+  end;
 end;
 
 procedure TWebSocketProtocolBinary.FrameCompress(const Head: RawUtf8;
@@ -2961,6 +2983,7 @@ begin
   OnClientConnected := nil;
   OnClientDisconnected := nil;
   ClientAutoUpgrade := true;
+  ClientAutoReconnect := false;
   ClientRestoreCallbacks := false;
   NotifyAllFrames := false;
   AesSalt := 'E750ACCA-2C6F-4B0E-999B-D31C9A14EFAB';
@@ -3081,6 +3104,7 @@ end;
 procedure TWebSocketProcess.Reset(aConnectionID: THttpServerConnectionID);
 begin
   fConnectionID := 0;
+  fConnectionCloseWasSent := false;
   fState := wpsCreate;
   fProcessEnded := false;
   fProtocol.Reset;
@@ -3090,6 +3114,9 @@ procedure TWebSocketProcess.ProcessStart;
 var
   frame: TWebSocketFrame; // notify e.g. TOnWebSocketProtocolChatIncomingFrame
 begin
+  fHeartbeatTicks := GetTickCount64;
+  fWaitingPong := false;
+  fInvalidPingSendCount := 0;
   if Assigned(fSettings^.OnClientConnected) then
   try
     WebSocketLog.Add.Log(sllTrace, 'ProcessStart: OnClientConnected', self);
@@ -3131,10 +3158,19 @@ begin
 end;
 
 procedure TWebSocketProcess.MarkAsInvalid;
+var
+  limit: cardinal;
 begin
+  limit := fSettings^.DisconnectAfterInvalidHeartbeatCount;
+  if limit = 0 then
+    exit;
   inc(fInvalidPingSendCount);
+  if fInvalidPingSendCount < limit then
+    exit;
+  // No close handshake on an unresponsive connection.
   fSafeOut.Lock;
   fConnectionCloseWasSent := true;
+  fState := wpsClose;
   fSafeOut.UnLock;
 end;
 
@@ -3143,7 +3179,6 @@ begin
   if fNoLastSocketTicks then
     EWebSockets.RaiseUtf8('Unexpected %.LastPingDelay', [self]);
   fLastSocketTicks := GetTickCount64;
-  fInvalidPingSendCount := 0;
 end;
 
 function TWebSocketProcess.LastPingDelay: Int64;
@@ -3165,6 +3200,15 @@ begin
         request.opcode := focPong;
         SendFrame(request); // immediate pong frame sending
         request.opcode := focPing; // for notify below
+      end;
+    focPong:
+      if fWaitingPong and
+         (length(request.payload) = SizeOf(fHeartbeatTicks)) and
+         (PInt64(pointer(request.payload))^ = fHeartbeatTicks) then
+      begin
+        // RFC 6455 section 5.5.3 also allows unsolicited PONGs.
+        fWaitingPong := false;
+        fInvalidPingSendCount := 0;
       end;
     focText,
     focBinary:
@@ -3222,46 +3266,74 @@ begin
   result := (fState = wpsRun);
 end;
 
-procedure TWebSocketProcess.SendPing;
+procedure TWebSocketProcess.SendPing(now: Int64);
 var
   request: TWebSocketFrame;
 begin
   if (self = nil) or
      (fState <> wpsRun) then
     exit;
-  LockedInc32(@fProcessCount); // flag currently processing
+  if now = 0 then // default call
+    now := GetTickCount64;
+  LockedInc32(@fProcessCount);
   try
+    if fWaitingPong then
+    begin
+      fWaitingPong := false;
+      MarkAsInvalid; // previous PING timed out
+      if fState <> wpsRun then
+        exit;
+    end;
+    fHeartbeatTicks := now;
     request.opcode := focPing;
     request.content := [];
     request.tix := 0;
-    if not SendFrame(request) then // immediate frame sending
-      if (fSettings^.DisconnectAfterInvalidHeartbeatCount <> 0) and
-         (fInvalidPingSendCount >=
-           fSettings^.DisconnectAfterInvalidHeartbeatCount) then
-        fState := wpsClose
-      else
-        MarkAsInvalid;
+    if fSettings^.DisconnectAfterInvalidHeartbeatCount = 0 then
+      fInvalidPingSendCount := 0 // keep-alive only
+    else
+      FastSetRawByteString(request.payload, @fHeartbeatTicks, SizeOf(fHeartbeatTicks));
+    if SendFrame(request) then
+      fWaitingPong := request.payload <> ''
+    else
+      MarkAsInvalid; // failed write, no PONG to wait for
   finally
-    LockedDec32(@fProcessCount); // release flag
+    LockedDec32(@fProcessCount);
+  end;
+end;
+
+function TWebSocketProcess.CheckHeartbeat(now: Int64): boolean;
+begin
+  result := false;
+  if fSettings^.HeartbeatDelay = 0 then
+  begin
+    fWaitingPong := false;
+    fInvalidPingSendCount := 0;
+    exit;
+  end;
+  if (fState = wpsRun) and
+     (now - fHeartbeatTicks >= fSettings^.HeartbeatDelay) then
+  begin
+    SendPing(now); // use the same monotonic timestamp as the deadline check
+    result := true;
   end;
 end;
 
 function TWebSocketProcess.ProcessLoopStepSend: boolean;
 var
-  elapsed: cardinal;
+  now: Int64;
 begin
   if fState = wpsRun then
   begin
     LockedInc32(@fProcessCount); // flag currently processing
     try
-      elapsed := LastPingDelay;
-      if elapsed > fSettings^.SendDelay then
-        if (fOutgoing.Count > 0) and
-           (SendPendingOutgoingFrames < 0) then
-          fState := wpsClose // SendFrames() failed
-        else if (fSettings^.HeartbeatDelay <> 0) and
-                (elapsed > fSettings^.HeartbeatDelay) then
-          SendPing;
+      now := GetTickCount64;
+      if (now - fLastSocketTicks > fSettings^.SendDelay) and
+         (fOutgoing.Count > 0) and
+         (SendPendingOutgoingFrames < 0) then
+        fState := wpsClose
+      else if (fSettings^.HeartbeatDelay <> 0) or
+              fWaitingPong then
+        CheckHeartbeat(now);
     finally
       LockedDec32(@fProcessCount); // release flag
     end;
@@ -3551,7 +3623,7 @@ begin
       result := false;
     end;
     if not result then
-      MarkAsInvalid
+      fConnectionCloseWasSent := true
     else if not fNoLastSocketTicks then
       SetLastPingTicks;
   finally
@@ -3681,10 +3753,19 @@ begin
     if not HasHeader then
       exit; // not enough input
     len64 := bswap64(header.len64);
-    if len64 > WebSocketsMaxFrameMB shl 20 then
+    if (len64 < 0) or // RFC 6455 5.2: the most significant bit must be 0
+       (len64 > Int64(WebSocketsMaxFrameMB) shl 20) then
       EWebSockets.RaiseUtf8('%.GetFrame: length = % should be < % MB',
         [process, KB(len64), WebSocketsMaxFrameMB]);
     header.payloadlen := len64;
+  end;
+  if state = pfsHeaderN then
+  begin
+    // the limit also applies to the whole payload of a fragmented message
+    len64 := Int64(length(outputframe.payload)) + header.payloadlen;
+    if len64 > Int64(WebSocketsMaxFrameMB) shl 20 then
+      EWebSockets.RaiseUtf8('%.GetFrame: fragmented length = % should be < % MB',
+        [process, KB(len64), WebSocketsMaxFrameMB]);
   end;
   if header.masksize <> 0 then // = 4 for masked input
   begin
@@ -3883,7 +3964,7 @@ end;
 procedure TSocketIOMessage.Reset;
 begin
   fSender := nil;
-  fID := 0;
+  fID := SIO_NO_ACK;
   fData := nil;
   fDataLen := 0;
   fBinaryAttachment := 0;
@@ -3946,14 +4027,18 @@ begin
         dec(PayLoadLen);
       end;
     end;
-    if fID = 0 then
-      while (PayLoadLen <> 0) and
-            (PayLoad^ in ['0'..'9']) do
-      begin
+    if (fID = SIO_NO_ACK) and
+       (PayLoadLen <> 0) and
+       (PayLoad^ in ['0'..'9']) then
+    begin
+      fID := 0;
+      repeat
         fID := (fID * 10) + (ord(PayLoad^) - ord('0'));
         inc(PayLoad);
         dec(PayLoadLen);
-      end;
+      until (PayLoadLen = 0) or
+            not (PayLoad^ in ['0'..'9']);
+    end;
   end;
   result := true;
   if PayLoadLen = 0 then
@@ -4234,7 +4319,7 @@ function TSocketIORemoteNamespace.GenerateAckId(
   const aOnAck: TOnSocketIOAck): TSocketIOAckID;
 var
   cb: PSocketIOCallback;
-  n: PtrInt;
+  n, i: PtrInt;
 begin
   result := SIO_NO_ACK;
   if not Assigned(aOnAck) then
@@ -4248,6 +4333,8 @@ begin
     if cb = nil then
     begin
       SetLength(fCallbacks, NextGrow(n)); // no void slot: allocate some new ones
+      for i := n + 1 to high(fCallbacks) do
+        fCallbacks[i].Ack := SIO_NO_ACK; // void, since zero is a valid ID
       cb := @fCallbacks[n];
     end;
     cb^.Ack := result;

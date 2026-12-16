@@ -35,6 +35,8 @@ uses
   mormot.core.log,
   mormot.core.rtti,
   mormot.core.json,
+  mormot.core.fmt,
+  mormot.core.variants,
   mormot.core.zip,
   mormot.crypt.core,
   mormot.crypt.secure,
@@ -156,7 +158,8 @@ function FastCgiAppendParams(var Dest: TSynTempAdder;
 // and all other headers are returned CRLF separated as Headers
 // - on success, the headers are removed from Output, which becomes the body
 // - returns false if the headers are not terminated by a void line, or if
-// a header line is invalid
+// a header line is invalid or declares an unsupported transfer-coding
+// - hop-by-hop response fields and fields named by Connection are removed
 function FastCgiParseOutput(var Output: RawByteString; out Status: integer;
   var ContentType, Headers: RawUtf8): boolean;
 
@@ -220,6 +223,15 @@ type
     property Terminated: boolean
       read fTerminated;
   end;
+
+/// forward a buffered HTTP request from an existing THttpAsyncServer handler
+// - return this status from OnRequest; Upstream is the complete routed URI
+// - hsoHeadersUnfiltered allows forwarding end-to-end request fields; otherwise
+// only explicit UpstreamHeaders are sent. Non-empty UpstreamHeaders override them
+// - uses the server's existing I/O threads and replies through Ctxt.AsyncHandle
+// - MaxBytes bounds each buffered body; stream uploads and upgrades are unsupported
+function HttpAsyncProxyRequest(Ctxt: THttpServerRequest; var Upstream: TUri;
+  const UpstreamHeaders: RawUtf8 = ''; MaxBytes: integer = 8 shl 20): cardinal;
 
 
 { ******************** High Level Web Server Definitions }
@@ -813,7 +825,7 @@ type
   // - hpoClientHeadNoRefresh won't refresh the HEAD timeout when a resource
   // is accessed, so that the cache is always flushed after HttpHeadCacheSec
   // - hpoClientIgnoreTlsError will ignore any HTTPS issue
-  // - hpoClientAlllowWinApi will be used for THttpProxyUrl.RemoteClientHead()
+  // - hpoClientAllowWinApi will be used for THttpProxyUrl.RemoteClientHead()
   // - hpoClientAllowRedirect enable 30x HTTP redirections (disabled by default)
   // - hpoClientNoCacheDirect disable caching of dynamic pages < HttpDirectGetKB
   // - hpoClientLowerCaseUri will force remote http://... to be in lowercase
@@ -833,7 +845,7 @@ type
     hpoClientCacheSubFolder,
     hpoClientHeadNoRefresh,
     hpoClientIgnoreTlsError,
-    hpoClientAlllowWinApi,
+    hpoClientAllowWinApi,
     hpoClientAllowRedirect,
     hpoClientNoCacheDirect,
     hpoClientLowerCaseUri,
@@ -844,6 +856,7 @@ type
   /// store THttpProxyUrl.Settings options for a given URI
   THttpProxyUrlOptions = set of THttpProxyUrlOption;
 
+  THttpProxyVirtualHost = class;
   THttpProxyUrlSettings = class;
 
   /// callback function prototype for THttpProxyServerSettings.AddEvent()
@@ -851,23 +864,48 @@ type
     const Uri: TUriMatchName; Met: TUriRouterMethod;
     ProxyUrl: THttpProxyUrl): cardinal of object;
 
+  /// edit filtered header lines, separated by CRLF with no trailing CRLF
+  // - Status is zero for a request; callbacks may run concurrently
+  // - set before Start and keep the callback target alive until server shutdown
+  TOnHttpProxyHeaders = procedure(const Method, Url: RawUtf8;
+    Status: integer; var Headers: RawUtf8) of object;
+
+  /// edit filtered upstream headers with access to the frontend request
+  // - Ctxt.Connection is a THttpAsyncServerConnection: use its
+  // VerifiedClientCertificate and PeerIP for trusted identity
+  // - called synchronously, before connecting; Ctxt must not be retained
+  // - Ctxt input strings may be shared by the response policy: use normal
+  // managed string assignments, never mutate shared buffers via raw pointers
+  TOnHttpProxyRequestHeaders = procedure(Ctxt: THttpServerRequest;
+    var Headers: RawUtf8) of object;
+
   /// define one URL content / THttpProxyUrl setting for THttpProxyServer
   THttpProxyUrlSettings = class(TSynAutoCreateFields)
   protected
-    fUrl, fSource: RawUtf8;
-    fDisabled: boolean;
+    fUrl, fSource, fPath, fStripPrefix, fAllowedIPs, fHost, fRedirect: RawUtf8;
+    fDisabled, fAsyncProxy, fRequireClientCertificate: boolean;
+    fRewriteHost, fAllowInsecureBasic, fRequestCallbacksHeadersOnly: boolean;
+    fConnectionAffinity: boolean;
     fOptions: THttpProxyUrlOptions;
     fMethods: TUriRouterMethods;
-    fCacheControlMaxAgeSec: integer;
+    fReturnStatus, fCacheControlMaxAgeSec: integer;
+    fMaxRequestBytes: Int64;
     fHttpKeepAlive, fHttpHeadCacheSec, fHttpDirectGetKB, fHttpLimitPerSecond: integer;
-    fFastCgiTimeoutSec: integer;
+    fFastCgiTimeoutSec, fCgiTimeoutSec, fCgiMaxProcesses, fCgiMaxOutputKB: integer;
     fFastCgiIndex: RawUtf8;
+    fCgiInterpreter, fCgiExtensions: TFileName;
     fMemCache: THttpProxyMem; // owned as TSynAutoCreateFields
     fDiskCache: THttpProxyDisk;
     fRejectCsv: RawUtf8;
     fLocalFolder: TFileName;
+    fVirtualHost: THttpProxyVirtualHost;
     fOnRemoteClient: TOnHttpProxyUrlClient;
     fOnRequest: TOnHttpProxyServerRequest;
+    fRequestHeaders, fResponseHeaders, fAuthentication: variant;
+    fOnUpstreamRequestHeaders, fOnDownstreamResponseHeaders: TOnHttpProxyHeaders;
+    fOnAuthorize: TOnHttpServerRequest;
+    fOnUpstreamRequest: TOnHttpProxyRequestHeaders;
+    function HasAccessPolicy: boolean;
   public
     /// setup the default values of this URL
     constructor Create; override;
@@ -879,7 +917,79 @@ type
     /// optional event handler when a callback is to be called
     property OnRequest: TOnHttpProxyServerRequest
       read fOnRequest write fOnRequest;
+    /// optional per-route ACL after AllowedIPs and RequireClientCertificate
+    // - return HTTP_SUCCESS to allow or an HTTP error to reject
+    // - a buffered request can be checked again at dispatch; keep it side-effect free
+    property OnAuthorize: TOnHttpServerRequest
+      read fOnAuthorize write fOnAuthorize;
+    /// opt in to streaming with OnAuthorize and OnUpstreamRequest callbacks
+    // - both callbacks must only inspect headers and connection metadata, not the body
+    // - set before Start; false preserves buffered dispatch for existing callbacks
+    property RequestCallbacksHeadersOnly: boolean
+      read fRequestCallbacksHeadersOnly write fRequestCallbacksHeadersOnly;
+    /// optional trusted upstream header customization using the frontend request
+    property OnUpstreamRequest: TOnHttpProxyRequestHeaders
+      read fOnUpstreamRequest write fOnUpstreamRequest;
+    /// optional event handler to customize incoming HTTP proxy headers
+    property OnUpstreamRequestHeaders: TOnHttpProxyHeaders
+      read fOnUpstreamRequestHeaders write fOnUpstreamRequestHeaders;
+    /// optional event handler to customize outgoing HTTP proxy headers
+    property OnDownstreamResponseHeaders: TOnHttpProxyHeaders
+      read fOnDownstreamResponseHeaders write fOnDownstreamResponseHeaders;
+    /// segment mount used by the Pascal AddFolder/AddProxy/... helpers
+    // - not part of the JSON route syntax; use Path and StripPrefix there
+    property Url: RawUtf8
+      read fUrl write fUrl;
   published
+    /// frontend authentication object or nonempty array of alternative schemes
+    property Authentication: variant
+      read fAuthentication write fAuthentication;
+    /// opt in to cleartext Basic authentication (trusted development only)
+    property AllowInsecureBasic: boolean
+      read fAllowInsecureBasic write fAllowInsecureBasic;
+    /// TDocVariant to modify upstream end-to-end headers on reverse proxy routes
+    // - string or string array replaces all lines, null or [] removes them
+    // - +Name appends, ?Name sets only when absent (string or nonempty string array)
+    // - $request_uri, $remote_addr, $http_* etc. are compiled at startup
+    // - applied after native forwarding, before existing Pascal callbacks
+    property RequestHeaders: variant
+      read fRequestHeaders write fRequestHeaders;
+    /// TDocVariant to modify downstream headers on native routes
+    // - same syntax as RequestHeaders; transport and identity fields are reserved
+    property ResponseHeaders: variant
+      read fResponseHeaders write fResponseHeaders;
+    /// select the async HTTP reverse proxy for this HTTP(S) source
+    property ReverseProxy: boolean
+      read fAsyncProxy write fAsyncProxy;
+    /// dedicate a plain HTTP/1.1 upstream socket to each frontend connection
+    // - requires ReverseProxy with a TCP origin; never silently reconnect
+    // - a different origin or authority requires a new frontend connection
+    property ConnectionAffinity: boolean
+      read fConnectionAffinity write fConnectionAffinity;
+    /// maximum accepted request body size, in bytes, for this route
+    // - <= 0 disables the route limit, but not listener or transport limits
+    // - applies before 100 Continue or upstream connect, including chunked
+    // - this is not a response limit, nor a WebSocket message size limit
+    property MaxRequestBytes: Int64
+      read fMaxRequestBytes write fMaxRequestBytes;
+    /// replace the original HTTP Host with the configured origin authority
+    // - by default the original Host is preserved, when present
+    // - does not affect the upstream address or TLS SNI
+    property RewriteHost: boolean
+      read fRewriteHost write fRewriteHost;
+    /// optional literal mount to remove from a matched path before dispatch
+    // - e.g. '/static' for Path='/static/*'; otherwise keep the entire path
+    // - must be a complete leading segment of the configured pattern
+    property StripPrefix: RawUtf8
+      read fStripPrefix write fStripPrefix;
+    /// comma-separated IPv4 addresses/CIDRs or ::1; empty allows all peers
+    // - evaluated against the actual TCP peer, independently of HTTP headers
+    // - ACL routes reserve the location for all methods; Methods still limits dispatch
+    property AllowedIps: RawUtf8
+      read fAllowedIPs write fAllowedIPs;
+    /// reject requests without a verified TLS client certificate
+    property RequireClientCertificate: boolean
+      read fRequireClientCertificate write fRequireClientCertificate;
     /// this source won't be processed if this property is set to true
     property Disabled: boolean
       read fDisabled write fDisabled;
@@ -891,16 +1001,31 @@ type
     /// refined the process of this URI definition
     property Options: THttpProxyUrlOptions
       read fOptions write fOptions;
-    /// the local URI prefix to route the main HTTP(S) server of this instance
-    // - a typical value is e.g. 'debian' for 'http://ftp.debian.org/debian'
-    property Url: RawUtf8
-      read fUrl write fUrl;
+    /// optional case-insensitive hostname glob, without port; requires Path
+    // - an empty pattern matches any authority; bracketed IPv6 is literal
+    property Host: RawUtf8
+      read fHost write fHost;
+    /// return a local HTTP error (400..599) or a redirect status
+    // - no Source or callback; with Redirect defaults to 302 when zero
+    property ReturnStatus: integer
+      read fReturnStatus write fReturnStatus;
+    /// local redirect to an absolute path or a fixed HTTP(S) authority
+    // - supports compiled header variables in the target path/query
+    property Redirect: RawUtf8
+      read fRedirect write fRedirect;
+    /// path pattern, excluding the query string, e.g. '/ping', '/api/*', '/*'
+    // - TMatch syntax: '*' matches any sequence, '?' matches one byte;
+    // prefix with '(?i)' for case-insensitive matching
+    // - first matching pattern in declaration order wins, before ACL/methods
+    // - cannot be combined with the Pascal Url mount
+    property Path: RawUtf8
+      read fPath write fPath;
     /// a local folder name or remote origin URL to ask
     // - if Source is a local folder (e.g. 'd:/mysite' or '/var/www/mysite'),
-    // the Url prefix chars will be removed from the client request, then used
+    // the StripPrefix (or Pascal Url mount) is removed from the request, then used
     // to locate the file to be served within this local folder
-    // - if Source is a remote URI (like http://....), the Url prefix chars will
-    // be removed from the client request, then appended to this remote URI for
+    // - if Source is a remote URI (like http://....), the resulting relative
+    // path is appended to this remote URI for
     // remote proxy with caching, which is e.g. 'http://ftp.debian.org/debian'
     // 'or http://security.debian.org/debian-security' matching Local 'debian' or
     // 'debian-security' prefixes, to compute a source remote URI
@@ -910,6 +1035,10 @@ type
     // within the folder of the application host set after the address
     // - hpoFastCgiWsgi instead maps Url to WSGI SCRIPT_NAME, and the
     // remaining request path to PATH_INFO (no SCRIPT_FILENAME is sent)
+    // - a cgi:// source follows links and runs scripts as the HTTP server
+    // operating system user from a trusted executable folder
+    // - keep this folder and its parents writable only by trusted users
+    // and keep documents and uploads outside the executable folder
     property Source: RawUtf8
       read fSource write fSource;
     /// optional bandwidth limitation of Source http:// remote URIs download
@@ -935,6 +1064,28 @@ type
     // disabled, unless THttpProxyServerMainSettings.FaviconFile is set
     property FastCgiIndex: RawUtf8
       read fFastCgiIndex write fFastCgiIndex;
+    /// this executable receives the script file name as its only argument
+    // - an empty value runs the script directly
+    property CgiInterpreter: TFileName
+      read fCgiInterpreter write fCgiInterpreter;
+    /// optional comma-separated script extensions, e.g. 'py,cgi'
+    // - an empty value accepts any extension and matching ignores case
+    property CgiExtensions: TFileName
+      read fCgiExtensions write fCgiExtensions;
+    /// how many seconds a cgi:// script may run before being killed with a 504
+    // - the default is 60 seconds and nonpositive values disable the timeout
+    // - stdout EOF completes the response and terminates the process group
+    // so scripts cannot continue background work after closing stdout
+    property CgiTimeoutSec: integer
+      read fCgiTimeoutSec write fCgiTimeoutSec;
+    /// how many cgi:// scripts may run at once, before answering 503
+    // - the default is 32 and replaces nonpositive values at startup
+    property CgiMaxProcesses: integer
+      read fCgiMaxProcesses write fCgiMaxProcesses;
+    /// limit the buffered CGI response, including its headers, in KiB
+    // - the default is 16384 and replaces nonpositive values at startup
+    property CgiMaxOutputKB: integer
+      read fCgiMaxOutputKB write fCgiMaxOutputKB;
     /// how many seconds HEAD requests could be cached in memory
     // - 0 would disable head caching
     // - default is 60, i.e. cache HEAD response for 1 minute
@@ -974,6 +1125,7 @@ type
 
   /// the available high-level options for THttpProxyServerMainSettings
   // - psoLogVerbose could be used to debug a server in production
+  // - psoAuditLog enables security decision logging as sllUserAuth
   // - psoExcludeDateHeader won't include the default "Date: ..." HTTP header
   // - psoHttpsSelfSigned will enable HTTPS with a self-signed certificate
   // - psoReusePort will set SO_REUSEPORT on POSIX, to bind several servers
@@ -984,6 +1136,7 @@ type
   // - psoDisableGzip won't use runtime gzip content compression
   THttpProxyServerOption = (
     psoLogVerbose,
+    psoAuditLog,
     psoExcludeDateHeader,
     psoHttpsSelfSigned,
     psoReusePort,
@@ -996,24 +1149,70 @@ type
   /// a set of available options for THttpProxyServerMainSettings
   THttpProxyServerOptions = set of THttpProxyServerOption;
 
-  /// define the THttpProxyServer HTTP(S) server settings
-  THttpProxyServerMainSettings = class(TSynAutoCreateFields)
+  /// store settings about a given TLS host certificates
+  THttpProxyTlsSettings = class(TSynAutoCreateFields)
   protected
-    fPort: RawUtf8;
-    fOptions: THttpProxyServerOptions;
-    fThreadCount: integer;
+    fOptionalClientCertificates, fRequireClientCertificates: boolean;
     fCertificateFile: TFileName;
     fCACertificatesFile: TFileName;
     fPrivateKeyFile: TFileName;
     fPrivateKeyPassword: SpiUtf8;
+  public
+    /// assign the HTTPS/TLS settings to a context
+    function SetupTls(var tls: TNetTlsContext): boolean;
+  published
+    /// optional HTTPS certificate file name
+    // - should also set PrivateKeyFile and PrivateKeyPassword
+    property CertificateFile: TFileName
+      read fCertificateFile write fCertificateFile;
+    /// optional HTTPS private key file name
+    property PrivateKeyFile: TFileName
+      read fPrivateKeyFile write fPrivateKeyFile;
+    /// optional HTTPS private key file password
+    property PrivateKeyPassword: SpiUtf8
+      read fPrivateKeyPassword write fPrivateKeyPassword;
+    /// optional HTTPS certificates authorities file
+    property CACertificatesFile: TFileName
+      read fCACertificatesFile write fCACertificatesFile;
+    /// require a verified client certificate during the handshake
+    property RequireClientCertificates: boolean
+      read fRequireClientCertificates write fRequireClientCertificates;
+    /// request a client certificate on HTTPS; routes choose whether to require it
+    // - requires a configured server certificate and client CA file
+    property OptionalClientCertificates: boolean
+      read fOptionalClientCertificates write fOptionalClientCertificates;
+  end;
+
+  THttpProxyVirtualHost = class(THttpProxyTlsSettings)
+  protected
+    fRouteGroup: integer;
+    fNames: TRawUtf8DynArray;
+    fRoutesFile: TFileName;
+  published
+    property Names: TRawUtf8DynArray
+      read fNames write fNames;
+    property RoutesFile: TFileName
+      read fRoutesFile write fRoutesFile;
+  end;
+
+  THttpProxyVirtualHostObjArray = array of THttpProxyVirtualHost;
+
+  /// define the THttpProxyServer HTTP(S) server settings
+  THttpProxyServerMainSettings = class(THttpProxyTlsSettings)
+  protected
+    fPort: RawUtf8;
+    fOptions: THttpProxyServerOptions;
+    fThreadCount: integer;
+    fReadBatchKB, fStreamBufferKB: integer;
     fServerName: RawUtf8;
     fLog: THttpLoggerSettings;
     fFaviconFile: TFileName;
+    fTrustedProxies: TRawUtf8DynArray;
   public
     /// initialize the default settings
     constructor Create; override;
-    /// assign the HTTPS/TLS settings to a context
-    function SetupTls(var tls: TNetTlsContext): boolean;
+    /// resolve and validate buffer sizes in bytes, without modifying settings
+    procedure ResolveBufferSizes(UseTls: boolean; out ReadBytes, StreamBytes: integer);
   published
     /// the local port used for HTTP/HTTPS content delivery
     // - is '8098' by default (THttpPeerCache uses 8099), unassigned by IANA
@@ -1028,23 +1227,19 @@ type
     // well if no content is to be generated
     property ThreadCount: integer
       read fThreadCount write fThreadCount;
+    /// receive batch before HTTP processing, in KiB
+    // - 0 uses the resolved StreamBufferKB; otherwise a multiple of 32, up to 1024
+    property ReadBatchKB: integer
+      read fReadBatchKB write fReadBatchKB default 0;
+    /// request/response pipe capacity and HTTP output batch, in KiB
+    // - 0 selects 32 for TLS, CPU32 or <= 1 GiB/unknown RAM, else 64
+    // - explicit values must be powers of two from 32 to 1024
+    property StreamBufferKB: integer
+      read fStreamBufferKB write fStreamBufferKB default 0;
     /// custom log settings for the psoEnableLogging option
     // - e.g. to override default LOGFORMAT_COMBINED output, or rotation settings
     property Log: THttpLoggerSettings
       read fLog write fLog;
-    /// optional HTTPS certificate file name
-    // - should also set PrivateKeyFile and PrivateKeyPassword
-    property CertificateFile: TFileName
-      read fCertificateFile write fCertificateFile;
-    /// optional HTTPS private key file name
-    property PrivateKeyFile: TFileName
-      read fPrivateKeyFile write fPrivateKeyFile;
-    /// optional HTTPS private key file password
-    property PrivateKeyPassword: SpiUtf8
-      read fPrivateKeyPassword write fPrivateKeyPassword;
-    /// optional HTTPS certificates authorities file
-    property CACertificatesFile: TFileName
-      read fCACertificatesFile write fCACertificatesFile;
     /// optional alternate favicon.ico file name
     property FaviconFile: TFileName
       read fFaviconFile write fFaviconFile;
@@ -1052,6 +1247,11 @@ type
     // - to overwrite the default value set by the framework e.g. 'mORMot2 (Linux)'
     property ServerName: RawUtf8
       read fServerName write fServerName;
+    /// trusted ingress IPv4/IPv6 addresses or CIDRs, empty by default
+    // - resolve X-Forwarded-For from the actual peer, right to left
+    // - does not alter TCP peer ACLs, TLS identity or original Host routing
+    property TrustedProxies: TRawUtf8DynArray
+      read fTrustedProxies write fTrustedProxies;
   end;
 
   /// hold one or several remote content source(s) process for THttpProxyServer
@@ -1062,16 +1262,32 @@ type
   /// define the THttpProxyServer forward proxy process
   THttpProxyServerSettings = class(TSynAutoCreateFields)
   protected
+    fHosts: THttpProxyVirtualHostObjArray;
     fServer: THttpProxyServerMainSettings;
     fMemCache: THttpProxyMem;
     fDiskCache: THttpProxyDisk;
     fUrl: THttpProxyUrlSettingsObjArray;
     fUrlSettingsClass: THttpProxyUrlSettingsClass;
+    fCgiMaxProcesses, fCgiMaxBufferedKB: integer;
+    fConfigPreprocess: boolean;
+    fConfigPreproc: TPreprocSettings;
+    // common input path for both the main configuration and route files
+    function LoadConfigFile(const FileName: TFileName): RawUtf8; virtual;
     // return a new non-nil URL settings instance, owned once added
     function CreateUrlSettings: THttpProxyUrlSettings; virtual;
+    // decode one strict JSON object into a newly created route
+    // - return false to skip the entry, raise on invalid configuration
+    function LoadUrlSettings(One: THttpProxyUrlSettings;
+      const Json: RawUtf8): boolean; virtual;
   public
     /// initialize the default settings
     constructor Create; override;
+    /// opt in to strict JSON/Hjson preprocessing for all configuration files
+    // - call before LoadVirtualHosts/AddFromFile; each file gets an independent
+    // context rooted at its directory, seeded with the same literal definitions
+    procedure EnableConfigPreprocessing(const Defines: TRawUtf8DynArray);
+    /// main parsing method of all settings from a host-oriented file
+    procedure LoadVirtualHosts(const FileName: TFileName); virtual;
     /// append and own a given THttpProxyUrlSettings definition at runtime
     // - this instance will be stored and owned in Url[].Settings array
     function AddUrl(one: THttpProxyUrlSettings): THttpProxyUrlSettings;
@@ -1082,19 +1298,58 @@ type
       RaiseExceptionOnNonExistingFolder: ESynExceptionClass = nil): THttpProxyUrlSettings;
     /// create a THttpProxyUrlSettings definition as remote URI proxy
     function AddProxy(const remoteuri: RawUtf8; const localuri: RawUtf8 = ''): THttpProxyUrlSettings;
+    /// route HTTP requests to a remote server through the main async server
+    // - reuses THttpAsyncServer.Clients and its existing sockets/thread pool
+    // - streams framed request and response bodies when possible
+    // - request bodies and buffered responses are limited to 8 MiB
+    // - supports bodyless WebSocket upgrades through the existing relay
+    function AddAsyncProxy(const remoteuri: RawUtf8;
+      const localuri: RawUtf8 = ''): THttpProxyUrlSettings;
     /// create a THttpProxyUrlSettings definition as FastCGI application
     // - fcgiuri is e.g. 'fcgi://127.0.0.1:9000/var/www' for php-fpm
     // - set hpoFastCgiWsgi for Flask/WSGI (no script path is needed)
     // - all methods are transmitted by default, not only GET and HEAD
     function AddFastCgi(const fcgiuri: RawUtf8; const localuri: RawUtf8 = ''): THttpProxyUrlSettings;
+    /// mount a trusted folder of CGI programs under the given URI
+    // - programs run as the HTTP server operating system user and follow
+    // symbolic links, so only trusted users may write the folder or its
+    // parents and it must be separate from document and upload folders
+    function AddCgi(const folder: TFileName; const localuri: RawUtf8 = '';
+      const interpreter: TFileName = ''): THttpProxyUrlSettings;
     /// create a THttpProxyUrlSettings definition for using a callback
     function AddEvent(const request: TOnHttpProxyServerRequest;
       const uri: RawUtf8 = ''): THttpProxyUrlSettings;
+    /// append route definitions from a JSON object or array of objects
+    // - uses the current RTTI property names, named method/option arrays and Path patterns
+    // - applications may opt into human-friendly names at startup, e.g.
+    // ! Rtti.ByClass[THttpProxyUrlSettings].Props.NameChangeCase(scKebabCase, true, true);
+    // - nested class and enum/set RTTI is shared process-wide: choose the
+    // naming convention in your application, not in this generic unit
+    // - creates each route through CreateUrlSettings; JSON/HJson/JSON5/JSONC
+    //   files are normalized and then validated using the same route schema
+    // - on error, any routes added from this file are removed
+    function AddFromFile(const FileName: TFileName): integer;
     /// load URI definitions from local *.json files (also supports JSON5 or HJson)
     // - returns the number of added THttpProxyUrl instances into Url[]
     function AddFromFiles(const settingsfolder: TFileName;
       const mask: TFileName = '*.json'): integer;
   published
+    /// limit the number of CGI processes across all routes
+    // - the default is 64 and replaces nonpositive values at startup
+    property CgiMaxProcesses: integer
+      read fCgiMaxProcesses write fCgiMaxProcesses;
+    /// limit the reserved CGI buffer capacity across all routes, in KiB
+    // - the default is 262144 (256 MiB) and replaces nonpositive values at startup
+    // - each CGI reserves its CgiMaxOutputKB, the request body size and 64 KiB
+    // for the final pipe read; the reservation is released when it is reaped
+    // - requests exceeding the available capacity receive 503 before spawning
+    // - this is an admission budget, not a limit on process RSS, allocator
+    // overhead, temporary copies or responses already handed to the HTTP server
+    property CgiMaxBufferedKB: integer
+      read fCgiMaxBufferedKB write fCgiMaxBufferedKB;
+    /// define all Hosts supported by this server, and their options (e.g. TLS)
+    property Hosts: THttpProxyVirtualHostObjArray
+      read fHosts write fHosts;
     /// define the HTTP/HTTPS server configuration
     property Server: THttpProxyServerMainSettings
       read fServer write fServer;
@@ -1118,8 +1373,11 @@ type
     hpsUndefined,
     hpsLocalFolder,
     hpsRemoteUri,
+    hpsAsyncProxy,
     hpsEvent,
-    hpsFastCgi);
+    hpsFastCgi,
+    hpsCgi,
+    hpsReturn);
   THttpProxySources = set of THttpProxySource;
 
   /// internal HEAD request cache entry for a given resource (80-bytes on CPU64)
@@ -1140,26 +1398,92 @@ type
   end;
   THeadCaches = array of THeadCache;
 
+  /// one CGI process handles the request body and the asynchronous response
+  TCgiProcess = class(TExternalProcess)
+  protected
+    fRoute: THttpProxyUrl;
+    fHttpHandle: TConnectionAsyncHandle;
+    fDeadline: Int64;
+    fOutputLimit, fReservedBytes: Int64;
+    procedure Pump; override;
+    procedure Cancel;
+    property ThreadDone: integer
+      read fThreadDone;
+  end;
+  TCgiProcessDynArray = array of TCgiProcess;
+
+  // compiled route header templates (immutable after route initialization)
+  TProxyHeaderVariable = (
+    phvLiteral, phvClientIP, phvRemoteIP, phvHost, phvScheme,
+    phvUri, phvPath, phvMethod, phvStripPrefix, phvRemoteUser, phvAuthScheme,
+    phvHttpHeader);
+  TProxyHeaderOperation = (
+    phoSet, phoAppend, phoDefault);
+  TProxyHeaderPart = record
+    ValueIndex: PtrInt; // -1 = literal, otherwise index into the capture plan
+    Text: RawUtf8;      // only used for literals
+  end;
+  TProxyHeaderTemplate = array of TProxyHeaderPart;
+  PProxyHeaderTemplate = ^TProxyHeaderTemplate;
+  TProxyHeaderRule = record
+    Name: RawUtf8;
+    Operation: TProxyHeaderOperation;
+    Values: array of TProxyHeaderTemplate; // zero values with phoSet = remove
+  end;
+  PProxyHeaderRule = ^TProxyHeaderRule;
+  TProxyHeaderPolicy = array of TProxyHeaderRule;
+  TProxyHeaderCapture = record
+    Kind: TProxyHeaderVariable;
+    UpperName: RawUtf8; // $http_* field name including ':' for FindNameValue()
+  end;
+  TProxyHeaderCapturePlan = array of TProxyHeaderCapture;
+  TProxyHeaderValue = record
+    Text: PUtf8Char;
+    Len: PtrInt;
+    Ref: RawUtf8; // owner for a built-in value, nil for a borrowed header slice
+  end;
+  TProxyHeaderValues = record
+    Headers: RawUtf8; // shared owner of all $http_* slices (no buffer copy)
+    Items: array of TProxyHeaderValue; // immutable once captured
+  end;
+
   /// process one remote content source for THttpProxyServer
   THttpProxyUrl = class(TSynPersistent)
   protected
     fSettings: THttpProxyUrlSettings;
     fOwner: THttpProxyServer;
     fSource: THttpProxySource;
+    fAllowedIP6Loopback: boolean;
     fAlgos: THashAlgos; // may be in [hfMD5, hfSha1, hfSha256] range
+    fAllowedIP4: TIp4SubNetDynArray;
     fRemoteUri: TUri;
     fFastCgi: TFastCgiAsyncConnections; // for hpsFastCgi
     fFastCgiRoot, fFastCgiPrefix: RawUtf8;
     fFastCgiExt: RawUtf8;       // e.g. '.php' from Settings.FastCgiIndex
     fFastCgiFolder: TFileName;  // fFastCgiRoot as local folder for FastCgiIndex
+    fCgiCount: integer; // guarded by the proxy server CGI lock
+    fCgiEnv: RawUtf8;
     fHeadCache: TSynDictionary; // THash160 / THeadCache
     fMemCache: TSynDictionary;  // THash160 / Content:RawByteString
     fHashCache: TSynDictionary; // name:RawUtf8 / hash[fAlgos]:TRawUtf8DynArray
     fReject: TUriMatch;
     fRemoteClient: IHttpClient;
     fOsSafe: TOSLightLock; // non-reentrant lock for fRemoteClient + file access
+    fRequestPolicy, fResponsePolicy: TProxyHeaderPolicy;
+    fAuthentication: THttpAuthBindings;
+    fRequestCapture, fResponseCapture: TProxyHeaderCapturePlan;
+    fRedirectTemplate: TProxyHeaderTemplate;
+    fRedirectCapture: TProxyHeaderCapturePlan;
+    function ReturnResponse(Ctxt: THttpServerRequest): cardinal;
+    procedure ParseAllowedIPs;
+    function IsAllowedPeer(Ctxt: THttpServerRequest): boolean;
+    function Authorize(Ctxt: THttpServerRequest): cardinal;
+    function AuthenticatedBinding(Ctxt: THttpServerRequest): PtrInt;
+    function Authenticate(Ctxt: THttpServerRequest; Http: PHttpRequestContext;
+      Early: boolean): cardinal;
     procedure SetRemoteClient;
     procedure BackgroundGet(Sender: TObject);
+    function Rejected(const uri: TUriMatchName): boolean;
   public
     /// initialize this instance
     constructor Create(aSettings: THttpProxyUrlSettings;
@@ -1193,6 +1517,15 @@ type
       read fSettings;
   end;
 
+  THttpProxyServerFlag = (
+    fUrlSet,
+    fSettingsOwned,
+    fHasLog,
+    fHasCacheClean,
+    fLocationRouting,
+    fVirtualHosts);
+  THttpProxyServerFlags = set of THttpProxyServerFlag;
+
   /// Exception class raised by THttpProxyServer
   EHttpProxyServer = class(ESynException);
 
@@ -1202,7 +1535,7 @@ type
     fSettings: THttpProxyServerSettings;
     fUrl: THttpProxyUrlObjArray;
     fLog: TSynLogClass;
-    fFlags: set of (fUrlSet, fSettingsOwned, fHasLog, fHasCacheClean);
+    fFlags: THttpProxyServerFlags;
     fSources: THttpProxySources;
     fUrlOptions: THttpProxyUrlOptions; // consolidated from all fUrl[].Options
     fTempFilesTix: cardinal;
@@ -1210,17 +1543,56 @@ type
     fGC: TObjectDynArray;
     fPartials: THttpPartials;
     fHttpServerClass: THttpAsyncServerClass;
+    fCredentialLock: TLightLock;
+    fStreamBufferBytes: integer; // resolved once before route publication
+    fCredentials: TNetTlsCredentials;
+    fCgi: TCgiProcessDynArray;
+    fCgiReservedBytes: Int64;
     fBackgroundCount: integer; // detached workers still referencing this proxy
+    fCgiStopping: boolean;
+    fCgiSafe: TOSLightLock; // guards registration, counts, budget and shutdown
+    fTrustedNetworks: TIpSubNets; // immutable while serving
+    function SelectCredential(const Name: RawUtf8; Context: PNetTlsContext;
+      var Tls: INetTls): integer;
+    procedure PrepareVirtualHosts;
+    // load the credential before listening: an override may leave this slot
+    // empty until it can publish a credential with ReloadHostCertificate
+    procedure LoadHostCertificate(HostIndex: integer); virtual;
+    // build a complete credential from staged files, with the host's mTLS policy
+    procedure PrepareHostCredential(HostIndex: integer;
+      const CertFile, KeyFile: TFileName; out Credential: TNetTlsCredential);
+    // atomically swap the prepared generation; retain previous until unlocked
+    procedure PublishHostCredential(HostIndex: integer;
+      const Credential: TNetTlsCredential);
+    procedure CompileTrustedProxies;
+    function IsTrustedProxy(const Ip: TIpAddr): boolean;
+    procedure ResolveRemoteIP(Connection: THttpAsyncServerConnection;
+      const Headers: RawUtf8; var RemoteIP, ForwardedFor: RawUtf8);
+    procedure CgiReap(Stop: boolean);
     procedure BackgroundFinished(Sender: TObject);
     function SetupTls(var tls: TNetTlsContext): boolean; virtual;
     procedure AfterServerStarted; virtual;
+    function PrepareRoutes(CheckOnly: boolean): TUriRouter;
+    procedure CheckListenAddress(const Address: RawUtf8);
+    /// register initialized routes before publishing the replacement router
+    procedure BuildRoutes(Router: TUriRouter); virtual;
     procedure OnIdle(Sender: TObject; NowTix: Int64);
-    function OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;
+    function PrepareResponseHeaders(Ctxt: THttpServerRequest;
+      var Http: THttpRequestContext): boolean;
+    /// execute a selected route on the regular request path
+    function OnExecute(Ctxt: THttpServerRequestAbstract): cardinal; virtual;
+    function OnAsyncRoute(Ctxt: THttpServerRequestAbstract): cardinal;
+    function OnEarlyRequest(Ctxt: THttpServerRequestAbstract): cardinal; virtual;
+    function OnEarlyExecute(Ctxt: THttpServerRequestAbstract): cardinal;
+    function ExecuteRoute(Ctxt: THttpServerRequestAbstract; Early: boolean): cardinal;
     function OnGetHeadLocalFolder(Ctxt: THttpServerRequest; const Uri: TUriMatchName): cardinal;
     function OnGetHeadRemoteUri(Ctxt: THttpServerRequest; var Uri: TUriMatchName): cardinal;
+    function OnAsyncProxy(Ctxt: THttpServerRequest; One: THttpProxyUrl;
+      aFront: THttpAsyncServerConnection = nil): cardinal;
     function OnFastCgi(Ctxt: THttpServerRequest; const Uri: TUriMatchName): cardinal;
     function OnFastCgiIndex(Ctxt: THttpServerRequest; const Uri: TUriMatchName;
       One: THttpProxyUrl; var Path: TSynTempAdder): cardinal;
+    function OnCgi(Ctxt: THttpServerRequest; const Uri: TUriMatchName): cardinal;
     procedure OnBackgroundDeleteDeprecated(Sender: TObject);
     procedure SetServer(var aOptions: THttpServerOptions); virtual;
   public
@@ -1231,6 +1603,13 @@ type
     constructor Create(aSettings: THttpProxyServerSettings); reintroduce; virtual;
     /// finalize this class instance
     destructor Destroy; override;
+    /// rebuild a configured host credential, then publish to future handshakes
+    // - settings and the process-wide NewNetTls factory must remain stable
+    // - serialize reload workers with each other and with server Start/Stop
+    procedure ReloadHostCertificate(HostIndex: integer);
+    /// validate the listener address, host credentials and route table
+    // - only on a stopped proxy; opens no listener or upstream connection
+    procedure CheckConfig; virtual;
     /// actually start the HTTP/HTTPS server
     // - you can specify a private key password if not already in Settings
     // - may raise some exceptions if the HTTP server cannot be started
@@ -1255,6 +1634,8 @@ function ToText(hps: THttpProxySource): PShortString; overload;
 
 
 implementation
+uses
+  mormot.net.ws.core;
 
 
 { ******************** FastCGI Asynchronous Client Connections }
@@ -1302,14 +1683,72 @@ begin
   Dest.Add(Value);
 end;
 
-procedure FastCgiAppendPath(var Dest: TSynTempAdder; const Name, Folder: RawUtf8;
-  Path: PUtf8Char; PathLen: PtrInt);
-begin // append Folder + '/' + Path as value, with no temporary string
-  FastCgiAppendName(Dest, pointer(Name), length(Name),
-    length(Folder) + 1 + PathLen);
-  Dest.Add(Folder);
-  Dest.AddDirect('/');
-  Dest.Add(Path, PathLen);
+type
+  {$ifdef USERECORDWITHMETHODS}
+  TCgiParams = record
+  {$else}
+  TCgiParams = object
+  {$endif USERECORDWITHMETHODS}
+  public
+    Dest: ^TSynTempAdder;
+    Env: boolean;
+    procedure AddName(Name: PUtf8Char; NameLen, ValueLen: PtrInt);
+    procedure Add(Name: PUtf8Char; NameLen: PtrInt; Value: PUtf8Char;
+      ValueLen: PtrInt); overload;
+    procedure Add(const Name, Value: RawUtf8); overload;
+    procedure AddPath(const Name, Folder: RawUtf8; Path: PUtf8Char;
+      PathLen: PtrInt; Script: PFileName = nil);
+    procedure AddHeaders(P, PEnd: PUtf8Char);
+  end;
+
+procedure TCgiParams.AddName(Name: PUtf8Char; NameLen, ValueLen: PtrInt);
+begin
+  if Env then
+  begin
+    Dest^.Add(Name, NameLen);
+    Dest^.AddDirect('=');
+  end
+  else
+    FastCgiAppendName(Dest^, Name, NameLen, ValueLen);
+end;
+
+procedure TCgiParams.Add(Name: PUtf8Char; NameLen: PtrInt; Value: PUtf8Char;
+  ValueLen: PtrInt);
+var
+  nul: PUtf8Char;
+begin
+  AddName(Name, NameLen, ValueLen);
+  if Env then
+  begin
+    nul := PosChar(Value, ValueLen, #0);
+    if nul <> nil then
+      ValueLen := nul - Value; // a value cannot start another environment entry
+  end;
+  Dest^.Add(Value, ValueLen);
+  if Env then
+    Dest^.Add(#0);
+end;
+
+procedure TCgiParams.Add(const Name, Value: RawUtf8);
+begin
+  Add(pointer(Name), length(Name), pointer(Value), length(Value));
+end;
+
+procedure TCgiParams.AddPath(const Name, Folder: RawUtf8; Path: PUtf8Char;
+  PathLen: PtrInt; Script: PFileName);
+var
+  start: PtrInt;
+begin
+  AddName(pointer(Name), length(Name), length(Folder) + 1 + PathLen);
+  start := Dest^.Size;
+  Dest^.Add(Folder);
+  Dest^.AddDirect('/');
+  Dest^.Add(Path, PathLen);
+  if Script <> nil then
+    Script^ := NormalizeFileName(Utf8DecodeToString(
+      PUtf8Char(Dest^.Buffer) + start, Dest^.Size - start));
+  if Env then
+    Dest^.Add(#0);
 end;
 
 procedure FastCgiAppendStream(var Dest: TSynTempAdder;
@@ -1348,15 +1787,20 @@ begin
 end;
 
 const
-  // the HTTP headers which should not be sent as HTTP_* variables
-  FCGI_NOHEADER: array[0..4] of PAnsiChar = (
-    'CONTENT-LENGTH:', // already sent as CONTENT_LENGTH
-    'CONTENT-TYPE:',   // already sent as CONTENT_TYPE
-    'USER-AGENT:',     // already sent as HTTP_USER_AGENT
-    'PROXY:',          // HTTP_PROXY is a setting for most applications (httpoxy)
-    nil);
+  // special CGI/FastCGI and connection-specific HTTP response headers
+  FCGI_NOHEADER =
+    'CONTENT-LENGTH:|CONTENT-TYPE:|USER-AGENT:|PROXY:|';
+  FCGI_CGIHEADER =
+    'STATUS:|CONTENT-TYPE:|CONTENT-LENGTH:|LOCATION:|CONNECTION:|' +
+    'TRANSFER-ENCODING:|KEEP-ALIVE:|PROXY-CONNECTION:|TE:|TRAILER:|' +
+    'UPGRADE:|PROXY-AUTHENTICATE:|PROXY-AUTHORIZATION:|';
+  PROXY_CGIHEADER = FCGI_CGIHEADER +
+    'HOST:|USER-AGENT:|EXPECT:|REMOTEIP:|' +
+    'FORWARDED:|X-FORWARDED-|X-REAL-IP:|X-CLIENT-IP:|' +
+    'TRUE-CLIENT-IP:|CF-CONNECTING-IP:|CONTENT-ENCODING:|' +
+    'X-REMOTE-IP:|X-SSL-|SSL-CLIENT-|CLIENT-CERT:|CLIENT-CERT-CHAIN:|';
 
-procedure FastCgiAppendHeaders(var Dest: TSynTempAdder; P, PEnd: PUtf8Char);
+procedure TCgiParams.AddHeaders(P, PEnd: PUtf8Char);
 var
   len, n: PtrInt;
   c: AnsiChar;
@@ -1372,7 +1816,8 @@ begin // caller ensured P <> nil
       else
         exit;  // end of input
     len := BufferLineLength(P, PEnd);
-    if IdemPPChar(P, @FCGI_NOHEADER) < 0 then
+    // check the HTTP headers which should not be sent as HTTP_* variables
+    if IdemPCharSep(P, FCGI_NOHEADER) < 0 then
     begin
       // "Name-Two: value" is sent as HTTP_NAME_TWO = value
       n := 0;
@@ -1396,7 +1841,7 @@ begin // caller ensured P <> nil
         v := P + n + 1;
         while v^ = ' ' do
           inc(v);
-        FastCgiAppendParam(Dest, @name, n + 5, v, P + len - v);
+        Add(@name, n + 5, v, P + len - v);
       end;
     end;
     inc(P, len);
@@ -1449,18 +1894,21 @@ begin
     result := script;
 end;
 
-function FastCgiAppendParams(var Dest: TSynTempAdder;
+function CgiAppendParams(var Dest: TSynTempAdder;
   Ctxt: THttpServerRequestAbstract; const Root, UriPrefix, ServerPort: RawUtf8;
-  Path: PUtf8Char; PathLen: PtrInt; Wsgi: boolean; const ScriptExt: RawUtf8): boolean;
+  Path: PUtf8Char; PathLen: PtrInt; Wsgi: boolean; const ScriptExt: RawUtf8;
+  Script: PFileName): boolean;
 var
   name, p: PUtf8Char;
   namelen, scriptlen, i: PtrInt;
-  tmp: TSynTempBuffer; // no heap allocation for a path up to 4KB
   num: TTemp24;
+  params: TCgiParams;
+  tmp: TSynTempBuffer; // no heap allocation for a path up to 4KB
 begin
   result := false;
   if (PathLen < 0) or
-     ((PathLen = 0) and not Wsgi) then
+     ((PathLen = 0) and
+      not Wsgi) then
     exit;
   // decode the path once, with no temporary RawUtf8 allocation
   name := nil;
@@ -1487,41 +1935,43 @@ begin
   if Wsgi or
      (scriptlen > 0) then
   begin
+    params.Dest := @Dest;
+    params.Env := Script <> nil;
     // the standard CGI/1.1 variables
-    FastCgiAppendParam(Dest, 'GATEWAY_INTERFACE', 'CGI/1.1');
-    FastCgiAppendParam(Dest, 'SERVER_SOFTWARE', 'mORMot2');
-    FastCgiAppendParam(Dest, 'SERVER_PROTOCOL', 'HTTP/1.1');
-    FastCgiAppendParam(Dest, 'REQUEST_METHOD', Ctxt.Method);
-    FastCgiAppendParam(Dest, 'REQUEST_URI', Ctxt.Url);
+    params.Add('GATEWAY_INTERFACE', 'CGI/1.1');
+    params.Add('SERVER_SOFTWARE',   'mORMot2');
+    params.Add('SERVER_PROTOCOL',   'HTTP/1.1');
+    params.Add('REQUEST_METHOD',    Ctxt.Method);
+    params.Add('REQUEST_URI',       Ctxt.Url);
     i := PosExChar('?', Ctxt.Url);
     if i = 0 then
       i := length(Ctxt.Url);
-    FastCgiAppendParam(Dest, 'QUERY_STRING', 12,
+    params.Add('QUERY_STRING', 12,
       PUtf8Char(pointer(Ctxt.Url)) + i, length(Ctxt.Url) - i);
     if Wsgi then
     begin
-      FastCgiAppendParam(Dest, 'SCRIPT_NAME', UriPrefix);
+      params.Add('SCRIPT_NAME', UriPrefix);
       if namelen <> 0 then
-        FastCgiAppendPath(Dest, 'PATH_INFO', '', name, namelen)
+        params.AddPath('PATH_INFO', '', name, namelen)
       else if (length(Ctxt.Url) > length(UriPrefix)) and
               (Ctxt.Url[length(UriPrefix) + 1] = '/') then
-        FastCgiAppendParam(Dest, 'PATH_INFO', '/')
+        params.Add('PATH_INFO', '/')
       else
-        FastCgiAppendParam(Dest, 'PATH_INFO', '');
+        params.Add('PATH_INFO', '');
     end
     else
     begin
-      FastCgiAppendPath(Dest, 'SCRIPT_NAME', UriPrefix, name, scriptlen);
-      FastCgiAppendPath(Dest, 'SCRIPT_FILENAME', Root, name, scriptlen);
-      FastCgiAppendParam(Dest, 'DOCUMENT_ROOT', Root);
+      params.AddPath('SCRIPT_NAME',     UriPrefix, name, scriptlen);
+      params.AddPath('SCRIPT_FILENAME', Root, name, scriptlen, Script);
+      params.Add('DOCUMENT_ROOT', Root);
       if scriptlen < namelen then
-        FastCgiAppendParam(Dest, 'PATH_INFO', 9,
+        params.Add('PATH_INFO', 9,
           name + scriptlen, namelen - scriptlen);
     end;
     if Ctxt.RemoteIP = '' then // see RemoteIPLocalHostAsVoidInServers
-      FastCgiAppendParam(Dest, 'REMOTE_ADDR', '127.0.0.1')
+      params.Add('REMOTE_ADDR', '127.0.0.1')
     else
-      FastCgiAppendParam(Dest, 'REMOTE_ADDR', Ctxt.RemoteIP);
+      params.Add('REMOTE_ADDR', Ctxt.RemoteIP);
     i := length(Ctxt.Host);
     while (i > 0) and
           (Ctxt.Host[i] in ['0' .. '9']) do
@@ -1531,123 +1981,1876 @@ begin
       dec(i) // trim any :port
     else
       i := length(Ctxt.Host);
-    FastCgiAppendParam(Dest, 'SERVER_NAME', 11, pointer(Ctxt.Host), i);
-    FastCgiAppendParam(Dest, 'SERVER_PORT', ServerPort);
+    params.Add('SERVER_NAME', 11, pointer(Ctxt.Host), i);
+    params.Add('SERVER_PORT', ServerPort);
     if hsrHttps in Ctxt.ConnectionFlags then
-      FastCgiAppendParam(Dest, 'HTTPS', 'on');
+      params.Add('HTTPS', 'on');
     if Ctxt.InContentType <> '' then
-      FastCgiAppendParam(Dest, 'CONTENT_TYPE', Ctxt.InContentType);
+      params.Add('CONTENT_TYPE', Ctxt.InContentType);
     if Ctxt.InContent <> '' then
     begin
       p := pointer(StrUInt32(@num[23], length(Ctxt.InContent)));
-      FastCgiAppendParam(Dest, 'CONTENT_LENGTH', 14, p, PUtf8Char(@num[23]) - p);
+      params.Add('CONTENT_LENGTH', 14, p, PUtf8Char(@num[23]) - p);
     end;
     if Ctxt.UserAgent <> '' then
-      FastCgiAppendParam(Dest, 'HTTP_USER_AGENT', Ctxt.UserAgent);
+      params.Add('HTTP_USER_AGENT', Ctxt.UserAgent);
     // each other request header as HTTP_NAME
     p := pointer(Ctxt.InHeaders);
     if p <> nil then
-      FastCgiAppendHeaders(Dest, p, p + length(Ctxt.InHeaders));
+      params.AddHeaders(p, p + length(Ctxt.InHeaders));
     result := true;
   end;
   if PathLen <> 0 then
     tmp.Done;
 end;
 
-const
-  // the CGI headers which are not sent back as such to the HTTP client
-  FCGI_CGIHEADER: array[0..4] of PAnsiChar = (
-    'STATUS:',
-    'CONTENT-TYPE:',
-    'CONTENT-LENGTH:',
-    'LOCATION:',
-    nil);
+function FastCgiAppendParams(var Dest: TSynTempAdder;
+  Ctxt: THttpServerRequestAbstract; const Root, UriPrefix, ServerPort: RawUtf8;
+  Path: PUtf8Char; PathLen: PtrInt; Wsgi: boolean; const ScriptExt: RawUtf8): boolean;
+begin
+  result := CgiAppendParams(Dest, Ctxt, Root, UriPrefix, ServerPort, Path,
+    PathLen, Wsgi, ScriptExt, nil);
+end;
+
+type
+  // shared scratch state for CGI and proxy Connection header processing
+  {$ifdef USERECORDWITHMETHODS}
+  TCgiConnectionHeaders = record
+  {$else}
+  TCgiConnectionHeaders = object
+  {$endif USERECORDWITHMETHODS}
+  public
+    Headers: TSynTempAdder; // uppercase NAME: entries separated by #10
+    procedure Init;
+    procedure Done;
+    function Parse(P: PUtf8Char; Len: PtrInt): boolean;
+    procedure Remove(var H: TSynTempAdder);
+  end;
+  PCgiConnectionHeaders = ^TCgiConnectionHeaders;
+
+procedure TCgiConnectionHeaders.Init;
+begin
+  Headers.Store.Init;
+end;
+
+procedure TCgiConnectionHeaders.Done;
+begin
+  Headers.Store.Done;
+end;
+
+// parse a bounded, comma-separated list from an already validated field value
+// - nil State only validates and rejects an X-Forwarded-For nomination
+function ParseConnectionHeader(P: PUtf8Char; Len: PtrInt;
+  State: PCgiConnectionHeaders): boolean;
+var
+  item, test, dest: PUtf8Char;
+  n: PtrInt;
+begin
+  result := false;
+  while (P <> nil) and
+        (Len > 0) do
+  begin
+    n := GetNextItemBufferLen(P, Len, ',', item, {TrimValue=}true);
+    if n = 0 then
+      continue; // RFC 9110 list recipients ignore empty elements
+    if not HttpTokenValid(item, n) then
+      exit;
+    // filter CGI metadata or necessary body metadata
+    test := nil;
+    case n of // fast per-length O(1) lookup
+      6:
+        test := 'Status';
+      8:
+        test := 'Location';
+      12:
+        test := 'Content-Type';
+      14:
+        test := 'Content-Length';
+      16:
+        test := 'Content-Encoding';
+    end;
+    if (test <> nil) and
+        IdemPropNameUSameLenNotNull(test, item, n) then
+      exit; // those are never connection options: reject
+    if State = nil then
+    begin
+      if (n = 15) and
+         IdemPChar(item, 'X-FORWARDED-FOR') then
+        exit;
+      continue; // resolution needs no scratch list of nominated names
+    end;
+    // store the uppercase name with its colon and a non-token separator
+    dest := State^.Headers.Add(n + 2);
+    UpperCopyBuffer(pointer(dest), pointer(item), n);
+    dest[n] := ':'; // always at least two chars as expected by IdemPCharSep()
+    dest[n + 1] := #10;
+  end;
+  result := true;
+end;
+
+function TCgiConnectionHeaders.Parse(P: PUtf8Char; Len: PtrInt): boolean;
+begin
+  result := ParseConnectionHeader(P, Len, @self);
+end;
+
+// all lines in H were validated and end in CRLF: compact in place only if needed
+procedure TCgiConnectionHeaders.Remove(var H: TSynTempAdder);
+var
+  p, e, next, dest: PUtf8Char;
+begin
+  if (Headers.Size = 0) or
+     (H.Size = 0) then
+    exit;
+  PAnsiChar(Headers.Prepare(1))^ := #0; // terminator for IdemPCharSep
+  p := H.Buffer;
+  e := p + H.Size;
+  dest := p;
+  while p < e do
+  begin
+    next := PosChar(p, e - p, #13) + 2; // each stored line ends in CRLF
+    if IdemPCharSep(p, Headers.Buffer, #10) < 0 then
+    begin
+      if dest <> p then
+        MoveFast(p^, dest^, next - p);
+      inc(dest, next - p);
+    end;
+    p := next;
+  end;
+  H.Size := dest - PUtf8Char(H.Buffer);
+end;
 
 function FastCgiParseOutput(var Output: RawByteString; out Status: integer;
   var ContentType, Headers: RawUtf8): boolean;
 var
-  p, e, next, v: PUtf8Char;
+  p, e, next, v, q, headerend: PUtf8Char;
   len, body, known: PtrInt;
   location: boolean;
+  seen: set of 0..3;
+  connection: TCgiConnectionHeaders;
   h: TSynTempAdder; // no heap allocation up to 4KB of headers
 begin
   result := false;
   Status := 0;
   location := false;
+  seen := [];
   body := -1;
   p := pointer(Output);
   e := p + length(Output);
+  // limit the headers including the void line, but not the body
+  headerend := p + MinPtrInt(length(Output), 64 shl 10);
+  connection.Init;
   h.Init;
-  repeat
-    // each line could end with LF or CRLF
+  try
+    repeat
+      if p >= headerend then
+        break;
+      // each line could end with LF or CRLF
+      next := PosChar(p, headerend - p, #10);
+      if next = nil then
+        break; // missing void line or headers exceed 64KB
+      len := next - p;
+      inc(next);
+      if (len <> 0) and
+         (p[len - 1] = #13) then
+        dec(len);
+      if len = 0 then
+      begin
+        body := next - PUtf8Char(pointer(Output)); // void line = end of headers
+        break;
+      end;
+      // parse this "Name: value" line
+      v := PosChar(p, len, ':');
+      // RFC 9110 field-name = token (no whitespace before the colon)
+      if (v = nil) or
+         not HttpTokenValid(p, v - p) then
+        break;
+      inc(v);
+      while (v < p + len) and
+            (v^ in [' ', #9]) do
+        inc(v);
+      // allow HTAB and obs-text, but not NUL, CR or other control characters
+      q := v;
+      while q < p + len do
+      begin
+        if ((q^ < ' ') and
+            (q^ <> #9)) or
+           (q^ = #127) then
+          break;
+        inc(q);
+      end;
+      if q <> p + len then
+        break;
+      known := IdemPCharSep(p, FCGI_CGIHEADER);
+      if (known >= 0) and
+         (known <= 3) then
+      begin
+        if byte(known) in seen then
+          break; // duplicate singleton CGI header
+        include(seen, known);
+      end;
+      case known of
+        0: // STATUS:
+          begin
+            if (p + len - v < 3) or
+               ((v + 3 < p + len) and
+                not (v[3] in [' ', #9])) then
+              break;
+            Status := GetCardinal(v, v + 3);
+            if (Status < 200) or
+               (Status > 599) then
+              break;
+          end;
+        1: // CONTENT-TYPE:
+          begin
+            if (v < p + len) and
+               (v^ = '!') then
+              break; // reserved for internal HTTP server responses
+            FastSetString(ContentType, v, p + len - v);
+          end;
+        2: // CONTENT-LENGTH:
+          ; // ignored: computed by the HTTP server from the actual body
+        4: // CONNECTION:
+          if not connection.Parse(v, p + len - v) then
+            break;
+        5: // TRANSFER-ENCODING:
+          break; // CGI stdout is an entity body: we do not decode transfer-codings
+        6..12: // remaining hop-by-hop headers
+          ; // the front-end HTTP server owns these fields
+      else
+        begin
+          if known = 3 then      // LOCATION:
+            location := true;    // but still sent back to the HTTP client
+          h.Add(p, len);         // whole header content
+          h.AddDirect(#13, #10); // HTTP headers require CRLF
+        end;
+      end;
+      p := next;
+    until false;
+    if Status = 0 then
+      if location then
+        Status := HTTP_FOUND
+      else
+        Status := HTTP_SUCCESS;
+    if body < 0 then
+      exit;
+    // connection can nominate a field before or after its own header line
+    connection.Remove(h);
+    if h.Store.added <> 0 then // = h.Size
+      dec(h.Store.added, 2);   // no CRLF after the last header
+    FastSetString(Headers, h.Buffer, h.Size);
+    if GetRefCount(Output) <> 1 then
+      delete(Output, 1, body) // should never happen - but safe
+    else
+    begin
+      next := PUtf8Char(pointer(Output)) + body; // Delphi W1036 false positive
+      body := e - next;
+      if body = 0 then
+        FastAssignNew(Output)
+      else
+      begin
+        MoveFast(next^, pointer(Output)^, body);
+        FakeLength(Output, body); // truncate in Output with no allocation
+      end;
+    end;
+    result := true;
+  finally
+    h.Store.Done;
+    connection.Done;
+  end;
+end;
+
+// only end-to-end fields whose representation is the same on both HTTP
+// transports can be configured. Reserve underscore aliases too: some upstream
+// applications map both spellings to the same CGI environment variable
+function ProxyHeaderNameAllowed(const Name: RawUtf8; Request: boolean): boolean;
+var
+  n: RawUtf8;
+begin
+  result := false;
+  if (Name = '') or
+     not HttpTokenValid(pointer(Name), length(Name)) then
+    exit;
+  n := StringReplaceChars(Name, '_', '-') + ':';
+  if IdemPCharSep(pointer(n),
+       'STATUS:|CONTENT-LENGTH:|CONTENT-TYPE:|CONTENT-ENCODING:|' +
+       'ACCEPT-ENCODING:|CONNECTION:|TRANSFER-ENCODING:|KEEP-ALIVE:|' +
+       'PROXY-CONNECTION:|TE:|TRAILER:|UPGRADE:|PROXY-AUTHENTICATE:|' +
+       'PROXY-AUTHORIZATION:|PROXY:|HOST:|EXPECT:|REMOTEIP:|' +
+       'FORWARDED:|X-FORWARDED-|X-REAL-IP:|X-CLIENT-IP:|' +
+       'TRUE-CLIENT-IP:|CF-CONNECTING-IP:|X-REMOTE-IP:|X-SSL-|' +
+       'SSL-CLIENT-|CLIENT-CERT:|CLIENT-CERT-CHAIN:|SEC-WEBSOCKET-|' +
+       'DATE:|X-POWERED-BY:|CONTENT-RANGE:|ACCEPT-RANGES:|' +
+       'LAST-MODIFIED:|WWW-AUTHENTICATE:|') >= 0 then
+    exit;
+  result := (not Request) or
+            (not IdemPChar(pointer(n), 'SERVER:'));
+end;
+
+function ProxyHeaderNameEqual(const A, B: RawUtf8): boolean;
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  result := (length(A) = length(B)) and
+            StrIEqual(pointer(A), pointer(B));
+end;
+
+const
+  PROXY_HEADER_VARIABLE: array[TProxyHeaderVariable] of RawUtf8 = (
+    '', 'remote_addr', 'realip_remote_addr', 'http_host', 'scheme',
+    'request_uri', 'request_path', 'request_method', 'strip_prefix',
+    'remote_user', 'auth_scheme', '');
+
+procedure CompileProxyHeaderTemplate(const Value, Name: RawUtf8;
+  var Capture: TProxyHeaderCapturePlan; out Parts: TProxyHeaderTemplate);
+var
+  i, j, k, n: PtrInt;
+  v: TProxyHeaderVariable;
+  literal, token, field: RawUtf8;
+  braced: boolean;
+
+  procedure Add(Kind: TProxyHeaderVariable; const Text: RawUtf8);
+  var
+    count, slot: PtrInt;
+  begin
+    count := length(Parts);
+    SetLength(Parts, count + 1);
+    if Kind = phvLiteral then
+    begin
+      Parts[count].ValueIndex := -1;
+      Parts[count].Text := Text;
+      exit;
+    end;
+    // deduplicate all references within this policy at startup, including
+    // differently cased $http_* names which have been uppercased already
+    slot := 0;
+    while slot < length(Capture) do
+      if (Capture[slot].Kind = Kind) and
+         (Capture[slot].UpperName = Text) then
+        break
+      else
+        inc(slot);
+    if slot = length(Capture) then
+    begin
+      SetLength(Capture, slot + 1);
+      Capture[slot].Kind := Kind;
+      Capture[slot].UpperName := Text;
+    end;
+    Parts[count].ValueIndex := slot;
+  end;
+
+begin
+  Parts := nil;
+  if HasControlChars(pointer(Value), length(Value)) or
+     (PosExChar(#127, Value) <> 0) then
+    EHttpProxyServer.RaiseUtf8('Control character in header %', [Name]);
+  i := 1;
+  k := length(Value);
+  while i <= k do
+  begin
+    if Value[i] <> '$' then
+    begin
+      j := i;
+      repeat
+        inc(i);
+      until (i > k) or
+            (Value[i] = '$');
+      Append(literal, copy(Value, j, i - j));
+      continue;
+    end;
+    inc(i); // skip the dollar
+    if (i <= k) and
+       (Value[i] = '$') then
+    begin
+      Append(literal, copy(Value, i, 1));
+      inc(i);
+      continue;
+    end;
+    if literal <> '' then
+    begin
+      Add(phvLiteral, literal);
+      literal := '';
+    end;
+    braced := (i <= k) and
+              (Value[i] = '{');
+    if braced then
+      inc(i);
+    j := i;
+    if (i > k) or
+       not (Value[i] in ['A'..'Z', 'a'..'z', '_']) then
+      EHttpProxyServer.RaiseUtf8('Invalid header variable in %', [Name]);
+    repeat
+      inc(i);
+    until (i > k) or
+          not (Value[i] in ['A'..'Z', 'a'..'z', '0'..'9', '_']);
+    token := copy(Value, j, i - j);
+    if braced then
+    begin
+      if (i > k) or
+         (Value[i] <> '}') then
+        EHttpProxyServer.RaiseUtf8('Invalid braced header variable in %', [Name]);
+      inc(i);
+    end;
+    v := phvClientIP;
+    while (v < phvHttpHeader) and
+          (PROXY_HEADER_VARIABLE[v] <> token) do
+      inc(v);
+    if v <> phvHttpHeader then
+      Add(v, '')
+    else if (length(token) > 5) and
+            StartWithExact(token, 'http_') then
+    begin
+      // nginx-style $http_user_agent -> precompiled USER-AGENT:
+      field := StringReplaceChars(copy(token, 6, MaxInt), '_', '-');
+      n := length(field);
+      if (n > 248) or
+         // keep the same accepted name lengths as GetHeader()
+         not HttpTokenValid(pointer(field), n) then
+        EHttpProxyServer.RaiseUtf8(
+          'Invalid HTTP header variable % in %', [token, Name]);
+      Add(phvHttpHeader, UpperCaseU(field) + ':');
+    end
+    else
+      EHttpProxyServer.RaiseUtf8('Unknown header variable % in %', [token, Name]);
+  end;
+  if literal <> '' then
+    Add(phvLiteral, literal);
+end;
+
+procedure CompileProxyHeaderPolicy(const Value: variant; Request: boolean;
+  const Path: RawUtf8; out Policy: TProxyHeaderPolicy;
+  out Capture: TProxyHeaderCapturePlan);
+var
+  fields, values: PDocVariantData;
+  i, j: PtrInt;
+  name, str: RawUtf8;
+  rule: PProxyHeaderRule;
+begin
+  Policy := nil;
+  Capture := nil;
+  if VarIsEmptyOrNull(Value) then
+    exit;
+  if not _SafeObject(Value, fields) then
+    EHttpProxyServer.RaiseUtf8('Expected header policy object for %', [Path]);
+  if fields^.Count > 256 then // static max size of seenindexes: set of byte
+    EHttpProxyServer.RaiseUtf8('Too many header rules for %', [Path]);
+  SetLength(Policy, fields^.Count);
+  rule := pointer(Policy);
+  for i := 0 to fields^.Count - 1 do
+  begin
+    name := fields^.Names[i];
+    rule.Operation := phoSet;
+    if name <> '' then
+      case name[1] of
+        '+':
+          rule.Operation := phoAppend;
+        '?':
+          rule.Operation := phoDefault;
+      end;
+    if rule.Operation <> phoSet then
+      delete(name, 1, 1);
+    if (name = '') or
+       (name[1] in ['+', '?']) or
+       not ProxyHeaderNameAllowed(name, Request) then
+      EHttpProxyServer.RaiseUtf8('Reserved or invalid header % for %', [name, Path]);
+    for j := 0 to i - 1 do
+      if ProxyHeaderNameEqual(name, Policy[j].Name) then
+        EHttpProxyServer.RaiseUtf8('Duplicate header % for %', [name, Path]);
+    rule.Name := name;
+    // server has a transport-generated fallback; only set/remove are defined
+    // for it; never synthesize duplicate or order-dependent Server fields
+    if (rule.Operation <> phoSet) and
+       ProxyHeaderNameEqual(name, 'Server') then
+      EHttpProxyServer.RaiseUtf8('Server only supports set or remove for %', [Path]);
+    if VarIsEmptyOrNull(fields^.Values[i]) then
+    begin
+      if rule.Operation <> phoSet then
+        EHttpProxyServer.RaiseUtf8('Append/default requires a value for header %', [name]);
+      inc(rule);
+      continue;
+    end;
+    if VariantToUtf8(fields^.Values[i], str) then
+    begin
+      SetLength(rule.Values, 1);
+      CompileProxyHeaderTemplate(str, name, Capture, rule.Values[0]);
+    end
+    else if _SafeArray(fields^.Values[i], values) then
+    begin
+      if (values^.Count = 0) and
+         (rule.Operation <> phoSet) then
+        EHttpProxyServer.RaiseUtf8('Append/default requires a value for header %', [name]);
+      SetLength(rule.Values, values^.Count);
+      for j := 0 to values^.Count - 1 do
+        if not VariantToUtf8(values^.Values[j], str) then
+          EHttpProxyServer.RaiseUtf8('Expected string array for header %', [name])
+        else
+          CompileProxyHeaderTemplate(str, name, Capture, rule.Values[j]);
+    end
+    else
+      EHttpProxyServer.RaiseUtf8(
+        'Expected string, null or string array for header %', [name]);
+    inc(rule);
+  end;
+end;
+
+procedure CaptureProxyHeaderValues(Ctxt: THttpServerRequest;
+  const Capture: TProxyHeaderCapturePlan; var Values: TProxyHeaderValues);
+var
+  front: THttpAsyncServerConnection;
+  route: THttpProxyUrl;
+  item: ^TProxyHeaderCapture;
+  dest: ^TProxyHeaderValue;
+  i, q, n: PtrInt;
+begin
+  // fresh managed record: the compiler knows the exact number of distinct
+  // values; no template traversal or incremental allocation on the hot path
+  if Capture = nil then
+    exit;
+  n := length(Capture);
+  SetLength(Values.Items, n);
+  item := pointer(Capture);
+  dest := pointer(Values.Items);
+  for i := 0 to n - 1 do
+  begin
+    case item^.Kind of
+      phvClientIP:
+        begin
+          dest^.Ref := Ctxt.RemoteIP;
+          if dest^.Ref = '' then
+            dest^.Ref := IP4local;
+        end;
+      phvRemoteIP,
+      phvHost:
+        if Ctxt.Connection is THttpAsyncServerConnection then
+        begin
+          front := THttpAsyncServerConnection(Ctxt.Connection);
+          if item^.Kind = phvHost then
+            dest^.Ref := front.Http.Host
+          else
+            dest^.Ref := front.PeerIP;
+        end;
+      phvScheme:
+        if hsrSecured in Ctxt.ConnectionFlags then
+          dest^.Ref := 'https'
+        else
+          dest^.Ref := 'http';
+      phvUri,
+      phvPath:
+        dest^.Ref := Ctxt.Url;
+      phvMethod:
+        dest^.Ref := Ctxt.Method;
+      phvStripPrefix:
+        begin
+          route := Ctxt.RouteOpaque;
+          if route <> nil then
+            dest^.Ref := route.fFastCgiPrefix;
+        end;
+      phvRemoteUser,
+      phvAuthScheme:
+        begin
+          route := Ctxt.RouteOpaque;
+          if route <> nil then
+          begin
+            q := route.AuthenticatedBinding(Ctxt);
+            if q >= 0 then
+              if item^.Kind = phvRemoteUser then
+                dest^.Ref := Ctxt.AuthenticatedUser
+              else
+                dest^.Ref := route.fAuthentication[q].Scheme;
+          end;
+        end;
+      phvHttpHeader:
+        begin
+          // look up the original field without allocating a separate string:
+          // Ctxt owns the source during capture; retain the shared buffer
+          // before returning any non-empty slice to the async exchange
+          dest^.Text := FindNameValuePointer(pointer(Ctxt.InHeaders),
+            pointer(item^.UpperName), dest^.Len);
+          if dest^.Text = nil then
+            dest^.Len := 0 // FindNameValuePointer leaves length undefined
+          else if dest^.Len = 0 then
+            dest^.Text := nil // no reference required for an empty value
+          else if Values.Headers = '' then
+            Values.Headers := Ctxt.InHeaders;
+        end;
+    end;
+    if item^.Kind <> phvHttpHeader then
+    begin
+      dest^.Text := pointer(dest^.Ref);
+      dest^.Len := length(dest^.Ref);
+      if item^.Kind = phvPath then
+      begin
+        q := PosExChar('?', dest^.Ref);
+        if q <> 0 then
+          dest^.Len := q - 1; // slice the retained URI; no copy-on-write
+      end;
+    end;
+    inc(dest);
+    inc(item);
+  end;
+end;
+
+function ProxyPolicyFind(const Policy: TProxyHeaderPolicy;
+  Name: PUtf8Char; Len: PtrInt): PtrInt;
+var
+  rule: PProxyHeaderRule;
+begin
+  rule := pointer(Policy);
+  if Len > 0 then
+    for result := 0 to length(Policy) - 1 do
+      if (length(rule^.Name) = Len) and
+         (StrILNotNil(Name, pointer(rule^.Name), @NormToUpperAnsi7, Len) = Len) then
+        exit
+      else
+        inc(rule);
+  result := -1;
+end;
+
+// expand the same immutable template for a header value or a redirect target
+function ExpandProxyHeaderTemplate(const Template: TProxyHeaderTemplate;
+  const Values: TProxyHeaderValues; Rule: PProxyHeaderRule;
+  var Headers: TSynTempAdder): boolean;
+var
+  k, n: PtrInt;
+  part: ^TProxyHeaderPart;
+  src: ^TProxyHeaderValue;
+begin
+  result := false;
+  // a nil template is an empty value, not a removed header
+  if Rule <> nil then
+  begin
+    Headers.Add(Rule^.Name);
+    Headers.AddDirect(':', ' ');
+  end;
+  part := pointer(Template);
+  for k := 1 to length(Template) do
+  begin
+    n := part^.ValueIndex;
+    if n < 0 then
+      Headers.Add(part^.Text)
+    else
+    begin
+      src := @Values.Items[n];
+      if HasControlChars(src.Text, src.Len) or
+         (ByteScanIndex(pointer(src.Text), src.Len, 127) >= 0) then
+        exit;
+      Headers.Add(src.Text, src.Len);
+    end;
+    inc(part);
+  end;
+  if Rule <> nil then
+    Headers.AddDirect(#13, #10);
+  result := true;
+end;
+
+function ProxyHostPattern(const Host: RawUtf8): RawUtf8;
+var
+  i: PtrInt;
+  name, port: RawUtf8;
+begin
+  result := UpperCaseU(Host);
+  if Host = '' then
+    exit;
+  if Host[1] = '[' then
+  begin
+    if not HttpParseHostAuthority(Host, name, port) or
+       (port <> '') then
+      EHttpProxyServer.RaiseUtf8('Invalid host pattern %', [Host]);
+  end
+  else
+    for i := 1 to length(Host) do
+      if not (Host[i] in ['a'..'z', 'A'..'Z', '0'..'9', '.', '-', '_', '*', '?']) then
+        EHttpProxyServer.RaiseUtf8('Invalid host pattern %', [Host]);
+end;
+
+// keep the redirect authority fixed by configuration: a template may start
+// its path directly with $request_uri or $request_path after that authority
+function ProxyRedirectValid(const Value: RawUtf8; IsTemplate: boolean): boolean;
+var
+  i, first, n: PtrInt;
+  tail, host, port: RawUtf8;
+begin
+  result := false;
+  n := length(Value);
+  if n = 0 then
+    exit;
+  for i := 1 to n do
+    if (Value[i] <= ' ') or
+       (Value[i] >= #127) or
+       (Value[i] = '\') then
+      exit;
+  if Value[1] = '/' then
+  begin
+    result := (n = 1) or
+              (Value[2] <> '/'); // never a network-path reference
+    exit;
+  end;
+  if IdemPChar(pointer(Value), 'HTTPS://') then
+    first := 9
+  else if IdemPChar(pointer(Value), 'HTTP://') then
+    first := 8
+  else
+    exit;
+  i := first;
+  while (i <= n) and not (Value[i] in ['/', '?', '#', '$']) do
+    inc(i);
+  if (i <= n) and
+     (Value[i] = '$') then
+  begin
+    if not IsTemplate then
+      exit;
+    tail := copy(Value, i, MaxInt);
+    if not (StartWithExact(tail, '$request_uri') or
+            StartWithExact(tail, '${request_uri}') or
+            StartWithExact(tail, '$request_path') or
+            StartWithExact(tail, '${request_path}')) then
+      exit;
+  end;
+  result := HttpParseHostAuthority(copy(Value, first, i - first), host, port);
+end;
+
+procedure CompileProxyReturn(Settings: THttpProxyUrlSettings;
+  const ResponsePolicy: TProxyHeaderPolicy; out Template: TProxyHeaderTemplate;
+  out Capture: TProxyHeaderCapturePlan);
+begin
+  Template := nil;
+  Capture := nil;
+  if (Settings.ReturnStatus = 0) and
+     (Settings.Redirect = '') then
+    exit;
+  if (Settings.Source <> '') or
+     Settings.ReverseProxy or
+     Assigned(Settings.OnRequest) then
+    EHttpProxyServer.RaiseUtf8('Return/redirect cannot use a source for %',
+      [Settings.Path]);
+  if Settings.Redirect = '' then
+  begin
+    if (Settings.ReturnStatus < 400) or
+       (Settings.ReturnStatus > 599) then
+      EHttpProxyServer.RaiseUtf8('Invalid return-status for %', [Settings.Path]);
+  end
+  else
+  begin
+    case Settings.ReturnStatus of
+      0, 301, 302, 303, 307, 308: ;
+    else
+      EHttpProxyServer.RaiseUtf8('Invalid redirect status for %', [Settings.Path]);
+    end;
+    if not ProxyRedirectValid(Settings.Redirect, true) then
+      EHttpProxyServer.RaiseUtf8('Invalid redirect target for %', [Settings.Path]);
+    if ProxyPolicyFind(ResponsePolicy, 'Location', 8) >= 0 then
+      EHttpProxyServer.RaiseUtf8('Redirect owns Location for %', [Settings.Path]);
+    CompileProxyHeaderTemplate(Settings.Redirect, 'Location', Capture, Template);
+  end;
+end;
+
+// set/remove, append or default, preserving the order of retained lines:
+// - a default tests field presence, even if its value is empty
+// - result is transactional: a failed expansion cannot leak a partial header block
+function ApplyProxyHeaderPolicy(const Policy: TProxyHeaderPolicy;
+  const Values: TProxyHeaderValues; MaxBytes: integer; var Headers: RawUtf8): boolean;
+var
+  p, e, next, colon, v: PUtf8Char;
+  n, i, j: PtrInt;
+  rule: PProxyHeaderRule;
+  template: PProxyHeaderTemplate;
+  seen: boolean;
+  edited: TSynTempAdder;
+  seenindexes: set of byte; // per request, never mutate the compiled policy
+label
+  bad;
+begin
+  result := true;
+  if Policy = nil then
+    exit;
+  result := false;
+  if length(Headers) > MaxBytes then
+    exit;
+  inc(MaxBytes, 2); // final CRLF is trimmed below
+  seen := false;
+  edited.Init;
+  p := pointer(Headers);
+  e := p + length(Headers);
+  while p < e do
+  begin
     next := PosChar(p, e - p, #10);
     if next = nil then
-      break; // the headers are not ended by a void line
-    len := next - p;
-    inc(next);
-    if (len <> 0) and
-       (p[len - 1] = #13) then
-      dec(len);
-    if len = 0 then
+      next := e;
+    n := next - p;
+    if (n > 0) and
+       (p[n - 1] = #13) then
+      dec(n);
+    // local custom headers can have a trailing CRLF. Ignore empty lines
+    if n > 0 then
     begin
-      body := next - PUtf8Char(pointer(Output)); // void line = end of headers
-      break;
-    end;
-    // parse this "Name: value" line
-    v := PosChar(p, len, ':');
-    if (v = nil) or
-       (v = p) then
-      break;
-    repeat
-      inc(v);
-    until v^ <> ' ';
-    known := IdemPPChar(p, @FCGI_CGIHEADER);
-    case known of
-      0: // STATUS:
-        Status := GetCardinal(v);
-      1: // CONTENT-TYPE:
-        FastSetString(ContentType, v, p + len - v);
-      2: // CONTENT-LENGTH:
-        ; // ignored: computed by the HTTP server from the actual body
-    else
+      colon := PosChar(p, n, ':');
+      if (colon = nil) or
+         not HttpTokenValid(p, colon - p) then
+        goto bad;
+      v := colon + 1;
+      while v < p + n do
       begin
-        if known = 3 then      // LOCATION:
-          location := true;    // but still sent back to the HTTP client
-        h.Add(p, len);         // whole header content
-        h.AddDirect(#13, #10); // HTTP headers require CRLF
+        if ((v^ < ' ') and
+            (v^ <> #9)) or
+           (v^ = #127) then
+          goto bad;
+        inc(v);
+      end;
+      i := ProxyPolicyFind(Policy, p, colon - p);
+      if (i >= 0) and
+         (Policy[i].Operation = phoDefault)  then
+      begin
+        if not seen then
+        begin
+          FillCharFast(seenindexes, SizeOf(seenindexes), 0); // 32 bytes once
+          seen := true;
+        end;
+        include(seenindexes, byte(i));
+      end;
+      if (i < 0) or
+         (Policy[i].Operation <> phoSet) then
+      begin
+        edited.Add(p, n);
+        edited.AddDirect(#13, #10);
+        if edited.Size > MaxBytes then
+          goto bad;
       end;
     end;
     p := next;
-  until false;
-  if Status = 0 then
-    if location then
-      Status := HTTP_FOUND
-    else
-      Status := HTTP_SUCCESS;
-  if (body < 0) or
-     (Status < 100) or
-     (Status > 599) then
-  begin
-    h.Store.Done;
-    exit;
+    if p < e then
+      inc(p);
   end;
-  if h.Store.added <> 0 then // = h.Size
-    dec(h.Store.added, 2);   // no CRLF after the last header
-  h.Done(Headers);
-  if GetRefCount(Output) <> 1 then
-    delete(Output, 1, body) // should never happen - but safe
+  rule := pointer(Policy);
+  for i := 0 to length(Policy) - 1 do
+  begin
+    if not ((rule^.Operation = phoDefault) and
+            seen and
+            (byte(i) in seenindexes)) then
+    begin
+      template := pointer(rule^.Values);
+      for j := 1 to length(rule^.Values) do
+        if (not ExpandProxyHeaderTemplate(template^, Values, rule, edited)) or
+           (edited.Size > MaxBytes) then
+          goto bad
+        else
+          inc(template)
+    end;
+    inc(rule);
+  end;
+  if edited.Store.added > 2 then
+    dec(edited.Store.added, 2); // trim the ending #13#10
+  edited.Done(headers); // replace on success
+  result := true;
+  exit;
+bad:
+  edited.Store.Done;
+end;
+
+type
+  TProxyHeaderFlags = set of (
+    phRequest, phStripIdentity, phEncoding);
+
+  // one header processing context: filter, optionally edit, then validate again
+  // - kept by an exchange for its response policy, or on the stack for startup
+  {$ifdef USERECORDWITHMETHODS}
+  TProxyHeaderContext = record
+  {$else}
+  TProxyHeaderContext = object
+  {$endif USERECORDWITHMETHODS}
+  private
+    fEdited, fEncoding, fBeforeEncoding: RawUtf8;
+    fPolicy: TProxyHeaderPolicy;
+    fValues: TProxyHeaderValues;
+    function Filter(const Source: RawUtf8; var Dest: RawUtf8;
+      Flags: TProxyHeaderFlags): boolean;
+  public
+    Method, Url, Headers, UpstreamHost: RawUtf8;
+    MaxHeaderBytes, Status: integer;
+    Event: TOnHttpProxyHeaders;
+    procedure InitEvent(Ctxt: THttpServerRequest; const aEvent: TOnHttpProxyHeaders;
+      const aPolicy: TProxyHeaderPolicy; const aValues: TProxyHeaderValues);
+    function ErrorHeaders: RawUtf8;
+    function Parse(const Source: RawUtf8; Flags: TProxyHeaderFlags): boolean;
+    function Route(const Source: RawUtf8; Flags: TProxyHeaderFlags;
+      Ctxt: THttpServerRequest = nil;
+      const OnRequest: TOnHttpProxyRequestHeaders = nil): boolean;
+  end;
+
+  // owned by the physical frontend, not by an individual request
+  THttpProxyAffinity = class
+    Owner: TAsyncConnections;
+    Handle: TConnectionAsyncHandle;
+    Origin: RawUtf8;
+    function OnIdle(Connection: TAsyncConnection;
+      nowsec: TAsyncConnectionSec): boolean;
+    destructor Destroy; override;
+  end;
+
+  THttpProxyUpstream = class
+  public
+    Policy: TProxyHeaderContext;
+    Server: THttpAsyncServer;
+    Handle: TConnectionAsyncHandle;
+    Limit, BufferSize: integer;
+    StreamResponse, Affinity: boolean;
+    RequestPipe, Pipe: TAsyncPipeStream;
+    PendingUri: TUri;
+    PendingMethod, PendingHeaders, PendingHost, PendingType, PendingUpgrade: RawUtf8;
+    PendingBody: RawByteString;
+    PendingLength: Int64;
+    WebSocketAccept: TShort31;
+    Progress: Int64;
+    ProgressSec: TAsyncConnectionSec;
+    function OnIdle(Connection: TAsyncConnection;
+      nowsec: TAsyncConnectionSec): boolean;
+    procedure Reuse(Connection: THttpAsyncClientConnection);
+    procedure SendResponse(const Content, ContentType: RawUtf8;
+      Status: cardinal; const Headers: RawUtf8; Close: boolean);
+    function StartUpgrade(Connection: THttpAsyncClientConnection): boolean;
+    destructor Destroy; override;
+    function StartResponse(Connection: THttpAsyncClientConnection): boolean;
+    function OnState(Sender: TObject; State: TOnHttpClientState;
+      Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
+  end;
+
+  // synchronous preparation only: no request or route pointer survives Start
+  {$ifdef USERECORDWITHMETHODS}
+  TAsyncProxyRequest = record
+  {$else}
+  TAsyncProxyRequest = object
+  {$endif USERECORDWITHMETHODS}
+  public
+    Ctxt: THttpServerRequest;
+    Settings: THttpProxyUrlSettings;
+    Route: THttpProxyUrl; // used only during synchronous Start
+    RequestValues, ResponseValues: TProxyHeaderValues;
+    Server: THttpAsyncServer;
+    Limit: integer;
+    Remote: TUri;
+    Head: TProxyHeaderContext;
+    function Start(var Upstream: TUri; const UpstreamHeaders: RawUtf8;
+      aFront: THttpAsyncServerConnection = nil): cardinal;
+    function StartRoute(One: THttpProxyUrl;
+      aFront: THttpAsyncServerConnection): cardinal;
+  end;
+
+
+{ TProxyHeaderContext }
+
+procedure TProxyHeaderContext.InitEvent(Ctxt: THttpServerRequest;
+  const aEvent: TOnHttpProxyHeaders; const aPolicy: TProxyHeaderPolicy;
+  const aValues: TProxyHeaderValues);
+begin
+  Event := aEvent;
+  fPolicy := aPolicy; // ref-counted immutable array, no route pointer retained
+  if fPolicy <> nil then
+    fValues := aValues; // immutable managed strings/arrays, not a request pointer
+  if Assigned(Event) then
+  begin
+    Method := Ctxt.Method;
+    Url := Ctxt.Url;
+  end
   else
   begin
-    body := e - next;
-    if body = 0 then
-      FastAssignNew(Output)
-    else
+    Method := '';
+    Url := '';
+  end;
+end;
+
+function TProxyHeaderContext.ErrorHeaders: RawUtf8;
+begin
+  result := '';
+  // gateway failures have no upstream headers or callback to edit: an invalid
+  // expansion must not prevent the original safe error from being sent
+  ApplyProxyHeaderPolicy(fPolicy, fValues, MaxHeaderBytes, result);
+end;
+
+function TProxyHeaderContext.Filter(const Source: RawUtf8; var Dest: RawUtf8;
+  Flags: TProxyHeaderFlags): boolean;
+var
+  p, e, next, colon, v: PUtf8Char;
+  len, kind: PtrInt;
+  name: RawUtf8;
+  connection: TCgiConnectionHeaders; // stack-local options buffer
+  f: set of (keep, hostseen, encoded);
+  h: TSynTempAdder;
+begin
+  result := false;
+  f := [];
+  Dest := '';
+  fEncoding := '';
+  p := pointer(Source);
+  e := p + length(Source);
+  connection.Init;
+  h.Init;
+  try
+    while p < e do
     begin
-      MoveFast(next^, pointer(Output)^, body);
-      FakeLength(Output, body); // truncate in Output with no allocation
+      next := PosChar(p, e - p, #10);
+      if next = nil then
+        next := e;
+      len := next - p;
+      if next < e then
+        inc(next);
+      if (len <> 0) and
+         (p[len - 1] = #13) then
+        dec(len);
+      colon := PosChar(p, len, ':');
+      if (colon = nil) or
+         not HttpTokenValid(p, colon - p) then
+        exit;
+      v := colon + 1;
+      while v < p + len do
+      begin
+        if ((v^ < ' ') and
+            (v^ <> #9)) or
+           (v^ = #127) then
+          exit;
+        inc(v);
+      end;
+      exclude(f, keep);
+      kind := IdemPCharSep(p, PROXY_CGIHEADER);
+      if ([phRequest, phStripIdentity] <= Flags) and
+         (PosChar(p, colon - p, '_') <> nil) then
+      begin
+        // CGI applications can see both underscores and hyphens as underscores
+        FastSetString(name, p, colon - p + 1);
+        name := StringReplaceChars(name, '_', '-');
+        case IdemPCharSep(pointer(name), PROXY_CGIHEADER) of
+          16..22,
+          24..28:
+            kind := 17; // strip incoming identity aliases too
+        end;
+      end;
+      case kind of
+        0:
+          include(f, keep); // CGI Status
+        1..2, // content type and length are handled separately
+        5..12:
+          ; // framing/hop-by-hop fields are generated per hop
+        4:
+          if not connection.Parse(colon + 1, p + len - colon - 1) then
+            exit;
+        13:
+          if phRequest in Flags then
+          begin
+            if hostseen in f then
+              exit; // do not forward ambiguous client authorities
+            include(f, hostseen);
+          end
+          else
+            include(f, keep); // upstream Host is handled separately
+        14:
+          include(f, keep); // preserve User-Agent
+        15, 16:
+          if phRequest in Flags then // Expect, RemoteIP
+            exclude(f, keep)
+          else
+            include(f, keep);
+        17..22,
+        24..28:
+          // never forward client-supplied identity assertions if phStripIdentity
+          if [phRequest, phStripIdentity] * Flags = [phRequest, phStripIdentity] then
+            exclude(f, keep)
+          else
+            include(f, keep);
+        23: // Content-Encoding
+          begin
+            f := f + [keep, encoded];
+            if phEncoding in Flags then
+            begin
+              Append(fEncoding, p, len);
+              Append(fEncoding, #13#10);
+            end;
+          end;
+      else
+        include(f, keep); // Location and any other end-to-end header
+      end;
+      if keep in f then
+      begin
+        h.Add(p, len);
+        h.AddDirect(#13, #10);
+      end;
+      p := next;
+    end;
+    connection.Remove(h);
+    if h.Size > 0 then
+      FastSetString(Dest, h.Buffer, h.Size - 2);
+    // never detach an encoding from its body via a Connection option
+    result := not (encoded in f) or
+              (FindNameValue(pointer(Dest), 'CONTENT-ENCODING:') <> nil);
+  finally
+    connection.Done;
+    h.Store.Done;
+  end;
+end;
+
+function TProxyHeaderContext.Parse(const Source: RawUtf8;
+  Flags: TProxyHeaderFlags): boolean;
+begin
+  result := Filter(Source, Headers, Flags);
+end;
+
+// use the resolved async metadata, never the incoming forwarding headers:
+// an opt-in verified chain is computed before either request dispatch path
+function ProxyForwardHeaders(Ctxt: THttpServerRequest;
+  var Headers, Host: RawUtf8): boolean;
+var
+  one: THttpProxyUrl;
+  front: THttpAsyncServerConnection;
+  i: PtrInt;
+  port: cardinal;
+  ip, chain, scheme: RawUtf8;
+  authority: TUri;
+begin
+  result := false;
+  one := Ctxt.RouteOpaque;
+  if (one = nil) or
+     not (Ctxt.Connection is THttpAsyncServerConnection) then
+    exit;
+  front := THttpAsyncServerConnection(Ctxt.Connection);
+  ip := Ctxt.RemoteIP;
+  if ip = '' then // see RemoteIPLocalHostAsVoidInServers
+    ip := IP4local;
+  chain := front.ResolvedForwardedFor;
+  if chain = '' then
+    chain := ip;
+  if hsrSecured in Ctxt.ConnectionFlags then
+    scheme := 'https'
+  else
+    scheme := 'http';
+  AppendLine(Headers, ['X-Real-IP: ', ip, #13#10 +
+                       'X-Forwarded-For: ', chain, #13#10 +
+                       'X-Forwarded-Proto: ', scheme]);
+  Host := front.Http.Host;
+  if Host <> '' then
+  begin
+    // the parsed HTTP authority may include a port or bracketed IPv6:
+    // reject delimiters, whitespace and non-numeric ports before reuse
+    for i := 1 to length(Host) do
+      if not (Host[i] in ['a'..'z', 'A'..'Z', '0'..'9', '.', '-', '_',
+                          ':', '[', ']']) then
+        exit;
+    if not authority.From(scheme + '://' + Host) or
+       (authority.Layer <> nlTcp) or
+       (authority.Port = '') or
+       (length(authority.Port) > 5) then
+      exit;
+    if authority.Server[1] = '[' then
+    begin
+      if not NetIsIP6(pointer(authority.Server)) then
+        exit;
+    end
+    else if (PosExChar('[', authority.Server) <> 0) or
+            (PosExChar(']', authority.Server) <> 0) then
+      exit;
+    for i := 1 to length(authority.Port) do
+      if not (authority.Port[i] in ['0'..'9']) then
+        exit;
+    port := GetCardinal(pointer(authority.Port));
+    if (port = 0) or
+       (port > 65535) then
+      exit;
+    AppendLine(Headers, ['X-Forwarded-Host: ', Host, #13#10 +
+                         'X-Forwarded-Port: ', authority.Port]);
+  end;
+  if one.fFastCgiPrefix <> '' then
+    AppendLine(Headers, ['X-Forwarded-Prefix: ', one.fFastCgiPrefix]);
+  if one.Settings.RewriteHost then
+    Host := '';
+  result := true;
+end;
+
+function TProxyHeaderContext.Route(const Source: RawUtf8; Flags: TProxyHeaderFlags;
+  Ctxt: THttpServerRequest; const OnRequest: TOnHttpProxyRequestHeaders): boolean;
+begin
+  result := false;
+  Headers := '';
+  UpstreamHost := '';
+  if length(Source) > MaxHeaderBytes then
+    exit;
+  if (Ctxt = nil) and
+     (fPolicy = nil) and
+     not Assigned(Event) and
+     not Assigned(OnRequest) then
+  begin
+    result := Parse(Source, Flags + [phStripIdentity]);
+    exit;
+  end;
+  try
+    if not Filter(Source, fEdited, Flags + [phStripIdentity, phEncoding]) then
+      exit;
+    fBeforeEncoding := fEncoding;
+    if (Ctxt <> nil) and
+       (phRequest in Flags) and
+       not ProxyForwardHeaders(Ctxt, fEdited, UpstreamHost) then
+      exit;
+    if not ApplyProxyHeaderPolicy(fPolicy, fValues, MaxHeaderBytes, fEdited) then
+      exit;
+    try
+      if Assigned(Event) then
+        Event(Method, Url, Status, fEdited);
+      if Assigned(OnRequest) then
+        OnRequest(Ctxt, fEdited);
+    except
+      exit;
+    end;
+    // validate again after edits: reject reserved fields and representation changes
+    result := (length(fEdited) <= MaxHeaderBytes) and
+              Filter(fEdited, Headers, Flags + [phEncoding]) and
+              (Headers = fEdited) and
+              (fBeforeEncoding = fEncoding);
+  finally
+    fEdited := '';
+    fBeforeEncoding := '';
+    fEncoding := '';
+  end;
+end;
+
+
+{ THttpProxyAffinity }
+
+function THttpProxyAffinity.OnIdle(Connection: TAsyncConnection;
+  nowsec: TAsyncConnectionSec): boolean;
+var
+  front: THttpAsyncServerConnection absolute Connection;
+  upstream: TAsyncConnection;
+  client: THttpAsyncClientConnection absolute upstream;
+begin
+  result := false;
+  if (Handle = 0) or
+     (front.Http.State <> hrsGetCommand) or
+     (front.PendingWrite <> 0) then
+    exit;
+  case Owner.ConnectionFindAndTryLock(Handle, upstream, false, false) of
+    nrOk:
+      try
+        result := client.IsClosed or
+                  ((client.Http.State = hrsResponseDone) and
+                   (client.Socket.WaitFor(0, [neRead, neError]) <> []));
+      finally
+        client.UnLock(false);
+      end;
+    nrNotFound:
+      result := true; // and close
+  end; // nrRetry: leave the busy endpoint alone until the next idle check
+  if result then
+    Owner.RequestClose(front.Handle);
+end;
+
+destructor THttpProxyAffinity.Destroy;
+begin
+  if Handle <> 0 then
+    Owner.RequestClose(Handle);
+  inherited Destroy;
+end;
+
+
+
+{ THttpProxyUpstream }
+
+function THttpProxyUpstream.OnIdle(Connection: TAsyncConnection;
+  nowsec: TAsyncConnectionSec): boolean;
+var
+  front: TAsyncConnection;
+  bytes: Int64;
+  timeout: cardinal;
+begin
+  result := false;
+  case Connection.Owner.ConnectionFindAndTryLock(Handle, front, false, false) of
+    nrOk:
+      try
+        bytes := front.TransferredBytes + Connection.TransferredBytes;
+      finally
+        front.UnLock(false);
+      end;
+    nrNotFound:
+      begin
+        Connection.Owner.RequestClose(Connection.Handle);
+        result := true;
+        exit;
+      end;
+  else
+    exit; // busy: never wait for the other endpoint while holding this one
+  end;
+  if Progress <> bytes then
+  begin
+    Progress := bytes;
+    ProgressSec := nowsec;
+    exit;
+  end;
+  timeout := Server.ServerKeepAliveTimeOut;
+  if timeout = 0 then
+    timeout := 30
+  else
+    timeout := MaxPtrUInt(1, timeout div 1000);
+  if cardinal(nowsec - ProgressSec) >= timeout then
+    result := THttpAsyncClientConnection(Connection).RequestTimeout;
+end;
+
+destructor THttpProxyUpstream.Destroy;
+begin
+  if RequestPipe <> nil then
+    RequestPipe.Release;
+  if Pipe <> nil then
+    Pipe.Release;
+  inherited Destroy;
+end;
+
+procedure THttpProxyUpstream.SendResponse(const Content, ContentType: RawUtf8;
+  Status: cardinal; const Headers: RawUtf8; Close: boolean);
+begin
+  if Close then
+    Server.AsyncResponseClose(Handle, Content, ContentType, Status, Headers)
+  else
+    Server.AsyncResponse(Handle, Content, ContentType, Status, Headers);
+end;
+
+procedure THttpProxyUpstream.Reuse(Connection: THttpAsyncClientConnection);
+var
+  accepted: boolean;
+begin
+  accepted := false;
+  try
+    try
+      if (Connection <> nil) and
+         not Server.Async.Terminated then
+        accepted := Server.Clients.StartRequest(nil, PendingUri, PendingMethod,
+          PendingHeaders, '', nil, OnState, nil, [hcsBeforeSendHeaders,
+          hcsAfterSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed],
+          PendingBody, PendingType, true, PendingHost, RequestPipe,
+          PendingLength, [hosNonBlocking], PendingUpgrade,
+          true, Connection.Handle, OnIdle) = nrOk;
+      if accepted then
+      begin
+        PendingBody := '';
+        PendingHeaders := '';
+        exit; // the terminal callback now owns this exchange
+      end;
+      if Connection <> nil then
+        Connection.Owner.RequestClose(Connection.Handle);
+      if not Server.Async.Terminated then
+        SendResponse('Upstream connection closed', TEXT_CONTENT_TYPE,
+          HTTP_BADGATEWAY, Policy.ErrorHeaders, true);
+    except
+      if not Server.Async.Terminated then
+        Server.Async.RequestClose(Handle);
+    end;
+  finally
+    if not accepted then
+    begin
+      if RequestPipe <> nil then
+        RequestPipe.Abort;
+      Free;
     end;
   end;
-  result := true;
+end;
+
+
+// validate the key and version without copying header values
+function ProxyWebSocketKey(const Headers: RawUtf8; out KeyLen: PtrInt): PUtf8Char;
+var
+  version: PUtf8Char;
+  len: PtrInt;
+begin
+  result := FindNameValuePointerUnique(pointer(Headers), 'SEC-WEBSOCKET-KEY:', KeyLen);
+  if result = nil then
+    exit;
+  version := FindNameValuePointerUnique(pointer(Headers), 'SEC-WEBSOCKET-VERSION:', len);
+  if (Base64ToBinLengthSafe(pointer(result), KeyLen) <> 16) or
+     (len <> 2) or
+     not IdemPChar(version, '13') then
+  begin
+    result := nil;
+    KeyLen := 0;
+  end;
+end;
+
+function THttpProxyUpstream.StartUpgrade(
+  Connection: THttpAsyncClientConnection): boolean;
+var
+  p: PUtf8Char;
+  len: PtrInt;
+begin
+  result := false;
+  if WebSocketAccept = '' then
+    exit;
+  p := FindNameValuePointerUnique(pointer(Connection.Http.Headers), 'UPGRADE:', len);
+  if (len <> 9) or
+     not IdemPChar(p, 'WEBSOCKET') then
+    exit;
+  p := FindNameValuePointerUnique(pointer(Connection.Http.Headers),
+    'SEC-WEBSOCKET-ACCEPT:', len);
+  if (len <> length(WebSocketAccept)) or
+     not CompareMem(p, @WebSocketAccept[1], len) then
+    exit;
+  Policy.Status := 101;
+  Policy.MaxHeaderBytes := Server.HeadersMaximumSize;
+  if not Policy.Route(Connection.Http.Headers, []) then
+    exit;
+  p := FindNameValuePointerUnique(pointer(Policy.Headers), 'SEC-WEBSOCKET-ACCEPT:', len);
+  if (len <> length(WebSocketAccept)) or
+     not CompareMem(p, @WebSocketAccept[1], len) then
+    exit;
+  result := Server.AsyncUpgrade(Handle, Connection, Policy.Headers);
+end;
+
+
+function THttpProxyUpstream.StartResponse(
+  Connection: THttpAsyncClientConnection): boolean;
+var
+  http: PHttpRequestContext;
+  len: Int64;
+  p: TAsyncPipeStream;
+begin
+  result := false;
+  http := @Connection.Http;
+  Policy.Status := Connection.ResponseStatus;
+  Policy.MaxHeaderBytes := Server.HeadersMaximumSize;
+  if (Policy.Status < HTTP_SUCCESS) or
+     ((http^.ContentType <> '') and
+      (http^.ContentType[1] = '!')) or
+     not Policy.Route(http^.Headers, []) then
+    exit;
+  len := http^.ContentLength;
+  if hfTransferChunked in http^.HeaderFlags then
+    len := -1;
+  p := TAsyncPipeStream.Create(Connection.Owner, Handle, Connection.Handle, BufferSize);
+  try
+    p.ExpectedSize := len;
+    if not Connection.SetInStream(p, [hosNonBlocking]) then
+      exit;
+    Pipe := p;
+    p := nil;
+    http^.ContentMaxSize := 0; // the response no longer needs a memory limit
+    Pipe.Retain; // the http reader releases its reference even on rejection
+    result := Server.AsyncResponseStream(Handle, Pipe, http^.ContentType,
+      len, Policy.Status, Policy.Headers, [hosNonBlocking], Pipe.ReaderDone,
+      Affinity and
+      (not Connection.KeepAlive or
+       (hfConnectionClose in http^.HeaderFlags) or
+       (rfHttp10 in http^.ResponseFlags)));
+  finally
+    p.Free; // not installed
+  end;
+end;
+
+function THttpProxyUpstream.OnState(Sender: TObject; State: TOnHttpClientState;
+  Connection: THttpAsyncClientConnection): TPollAsyncSocketOnReadWrite;
+var
+  http: PHttpRequestContext;
+begin
+  http := @Connection.Http;
+  result := soContinue;
+  case State of
+    hcsBeforeSendHeaders:
+      begin
+        http^.ContentMaxSize := Limit;
+        if RequestPipe <> nil then
+          RequestPipe.SetReader(Connection.Handle);
+      end;
+    hcsAfterSendHeaders:
+      if RequestPipe <> nil then
+      begin
+        RequestPipe.ReaderDone(true);
+        RequestPipe := nil;
+      end;
+    hcsHeadersReceived:
+      begin
+        if Connection.ResponseStatus = 101 then
+        begin
+          if not StartUpgrade(Connection) then
+            result := soClose;
+          exit;
+        end;
+        if RequestPipe <> nil then
+          RequestPipe.SetReader(0); // the final response detached the upload reader
+        if (Connection.ResponseStatus = HTTP_NOCONTENT) or
+           (Connection.ResponseStatus = HTTP_NOTMODIFIED) then
+          http^.State := hrsWaitProcessing // no payload, even with a length on 304
+        else if StreamResponse and
+                not IsHead(http^.CommandMethod) and
+                (Connection.ResponseStatus <> HTTP_RESETCONTENT) and
+                (http^.State in [hrsGetBodyChunkedHexFirst,
+                                 hrsGetBodyContentLengthFirst]) then
+        begin
+          if not StartResponse(Connection) then
+            result := soClose;
+        end
+        else if (http^.ContentLength > Limit) or
+                ((http^.ContentLength < 0) and
+                 not (hfTransferChunked in http^.HeaderFlags) and
+                 (Connection.ResponseStatus <> HTTP_RESETCONTENT)) then
+          result := soClose; // oversized or EOF-delimited upstream response
+      end;
+    hcsFinished,
+    hcsFailed:
+      begin
+        result := soClose;
+        if Connection.StartFailed then
+          exit; // the synchronous caller owns setup failure and the exchange
+        try
+          if http^.State = hrsUpgraded then
+          begin
+            result := soContinue; // the relay now owns both endpoints
+            exit;
+          end;
+          if (RequestPipe <> nil) and
+             (http^.ContentStream = RequestPipe) then
+          begin
+            http^.ContentStream := nil;
+            http^.ContentStreamOptions := [];
+          end;
+          if Pipe <> nil then
+          begin
+            http^.ContentStream := nil;
+            http^.ContentStreamOptions := [];
+            if State = hcsFinished then
+            begin
+              if Affinity and
+                 Connection.KeepAlive then
+                result := soContinue;
+              Pipe.Finish;
+            end
+            else
+              Pipe.Abort;
+            exit; // the response headers have already been handed over
+          end;
+          if Server.Async.Terminated then
+            exit; // the frontend registry is being released
+          Policy.Status := Connection.ResponseStatus;
+          Policy.MaxHeaderBytes := Server.HeadersMaximumSize;
+          if (State = hcsFinished) and
+             (Connection.ResponseStatus >= 200) and
+             (length(http^.Content) <= Limit) and
+             ((http^.ContentType = '') or
+              (http^.ContentType[1] <> '!')) and
+             Policy.Route(http^.Headers, []) then
+           begin
+             SendResponse(RawUtf8(http^.Content), http^.ContentType,
+               Connection.ResponseStatus, Policy.Headers,
+               Affinity and not Connection.KeepAlive);
+             if Affinity and
+                Connection.KeepAlive then
+               result := soContinue;
+           end
+           else if Connection.TimedOut then
+             SendResponse('Upstream timeout', TEXT_CONTENT_TYPE,
+               HTTP_GATEWAYTIMEOUT, Policy.ErrorHeaders, true)
+           else
+             SendResponse('Upstream request failed', TEXT_CONTENT_TYPE,
+               HTTP_BADGATEWAY, Policy.ErrorHeaders, Affinity);
+        finally
+          // let the normal error response detach an incomplete frontend body
+          if (State = hcsFailed) and
+             (RequestPipe <> nil) then
+            RequestPipe.Abort;
+          Free;
+        end;
+      end;
+  end;
+end;
+
+{ TAsyncProxyRequest }
+
+function TAsyncProxyRequest.Start(var Upstream: TUri;
+  const UpstreamHeaders: RawUtf8; aFront: THttpAsyncServerConnection): cardinal;
+var
+  exchange: THttpProxyUpstream;
+  affinity: THttpProxyAffinity;
+  front: THttpAsyncServerConnection;
+  client: THttpAsyncClientConnection;
+  origin, host: RawUtf8;
+  keep, started: boolean;
+  http: PHttpRequestContext;
+  bodylen: Int64;
+  upgrade, requestheaders, contenttype: RawUtf8;
+  key, p: PUtf8Char;
+  keylen, len: PtrInt;
+  digest: TSha1Digest;
+begin
+  result := HTTP_BADREQUEST;
+  if (Ctxt = nil) or
+     (not (Ctxt.Server is THttpAsyncServer)) or
+     (Limit <= 0) or
+     HasControlChars(pointer(Upstream.Address), length(Upstream.Address)) or
+     HasControlChars(pointer(Upstream.Server), length(Upstream.Server)) or
+     (PosExChar(' ', Upstream.Address) <> 0) then
+    exit;
+  result := HTTP_NOTIMPLEMENTED;
+  http := Ctxt.ConnectionHttp;
+  if aFront <> nil then
+    http := @aFront.Http;
+  if http = nil then
+    exit;
+  keep := (Settings <> nil) and
+          Settings.ConnectionAffinity;
+  front := THttpAsyncServerConnection(Ctxt.Connection);
+  affinity := nil;
+  if front <> nil then
+    if front.ConnectionObject is THttpProxyAffinity then
+      affinity := THttpProxyAffinity(front.ConnectionObject);
+  if (affinity <> nil) and
+     not keep then
+  begin
+    result := HTTP_MISDIRECTED_REQUEST;
+    include(http^.HeaderFlags, hfConnectionClose);
+    exit;
+  end;
+  if keep and
+     ((front = nil) or
+      ((front.ConnectionObject <> nil) and
+       (affinity = nil))) then
+    exit;
+
+  key := nil;
+  keylen := 0;
+  if (hfConnectionUpgrade in http^.HeaderFlags) or
+     (http^.Upgrade <> '') then
+  begin
+    if (Settings = nil) or
+       not (acoRelayWork in THttpAsyncServer(Ctxt.Server).Async.Options) then
+      exit;
+    result := HTTP_BADREQUEST;
+    if (aFront <> nil) or
+       not IsGet(Ctxt.Method) or
+       (http^.ContentLength > 0) or
+       (hfTransferChunked in http^.HeaderFlags) or
+       (rfHttp10 in http^.ResponseFlags) or
+       (hfConnectionClose in http^.HeaderFlags) or
+       not (hfConnectionUpgrade in http^.HeaderFlags) then
+      exit;
+    requestheaders := Ctxt.InHeaders; // retain the key across header callbacks
+    p := FindNameValuePointerUnique(pointer(requestheaders), 'UPGRADE:', len);
+    if (len <> 9) or
+       not IdemPChar(p, 'WEBSOCKET') then
+      exit;
+    key := ProxyWebSocketKey(requestheaders, keylen);
+    if key = nil then
+      exit;
+    upgrade := 'websocket';
+    // an unsuccessful handshake must not reuse retained protocol bytes as http
+    include(http^.HeaderFlags, hfConnectionClose);
+  end;
+  result := HTTP_UNSUPPORTEDMEDIATYPE;
+  if ((Settings = nil) or
+      not (hroProxyContent in http^.Options)) and
+     (FindNameValue(pointer(Ctxt.InHeaders), 'CONTENT-ENCODING:') <> nil) then
+    exit; // a late application callback may already have decoded the content
+  if Settings <> nil then
+    include(http^.Options, hroProxyContent);
+  result := HTTP_PAYLOADTOOLARGE;
+  if (Ctxt.InContentStream <> nil) or
+     (length(Ctxt.InContent) > Limit) then
+    exit;
+  result := HTTP_BADREQUEST;
+  Server := THttpAsyncServer(Ctxt.Server);
+  Head.Headers := '';
+  Head.UpstreamHost := '';
+  if Settings <> nil then
+  begin
+    Head.MaxHeaderBytes := Server.HeadersMaximumSize;
+    Head.Status := 0;
+    Head.InitEvent(Ctxt, Settings.OnUpstreamRequestHeaders,
+      Route.fRequestPolicy, RequestValues);
+    if not Head.Route(Ctxt.InHeaders, [phRequest], Ctxt,
+         Settings.OnUpstreamRequest) then
+      exit;
+  end
+  else if UpstreamHeaders <> '' then
+  begin
+    if not Head.Parse(UpstreamHeaders, [phRequest]) then
+      exit;
+  end
+  else if hroHeadersUnfiltered in http^.Options then
+    if not Head.Parse(Ctxt.InHeaders, [phRequest, phStripIdentity]) then
+      exit;
+  contenttype := Ctxt.InContentType;
+  if upgrade <> '' then
+  begin
+    p := ProxyWebSocketKey(Head.Headers, len);
+    if (p = nil) or
+       (len <> keylen) or
+       not CompareMem(p, key, len) then
+      exit;
+    contenttype := '';
+  end;
+  if keep then
+  begin
+    host := Head.UpstreamHost;
+    if host = '' then
+      if Upstream.Port = DEFAULT_PORT[false] then
+        host := Upstream.Server
+      else
+        Join([Upstream.Server, ':', Upstream.Port], host);
+    origin := Join([Upstream.Server, #0, Upstream.Port, #0, host]);
+    if affinity = nil then
+    begin
+      affinity := THttpProxyAffinity.Create;
+      affinity.Owner := Server.Async;
+      affinity.Origin := origin;
+      front.ConnectionObject := affinity;
+      front.OnIdle := affinity.OnIdle;
+    end
+    else if affinity.Origin <> origin then
+    begin
+      result := HTTP_MISDIRECTED_REQUEST;
+      include(http^.HeaderFlags, hfConnectionClose);
+      exit;
+    end;
+  end;
+
+  exchange := THttpProxyUpstream.Create;
+  try
+    if Settings <> nil then
+    begin
+      exchange.Policy.InitEvent(Ctxt, Settings.OnDownstreamResponseHeaders,
+        Route.fResponsePolicy, ResponseValues);
+      exchange.BufferSize := Route.fOwner.fStreamBufferBytes;
+    end;
+    exchange.Server := Server;
+    exchange.Handle := Ctxt.AsyncHandle;
+    exchange.Limit := Limit;
+    exchange.StreamResponse := Settings <> nil;
+    exchange.Affinity := keep;
+    exchange.Progress := -1;
+    if upgrade <> '' then
+    begin
+      ComputeChallenge(key, keylen, digest);
+      exchange.WebSocketAccept := BinToBase64Short(@digest, SizeOf(digest));
+    end;
+    bodylen := -1;
+    if aFront <> nil then
+    begin
+      if not (hfTransferChunked in http^.HeaderFlags) then
+        bodylen := http^.ContentLength;
+      exchange.RequestPipe := TAsyncPipeStream.Create(Server.Async, 0,
+        exchange.Handle, exchange.BufferSize);
+      exchange.RequestPipe.ExpectedSize := bodylen;
+      result := HTTP_SERVERERROR;
+      if not aFront.SetAsyncRequestStream(exchange.RequestPipe,
+          exchange.RequestPipe.WriterDone) then
+        exit;
+      exchange.RequestPipe.Retain; // still under the frontend lock
+    end;
+    result := HTTP_BADGATEWAY;
+    if keep and
+       (affinity.Handle <> 0) then
+    begin
+      exchange.PendingUri := Upstream;
+      exchange.PendingMethod := Ctxt.Method;
+      exchange.PendingHeaders := Head.Headers;
+      exchange.PendingHost := Head.UpstreamHost;
+      exchange.PendingBody := Ctxt.InContent;
+      exchange.PendingType := contenttype;
+      exchange.PendingLength := bodylen;
+      exchange.PendingUpgrade := upgrade;
+      started := Server.Clients.QueueReuse(affinity.Handle, exchange.Reuse);
+    end
+    else
+    begin
+      started := Server.Clients.StartRequest(nil, Upstream, Ctxt.Method,
+        Head.Headers, '', nil, exchange.OnState, @client, [hcsBeforeSendHeaders,
+        hcsAfterSendHeaders, hcsHeadersReceived, hcsFinished, hcsFailed],
+        Ctxt.InContent, contenttype, true, Head.UpstreamHost,
+        exchange.RequestPipe, bodylen, [hosNonBlocking], upgrade, keep,
+        0, exchange.OnIdle) = nrOk;
+      if started and
+         keep then
+        affinity.Handle := client.Handle;
+    end;
+    if started then
+    begin
+      exchange := nil; // terminal callback owns the exchange, possibly already freed
+      result := HTTP_ASYNCRESPONSE;
+    end
+    else if keep then
+      include(http^.HeaderFlags, hfConnectionClose);
+  finally
+    exchange.Free;
+  end;
+end;
+
+// count raw bytes corresponding to a validated, decoded ASCII mount prefix
+// - never strip decoded-length bytes from an encoded request target
+function ProxyRawPrefixLength(const Target: RawUtf8; DecodedLength: PtrInt): PtrInt;
+begin
+  result := 0;
+  while DecodedLength > 0 do
+  begin
+    if (result >= length(Target)) or
+       (Target[result + 1] = '?') then
+    begin
+      result := -1;
+      exit;
+    end;
+    if Target[result + 1] = '%' then
+      inc(result, 3)
+    else
+      inc(result);
+    dec(DecodedLength);
+  end;
+  if result > length(Target) then
+    result := -1;
+end;
+
+const
+  PROXY_BUFFERED_MAX = 8 shl 20; // per buffered request or response body
+
+function TAsyncProxyRequest.StartRoute(One: THttpProxyUrl;
+  aFront: THttpAsyncServerConnection): cardinal;
+var
+  p, q, e: PUtf8Char;
+  prefixlen: PtrInt;
+begin
+  result := HTTP_BADREQUEST;
+  if (Ctxt = nil) or
+     (One = nil) then
+    exit;
+  // remove the local route prefix while keeping the original encoded path and
+  // query string: router validation in OnExecute already matched this prefix
+  Remote := One.fRemoteUri;
+  prefixlen := length(One.fFastCgiPrefix);
+  if One.Settings.Path <> '' then
+    prefixlen := ProxyRawPrefixLength(Ctxt.Url, prefixlen);
+  if prefixlen < 0 then
+    exit;
+  if prefixlen < length(Ctxt.Url) then
+  begin
+    p := PUtf8Char(pointer(Ctxt.Url)) + prefixlen;
+    e := PUtf8Char(pointer(Ctxt.Url)) + length(Ctxt.Url);
+    q := PosChar(p, '?');
+    if q = nil then
+      q := e;
+    if (p < q) and
+       (p^ = '/') then
+      inc(p);
+    if p < q then
+    begin
+      if Remote.Address <> '' then
+        AppendIfNone(Remote.Address, '/');
+      Append(Remote.Address, p, q - p);
+    end;
+    Append(Remote.Address, q, e - q);
+  end;
+  Settings := One.Settings;
+  Route := One;
+  if One.fRequestCapture <> nil then
+    CaptureProxyHeaderValues(Ctxt, One.fRequestCapture, RequestValues);
+  if One.fResponseCapture <> nil then
+    CaptureProxyHeaderValues(Ctxt, One.fResponseCapture, ResponseValues);
+  Limit := PROXY_BUFFERED_MAX;
+  result := Start(Remote, '', aFront);
+end;
+
+
+function HttpAsyncProxyRequest(Ctxt: THttpServerRequest; var Upstream: TUri;
+  const UpstreamHeaders: RawUtf8; MaxBytes: integer): cardinal;
+var
+  req: TAsyncProxyRequest;
+begin
+  req.Ctxt := Ctxt;
+  req.Settings := nil;
+  req.Limit := MaxBytes;
+  result := req.Start(Upstream, UpstreamHeaders);
 end;
 
 
@@ -1979,6 +4182,73 @@ begin
 end;
 
 
+{ TCgiProcess }
+
+procedure TCgiProcess.Pump;
+var
+  n, status: integer;
+  mime, headers: RawUtf8;
+  error: PAnsiChar;
+begin
+  error := nil;
+  try
+    try
+      repeat
+        if IsSet(fTerminated) then
+          exit;
+        n := DoPump(100);
+        if length(fOutput) > fOutputLimit then
+        begin
+          error := 'CGI output limit exceeded';
+          status := HTTP_BADGATEWAY;
+          break;
+        end;
+        if (fDeadline <> 0) and
+           (GetTickCount64 >= fDeadline) then
+        begin
+          error := 'CGI script timed out';
+          status := HTTP_GATEWAYTIMEOUT;
+          break;
+        end;
+        if n < 0 then
+          break;
+      until false;
+    finally
+      // signal the owned group before reaping its leader or sending a response
+      DoSignal({hard=}true);
+      if fStdinPosition <> 0 then
+        EndStdinContent; // release any unsent request body on timeout/cancel
+    end;
+    if IsSet(fTerminated) then
+      exit;
+    if error <> nil then
+    begin
+      fOutput := ''; // release the failed response before waiting on HTTP
+      fRoute.fOwner.fLog.Add.Log(sllWarning, '% pid=%', [error, fPid], self);
+      fRoute.fOwner.fServer.AsyncResponseError(fHttpHandle, error, status);
+    end
+    else if FastCgiParseOutput(RawByteString(fOutput), status, mime, headers) then
+      fRoute.fOwner.fServer.AsyncResponse(fHttpHandle, fOutput, mime,
+        status, headers)
+    else
+    begin
+      fOutput := '';
+      fRoute.fOwner.fServer.AsyncResponseError(fHttpHandle,
+        'Invalid CGI response', HTTP_BADGATEWAY);
+    end;
+  finally
+    fOutput := '';
+  end;
+end;
+
+procedure TCgiProcess.Cancel;
+begin
+  SetFlag(fTerminated);
+  DoWakeUp;
+  DoSignal({hard=}true);
+end;
+
+
 { THttpProxyUrlSettings }
 
 constructor THttpProxyUrlSettings.Create;
@@ -1990,6 +4260,17 @@ begin
   fHttpHeadCacheSec := 60;   // 1 minute
   fHttpDirectGetKB := 16;    // 16 KB
   fFastCgiTimeoutSec := 60;  // 1 minute
+  fCgiTimeoutSec := 60;
+  fCgiMaxProcesses := 32;
+  fCgiMaxOutputKB := 16384;
+end;
+
+function THttpProxyUrlSettings.HasAccessPolicy: boolean;
+begin
+  result := (fAllowedIPs <> '') or
+            fRequireClientCertificate or
+            not VarIsEmptyOrNull(fAuthentication) or
+            Assigned(fOnAuthorize);
 end;
 
 function THttpProxyUrlSettings.SetOptions(aOptions: THttpProxyUrlOptions): THttpProxyUrlSettings;
@@ -2009,6 +4290,16 @@ begin
   fOsSafe.Init;
   fSettings := aSettings;
   fOwner := aOwner;
+  HttpAuthCompile(aSettings.Authentication, fAuthentication);
+  CompileProxyHeaderPolicy(aSettings.RequestHeaders, true, aSettings.Path,
+    fRequestPolicy, fRequestCapture);
+  CompileProxyHeaderPolicy(aSettings.ResponseHeaders, false, aSettings.Path,
+    fResponsePolicy, fResponseCapture);
+  CompileProxyReturn(aSettings, fResponsePolicy, fRedirectTemplate, fRedirectCapture);
+  if (fRequestPolicy <> nil) and
+     not aSettings.ReverseProxy then
+    EHttpProxyServer.RaiseUtf8('request-headers requires reverse-proxy for %',
+      [aSettings.Path]);
 end;
 
 destructor THttpProxyUrl.Destroy;
@@ -2020,6 +4311,360 @@ begin
   FreeAndNil(fHeadCache);
   // fSettings are owned by THttpProxyServerSettings.Url[]
   fOsSafe.Done; // mandatory for TOSLightLock
+end;
+
+function THttpProxyUrl.ReturnResponse(Ctxt: THttpServerRequest): cardinal;
+var
+  values: TProxyHeaderValues;
+  location: RawUtf8;
+  tmp: TSynTempAdder;
+begin
+  result := fSettings.ReturnStatus;
+  if fSettings.Redirect = '' then
+    exit;
+  CaptureProxyHeaderValues(Ctxt, fRedirectCapture, values);
+  tmp.Init;
+  if ExpandProxyHeaderTemplate(fRedirectTemplate, values, nil, tmp) and
+     (tmp.Size < fOwner.Server.HeadersMaximumSize) then
+  begin
+    tmp.Done(location);
+    if ProxyRedirectValid(location, false) then
+    begin
+      Ctxt.OutCustomHeaders := 'Location: ' + location;
+      if result = 0 then
+        result := HTTP_FOUND;
+      exit;
+    end;
+  end
+  else
+    tmp.Store.Done;
+  result := HTTP_BADREQUEST;
+end;
+
+procedure THttpProxyUrl.ParseAllowedIPs;
+var
+  p, digit, slash: PUtf8Char;
+  item: RawUtf8;
+  net: TIp4SubNet;
+  n: PtrInt;
+begin
+  p := pointer(fSettings.AllowedIPs);
+  if PosChar(p, length(fSettings.AllowedIPs), #0) <> nil then
+    EHttpProxyServer.RaiseUtf8('Invalid AllowedIPs for %', [fSettings.Url]);
+  while p <> nil do
+  begin
+    item := TrimU(GetNextItem(p));
+    if item = '::1' then
+      fAllowedIP6Loopback := true
+    else
+    begin
+      // TIp4SubNet.From also accepts addresses inside token lists
+      digit := pointer(item);
+      if digit <> nil then
+        while digit^ in ['0' .. '9', '.', '/'] do
+          inc(digit);
+      slash := PosChar(pointer(item), '/');
+      if (digit = nil) or
+         (digit^ <> #0) or
+         ((slash <> nil) and
+          (PosChar(slash + 1, '/') <> nil)) or
+         not net.From(item) then
+        EHttpProxyServer.RaiseUtf8('Invalid AllowedIPs entry "%" for %',
+          [item, fSettings.Url]);
+      n := length(fAllowedIP4);
+      SetLength(fAllowedIP4, n + 1);
+      fAllowedIP4[n] := net;
+    end;
+  end;
+end;
+
+function THttpProxyUrl.IsAllowedPeer(Ctxt: THttpServerRequest): boolean;
+var
+  i: PtrInt;
+  peer: ^TIpAddr;
+begin
+  result := false;
+  if not (Ctxt.Connection is THttpAsyncServerConnection) then
+    exit;
+  peer := @THttpAsyncServerConnection(Ctxt.Connection).Peer;
+  case peer^.Family of
+    nfIP4:
+      for i := 0 to length(fAllowedIP4) - 1 do
+        if fAllowedIP4[i].Match(peer^.Ip4) then
+        begin
+          result := true;
+          exit;
+        end;
+    nfIP6:
+      result := fAllowedIP6Loopback and
+                IpAddrIsLoopback(peer^);
+  end;
+end;
+
+function THttpProxyUrl.Authorize(Ctxt: THttpServerRequest): cardinal;
+var
+  conn: THttpAsyncServerConnection;
+  async: THttpAsyncConnections;
+  allowed: boolean;
+begin
+  async := fOwner.fServer.Async;
+  result := HTTP_FORBIDDEN;
+  if (fAllowedIP4 <> nil) or fAllowedIP6Loopback then
+  begin
+    allowed := IsAllowedPeer(Ctxt);
+    if acoAuditLog in async.Options then
+      async.DoAuditLog('Authorize conn=% check=peer result=%',
+        [Ctxt.ConnectionID, BOOL_STR[allowed]], self);
+    if not allowed then
+      exit;
+  end;
+  if fSettings.RequireClientCertificate then
+  begin
+    conn := THttpAsyncServerConnection(Ctxt.Connection);
+    allowed := (conn <> nil) and
+               (conn.VerifiedClientCertificate <> '');
+    if acoAuditLog in async.Options then
+      async.DoAuditLog('Authorize conn=% check=client-cert result=%',
+        [Ctxt.ConnectionID, BOOL_STR[allowed]], self);
+    if not allowed then
+    begin
+      result := HTTP_UNAUTHORIZED;
+      exit;
+    end;
+  end;
+  result := HTTP_SUCCESS;
+  if Assigned(fSettings.OnAuthorize) then
+  begin
+    result := fSettings.OnAuthorize(Ctxt);
+    if (result <> HTTP_SUCCESS) and
+       ((result < 400) or
+        (result > 599)) then
+      result := HTTP_FORBIDDEN;
+  end;
+end;
+
+// remove frontend-only fields before any header templates, CGI or upstream
+// callbacks can inspect them. Also reject ambiguous Authorization fields:
+// scans raw header lines rather than relying on a first-match lookup
+function ProxyFrontendHeaders(var Headers: RawUtf8; ConsumeAuth: boolean;
+  var Authorization: RawUtf8): boolean;
+const
+  IDENTITY = 'X-REMOTE-USER:|X_REMOTE_USER:|X-AUTH-SCHEME:|X_AUTH_SCHEME:|' +
+             'REMOTE-USER:|REMOTE_USER:|AUTH-SCHEME:|AUTH_SCHEME:|' +
+             'X_REMOTE-USER:|X-REMOTE_USER:|X_AUTH-SCHEME:|X-AUTH_SCHEME:|';
+var
+  i, e, n: PtrInt;
+  p: PUtf8Char;
+  seen, valid: boolean;
+begin
+  Authorization := '';
+  seen := false;
+  valid := true;
+  i := 1;
+  while i <= length(Headers) do
+  begin
+    e := PosEx(#10, Headers, i);
+    if e = 0 then
+      e := length(Headers) + 1;
+    n := e - i;
+    p := @Headers[i];
+    if ConsumeAuth and
+       IdemPChar(p, 'AUTHORIZATION:') then
+    begin
+      if seen then
+        valid := false
+      else
+        Authorization := TrimU(copy(Headers, i + 14, n - 14));
+      seen := true;
+    end
+    else if IdemPCharSep(p, IDENTITY) < 0 then
+    begin
+      i := e + 1;
+      continue;
+    end;
+    delete(Headers, i, n + ord(e <= length(Headers)));
+  end;
+  result := valid;
+end;
+
+function THttpProxyUrl.AuthenticatedBinding(Ctxt: THttpServerRequest): PtrInt;
+var
+  i: PtrInt;
+begin
+  result := -1;
+  if (Ctxt.AuthenticationOpaque = nil) or
+     (Ctxt.AuthenticatedUser = '') or
+     not (hsrAuthorized in Ctxt.ConnectionFlags) then
+    exit;
+  for i := 0 to length(fAuthentication) - 1 do
+    if Ctxt.AuthenticationOpaque = pointer(@fAuthentication[i]) then
+    begin
+      result := i;
+      exit;
+    end;
+end;
+
+// tls-server-end-point is the LOCAL certificate digest, never the client leaf
+function ProxyChannelBinding(Ctxt: THttpServerRequest; out Hash: RawByteString): boolean;
+var
+  tls: INetTls;
+  cert: RawByteString;
+  algo: RawUtf8;
+  temp: THash512Rec;
+  n: integer;
+begin
+  Hash := '';
+  result := false;
+  if not (hsrHttps in Ctxt.ConnectionFlags) or
+     not (Ctxt.Connection is THttpAsyncServerConnection) then
+    exit;
+  tls := THttpAsyncServerConnection(Ctxt.Connection).Secure;
+  if tls = nil then
+    exit;
+  cert := tls.GetRawLocal(@algo);
+  n := HashForChannelBinding(cert, algo, temp);
+  if n <= 0 then
+    exit;
+  FastSetRawByteString(Hash, @temp, n);
+  result := true;
+end;
+
+function THttpProxyUrl.Authenticate(Ctxt: THttpServerRequest;
+  Http: PHttpRequestContext; Early: boolean): cardinal;
+var
+  req: THttpAuthRequest;
+  headers, auth, scheme, user, response, challenge: RawUtf8;
+  i, selected: PtrInt;
+  authstatus: THttpServerRequestAuthentication;
+  tls, valid: boolean;
+  verdict: TAuthServerResult;
+  async: THttpAsyncConnections;
+begin
+  result := HTTP_FORBIDDEN;
+  if Ctxt.AuthenticationOpaque <> nil then
+  begin
+    // buffered dispatch must select the very same compiled provider
+    if AuthenticatedBinding(Ctxt) < 0 then
+      exit;
+    result := HTTP_SUCCESS;
+    exit;
+  end;
+  headers := Ctxt.InHeaders;
+  valid := ProxyFrontendHeaders(headers, fAuthentication <> nil, auth);
+  Ctxt.InHeaders := headers;
+  if Early and
+     (Http <> nil) then
+    Http^.Headers := headers;
+  if not valid then
+  begin
+    result := HTTP_BADREQUEST;
+    exit;
+  end;
+  if fAuthentication = nil then
+  begin
+    result := HTTP_SUCCESS;
+    exit;
+  end;
+  // protected routes require a live async request context: never bypass auth
+  if Http = nil then
+    exit;
+  tls := (hsrHttps in Ctxt.ConnectionFlags) or fSettings.AllowInsecureBasic;
+  req.Method := Ctxt.Method;
+  req.Uri := Http^.CommandUri; // original, before any upstream URI rewriting
+  req.Opaque := Ctxt.ConnectionID;
+  Split(auth, ' ', scheme, req.Token);
+  req.Token := TrimU(req.Token);
+  async := fOwner.fServer.Async;
+  selected := -1;
+  for i := 0 to length(fAuthentication) - 1 do
+    if PropNameEquals(scheme, fAuthentication[i].Scheme) then
+    begin
+      selected := i;
+      break;
+    end;
+  if selected < 0 then
+  begin
+    if acoAuditLog in async.Options then
+      async.DoAuditLog('Authenticate conn=% check=credential result=skipped',
+        [Ctxt.ConnectionID], self);
+  end
+  else
+  begin
+    if not tls and PropNameEquals(fAuthentication[selected].Scheme, 'Basic') then
+    begin
+      if acoAuditLog in async.Options then
+        async.DoAuditLog('Authenticate conn=% check=basic-tls result=fail',
+          [Ctxt.ConnectionID], self);
+      exit; // do not solicit or validate Basic passwords over cleartext HTTP
+    end;
+    try
+      if fAuthentication[selected].Runtime.RequiresChannelBinding then
+      begin
+        valid := ProxyChannelBinding(Ctxt, req.ChannelBinding);
+        if acoAuditLog in async.Options then
+          async.DoAuditLog(
+            'Authenticate conn=% check=channel-binding result=%',
+            [Ctxt.ConnectionID, BOOL_STR[valid]], self);
+        if not valid then
+          exit;
+      end;
+      verdict := asrUnknownUser;
+      if req.Token <> '' then
+      begin
+        verdict := fAuthentication[selected].Runtime.Authenticate(
+          fAuthentication[selected].Scheme, req, user, response);
+        if acoAuditLog in async.Options then
+          async.DoAuditLog(
+            'Authenticate conn=% check=credential provider=% result=%',
+            [Ctxt.ConnectionID, selected + 1, ToText(verdict)^], self);
+      end
+      else if acoAuditLog in async.Options then
+        async.DoAuditLog('Authenticate conn=% check=credential result=skipped',
+          [Ctxt.ConnectionID], self);
+      if (verdict = asrMatch) and
+         (user <> '') and
+         (PosExChar(#127, user) = 0) and
+         not HasControlChars(pointer(user), length(user)) then
+      begin
+        if PropNameEquals(fAuthentication[selected].Scheme, 'Basic') then
+          authstatus := hraBasic
+        else if PropNameEquals(fAuthentication[selected].Scheme, 'Digest') then
+          authstatus := hraDigest
+        else if PropNameEquals(fAuthentication[selected].Scheme, 'Negotiate') then
+          authstatus := hraNegotiate
+        else
+          authstatus := hraNone; // custom wire scheme: proof still verified
+        if response <> '' then
+        begin
+          if length(Http^.ResponseHeaders) + length(response) + 2 >
+             fOwner.Server.HeadersMaximumSize then
+            exit;
+          AppendLine(Http^.ResponseHeaders, [response]);
+        end;
+        Ctxt.SetVerifiedAuthentication(@fAuthentication[selected], user, authstatus);
+        result := HTTP_SUCCESS;
+        exit;
+      end;
+    except
+      // provider exceptions must fail closed; never log a credential/token
+      if acoAuditLog in async.Options then
+        async.DoAuditLog(
+          'Authenticate conn=% check=credential provider=% result=error',
+          [Ctxt.ConnectionID, selected + 1], self);
+      Ctxt.ClearVerifiedAuthentication;
+      result := HTTP_FORBIDDEN;
+    end;
+  end;
+  challenge := '';
+  for i := 0 to length(fAuthentication) - 1 do
+    if tls or not PropNameEquals(fAuthentication[i].Scheme, 'Basic') then
+      Append(challenge, fAuthentication[i].Runtime.Challenge(
+        fAuthentication[i].Scheme, req.Opaque));
+  if challenge <> '' then
+  begin
+    Ctxt.OutCustomHeaders := challenge;
+    result := HTTP_UNAUTHORIZED;
+  end;
 end;
 
 function THttpProxyUrl.ReturnHash(ctxt: THttpServerRequestAbstract;
@@ -2085,7 +4730,7 @@ begin
   fOwner.fLog.Add.Log(sllTrace, 'RemoteClientHead: connect to %:%',
     [fRemoteUri.Server, fRemoteUri.Port], self);
   client := TSimpleHttpClient.Create(
-    not (hpoClientAlllowWinApi in fSettings.Options));
+    not (hpoClientAllowWinApi in fSettings.Options));
   fRemoteClient := client;
   if not (hpoClientAllowRedirect in fSettings.Options) then
     client.Options^.RedirectMax := 0; // no automatic redirection by default
@@ -2171,6 +4816,7 @@ type
   {$else}
   TStartProxyRequest = object
   {$endif USERECORDWITHMETHODS}
+  public
     ctxt: THttpServerRequestAbstract;
     proxy: THttpProxyUrl;       // server proxy definition
     filename: TFileName;        // full file name, including path
@@ -2207,7 +4853,8 @@ begin // this method is protected by proxy.fOsSafe.Lock
      (result in [HTTP_SUCCESS, HTTP_PARTIALCONTENT]) then // not 204 or 3xx
     // note: progressive download needs an eventual size (by now), but Apache
     // may not provide Content-Length/Range on dynamic content (text/html)
-    if FindNameValue(pointer(head.PurgedHeaders), 'CONTENT-TYPE: TEXT/HTM') = nil then
+    if FindNameValuePrefix(pointer(head.PurgedHeaders),
+         HEADER_CONTENT_TYPE_NAME_UPPER, 'TEXT/HTM') = nil then
     begin
       result := HTTP_BADGATEWAY; // 502
       loginfo := 'nosize';
@@ -2385,6 +5032,24 @@ begin
   end;
 end;
 
+function THttpProxyUrl.Rejected(const uri: TUriMatchName): boolean;
+var
+  dec: TUriMatchName;
+  len: PtrInt;
+  tmp: array[0 .. 512] of AnsiChar; // OnExecute ensured uri.Path.Len <= 512
+begin
+  // match the URI-decoded path, i.e. the resource which would be accessed
+  MoveFast(uri.Path.Text^, tmp, uri.Path.Len);
+  tmp[uri.Path.Len] := #0; // as expected by DoUrlDecode()
+  len := DoUrlDecode(@tmp, @tmp, '+') - PUtf8Char(@tmp);
+  tmp[len] := #0;
+  dec.Path.Text := @tmp;
+  dec.Path.Len := len;
+  dec.ParsePath;
+  result := (StrLen(@tmp) <> len) or // a decoded #0 would truncate the name
+            fReject.Check(fSettings.RejectCsv, dec, PathCaseInsensitive);
+end;
+
 function THttpProxyUrl.ReturnFile(ctxt: THttpServerRequestAbstract;
   const hash: THash160; const filename: TFileName;
   const uri: TUriMatchName; var size: Int64; lastmod: TUnixMSTime;
@@ -2463,17 +5128,65 @@ begin
   fPort := '8098';
 end;
 
-function THttpProxyServerMainSettings.SetupTls(var tls: TNetTlsContext): boolean;
+procedure THttpProxyServerMainSettings.ResolveBufferSizes(UseTls: boolean;
+  out ReadBytes, StreamBytes: integer);
+var
+  streamkb, readkb: integer;
 begin
+  streamkb := fStreamBufferKB;
+  if streamkb = 0 then
+  begin
+    streamkb := 32;
+    {$ifndef CPU32}
+    if not UseTls and
+       (SystemMemorySize > 1 shl 30) then
+      streamkb := 64;
+    {$endif CPU32}
+  end
+  else if (streamkb < 32) or
+          (streamkb > 1024) or
+          (NextPowerOfTwo(streamkb) <> cardinal(streamkb)) then
+    EHttpProxyServer.RaiseUtf8(
+      'StreamBufferKB=% must be 0 or a power of two from 32 to 1024', [streamkb]);
+  readkb := fReadBatchKB;
+  if readkb = 0 then
+    readkb := streamkb
+  else if (readkb < 32) or
+          (readkb > 1024) or
+          ((readkb and 31) <> 0) then
+    EHttpProxyServer.RaiseUtf8(
+      'ReadBatchKB must be 0 or a multiple of 32 from 32 to 1024', [readkb]);
+  ReadBytes := readkb shl 10;
+  StreamBytes := streamkb shl 10;
+end;
+
+function THttpProxyTlsSettings.SetupTls(var tls: TNetTlsContext): boolean;
+var
+  password: RawUtf8;
+begin
+  if (self <> nil) and
+     fRequireClientCertificates and
+     fOptionalClientCertificates then
+    EHttpProxyServer.RaiseU('Conflicting client certificate settings');
+  if (self <> nil) and
+     (fOptionalClientCertificates or
+      fRequireClientCertificates) and
+     ((fCertificateFile = '') or
+      (fCACertificatesFile = '')) then
+    EHttpProxyServer.RaiseU(
+      'Client authentication requires a server certificate and client CA file');
   result := (self <> nil) and
             ((fCertificateFile <> '') or
              (fCACertificatesFile <> ''));
   if not result then
     exit;
-  if tls.PrivatePassword = '' then
-    tls.PrivatePassword := fPrivateKeyPassword;
+  password := tls.PrivatePassword;
+  if password = '' then
+    password := fPrivateKeyPassword;
   InitNetTlsContext(tls, {server=}true, fCertificateFile,
-    fPrivateKeyFile, tls.PrivatePassword, fCACertificatesFile);
+    fPrivateKeyFile, password, fCACertificatesFile);
+  tls.ClientCertificateOptional := fOptionalClientCertificates;
+  tls.ClientCertificateAuthentication := fRequireClientCertificates;
 end;
 
 
@@ -2484,6 +5197,8 @@ begin
   // redirect to AutoCreateFields(self);
   inherited Create;
   // set default values in this main instance
+  fCgiMaxProcesses := 64;
+  fCgiMaxBufferedKB := 256 shl 10;
   fDiskCache.Path := Executable.ProgramFilePath + 'proxycache';
   fDiskCache.TimeoutSec := 4 * SecsPerHour; // TTL on disk = 4 hours
   fMemCache.MaxSizeKB := 4;
@@ -2492,13 +5207,76 @@ begin
     fUrlSettingsClass := THttpProxyUrlSettings;
 end;
 
+procedure THttpProxyServerSettings.EnableConfigPreprocessing(
+  const Defines: TRawUtf8DynArray);
+begin
+  fConfigPreproc.Flags := [jppStrictInclude, jppStrictVariables,
+    jppValidateUtf8, jppJsonImplicitObject, jppNoComments];
+  fConfigPreproc.Defines := copy(Defines, 0, length(Defines));
+  fConfigPreprocess := true;
+end;
+
+function THttpProxyServerSettings.LoadConfigFile(
+  const FileName: TFileName): RawUtf8;
+begin
+  if fConfigPreprocess then
+    result := JsonPreprocessFromFile(FileName, fConfigPreproc)
+  else
+    result := JsonNormalizeFromFile(FileName);
+end;
+
+procedure THttpProxyServerSettings.LoadVirtualHosts(const FileName: TFileName);
+var
+  i, j, first: integer;
+  routes: TFileName;
+  settings: THttpProxyServerSettings;
+  json: RawUtf8;
+
+  procedure ResolveFile(var fn: TFileName);
+  begin
+    if not IsExpandedPath(fn) then
+      fn := ExtractPath(FileName) + fn;
+  end;
+
+begin
+  if (fUrl <> nil) or
+     (fHosts <> nil) then
+    EHttpProxyServer.RaiseU('LoadVirtualHosts requires empty settings');
+  settings := self; // ObjectLoadJson takes a var parameter, not Self
+  json := LoadConfigFile(FileName);
+  if (json = '') or
+     (GotoNextNotSpace(pointer(json))^ <> '{') or
+     not IsValidJson(json, {strict=}true) or
+     not ObjectLoadJson(settings, json, nil, [jpoHandleCustomVariants]) or
+     (fHosts = nil) or
+     (fUrl <> nil) then
+    EHttpProxyServer.RaiseUtf8('Invalid virtual host configuration %', [FileName]);
+  for i := 0 to length(fHosts) - 1 do
+  begin
+    if fHosts[i] = nil then
+      EHttpProxyServer.RaiseUtf8('Empty virtual host in %', [FileName]);
+    ResolveFile(fHosts[i].fCertificateFile);
+    ResolveFile(fHosts[i].fPrivateKeyFile);
+    ResolveFile(fHosts[i].fCACertificatesFile);
+    routes := fHosts[i].RoutesFile;
+    ResolveFile(routes);
+    first := length(fUrl);
+    if AddFromFile(routes) = 0 then
+      EHttpProxyServer.RaiseUtf8('Missing virtual host routes in %', [routes]);
+    for j := first to length(fUrl) - 1 do
+      fUrl[j].fVirtualHost := fHosts[i];
+  end;
+end;
+
 function THttpProxyServerSettings.AddUrl(
   one: THttpProxyUrlSettings): THttpProxyUrlSettings;
 begin
   result := one;
   if result <> nil then
     if (result.Source = '') and
-       not Assigned(result.OnRequest) then
+       (not Assigned(result.OnRequest)) and
+       (result.ReturnStatus = 0) and
+       (result.Redirect = '') then
       FreeAndNil(result)
     else
       // will be owned as a new TSynAutoCreateFields fUri[] instance
@@ -2537,6 +5315,20 @@ begin
   result := AddUrl(result);
 end;
 
+function THttpProxyServerSettings.AddAsyncProxy(
+  const remoteuri, localuri: RawUtf8): THttpProxyUrlSettings;
+begin
+  if not IsHttp(remoteuri) then
+    EHttpProxyServer.RaiseUtf8('%.AddAsyncProxy(%)', [self, remoteuri]);
+  result := CreateUrlSettings;
+  result.Url := localuri;
+  result.Source := remoteuri;
+  result.fAsyncProxy := true;
+  result.Methods := [urmGet, urmHead, urmPost, urmPut, urmDelete,
+    urmOptions, urmPatch];
+  result := AddUrl(result);
+end;
+
 function THttpProxyServerSettings.AddFastCgi(
   const fcgiuri, localuri: RawUtf8): THttpProxyUrlSettings;
 begin
@@ -2545,6 +5337,18 @@ begin
   result := CreateUrlSettings;
   result.Url := localuri;
   result.Source := fcgiuri;
+  result.Methods := [urmGet, urmHead, urmPost, urmPut, urmDelete,
+    urmOptions, urmPatch];
+  result := AddUrl(result);
+end;
+
+function THttpProxyServerSettings.AddCgi(const folder: TFileName;
+  const localuri: RawUtf8; const interpreter: TFileName): THttpProxyUrlSettings;
+begin
+  result := THttpProxyUrlSettings.Create;
+  result.Url := localuri;
+  FormatUtf8('cgi://%', [folder], result.fSource);
+  result.CgiInterpreter := interpreter;
   result.Methods := [urmGet, urmHead, urmPost, urmPut, urmDelete,
     urmOptions, urmPatch];
   result := AddUrl(result);
@@ -2559,6 +5363,140 @@ begin
   result.Url := uri;
   result.OnRequest := request;
   result := AddUrl(result);
+end;
+
+procedure ValidateProxySet(const Fields: TDocVariantData; const Name: RawUtf8;
+  Info: PRttiInfo);
+var
+  i, j: PtrInt;
+  values: PDocVariantData;
+  value: RawUtf8;
+  r: TRttiCustom;
+begin
+  i := Fields.GetValueIndex(Name);
+  if i < 0 then
+    exit;
+  if not _SafeArray(Fields.Values[i], values) then
+    EHttpProxyServer.RaiseUtf8('Expected an array for "%"', [Name]);
+  r := Rtti[Info];
+  for j := 0 to values^.Count - 1 do
+    if (not VariantToUtf8(values^.Values[j], value)) or
+       // RTTI set parser ignores unknown names; fail closed here
+       (r.GetEnumFromText(pointer(value), length(value)) < 0) then
+      EHttpProxyServer.RaiseUtf8('Unknown "%" value "%"', [Name, value]);
+end;
+
+function THttpProxyServerSettings.LoadUrlSettings(One: THttpProxyUrlSettings;
+  const Json: RawUtf8): boolean;
+var
+  fields: TDocVariantData;
+  policy: TProxyHeaderPolicy;
+  capture: TProxyHeaderCapturePlan;
+  template: TProxyHeaderTemplate;
+  authentication: THttpAuthBindings;
+begin
+  // validate the exact expected JSON input format (less tolerant than RTTI)
+  if not fields.InitJson(Json, JSON_FAST) or
+     not fields.IsObject then
+    EHttpProxyServer.RaiseU('Missing proxy route settings');
+  ValidateProxySet(fields, 'methods', TypeInfo(TUriRouterMethods));
+  ValidateProxySet(fields, 'options', TypeInfo(THttpProxyUrlOptions));
+  // RTTI JSON decoding and compiling
+  if not ObjectLoadJson(One, Json, nil, [jpoHandleCustomVariants]) then
+    EHttpProxyServer.RaiseU('Invalid proxy route settings');
+  if not One.Disabled then
+  begin
+    if One.Path = '' then
+      EHttpProxyServer.RaiseUtf8('Missing proxy path pattern in %', [One]);
+    // report bad file entries here; compile the immutable runtime copy at Start
+    try
+      HttpAuthCompile(One.Authentication, authentication);
+    except
+      on E: EDigest do
+        EHttpProxyServer.RaiseUtf8('Invalid authentication for %: %',
+          [One.Path, E.Message]);
+    end;
+    CompileProxyHeaderPolicy(One.RequestHeaders, true, One.Path, policy, capture);
+    if (policy <> nil) and
+       not One.ReverseProxy then
+      EHttpProxyServer.RaiseUtf8('request-headers requires reverse-proxy for %', [One.Path]);
+    CompileProxyHeaderPolicy(One.ResponseHeaders, false, One.Path, policy, capture);
+    ProxyHostPattern(One.Host); // validate at file load, even before Start
+    CompileProxyReturn(One, policy, template, capture);
+  end;
+  result := true;
+end;
+
+function THttpProxyServerSettings.AddFromFile(const FileName: TFileName): integer;
+var
+  json, item: RawUtf8;
+  p, e: PUtf8Char;
+  saved, i, entry: PtrInt;
+
+  procedure AddObject(const Definition: RawUtf8);
+  var
+    one: THttpProxyUrlSettings;
+  begin
+    one := CreateUrlSettings;
+    try
+      try
+        if not LoadUrlSettings(one, Definition) then
+          exit;
+        one := AddUrl(one);
+        if one = nil then
+          EHttpProxyServer.RaiseU('Missing proxy source or request handler');
+        one := nil; // now owned by fUrl[]
+      except
+        on E: EHttpProxyServer do
+          EHttpProxyServer.RaiseUtf8('% at entry %: %', [FileName, entry, E.Message]);
+      end;
+    finally
+      one.Free;
+    end;
+  end;
+
+begin
+  json := LoadConfigFile(FileName); // support also e.g. JSONC or HJSON
+  p := pointer(json);
+  if p <> nil then
+    p := GotoNextNotSpace(p);
+  if (p = nil) or
+     not (p^ in ['{', '[']) or
+     not IsValidJson(json, true) then
+    EHttpProxyServer.RaiseUtf8('Expected a JSON route object or array in %',
+      [FileName]);
+  saved := length(fUrl);
+  entry := 1;
+  try
+    if p^ = '{' then
+      AddObject(json)
+    else
+    begin
+      p := GotoNextNotSpace(p + 1);
+      while p^ <> ']' do
+      begin
+        if p^ <> '{' then
+          EHttpProxyServer.RaiseUtf8('Expected a route object in % at entry %',
+            [FileName, entry]);
+        e := GotoEndJsonItemStrict(p);
+        if e = nil then
+          EHttpProxyServer.RaiseUtf8('Invalid route object in % at entry %',
+            [FileName, entry]);
+        FastSetString(item, p, e);
+        AddObject(item);
+        p := e; // strict parser stopped at the comma or array terminator
+        if p^ <> ']' then
+          p := GotoNextNotSpace(p + 1);
+        inc(entry);
+      end;
+    end;
+  except
+    for i := saved to length(fUrl) - 1 do
+      fUrl[i].Free;
+    SetLength(fUrl, saved);
+    raise;
+  end;
+  result := length(fUrl) - saved;
 end;
 
 function THttpProxyServerSettings.AddFromFiles(
@@ -2586,12 +5524,513 @@ begin
   FindClose(F);
 end;
 
+{ location selection for THttpProxyServer }
+
+// distinguish invalid request syntax from a well-formed but forbidden path
+function NormalizeProxyLocationPath(const Target: RawUtf8; var Path: RawUtf8): cardinal;
+var
+  p, e: PUtf8Char;
+  decoded: AnsiChar;
+  escaped: boolean;
+  len: PtrInt;
+begin
+  result := HTTP_BADREQUEST;
+  if (Target = '') or
+     (Target[1] <> '/') or
+     HasControlChars(pointer(Target), length(Target)) or
+     (PosExChar(' ', Target) <> 0) or
+     (PosExChar('#', Target) <> 0) or
+     (PosExChar('\', Target) <> 0) then
+    exit;
+  p := pointer(Target);
+  e := PosChar(p, '?');
+  if e = nil then
+    e := p + length(Target);
+  len := e - p;
+  escaped := false;
+  while p < e do
+  begin
+    case p^ of
+      ';':
+        begin
+          result := HTTP_FORBIDDEN;
+          exit;
+        end;
+      '%':
+        begin
+          if (e - p < 3) or
+             not HexToChar(@p[1], @decoded) then
+            exit;
+          // an encoded dot is valid within a filename: check for traversal
+          // segments after decoding, but never accept encoded separators,
+          // controls or another percent escape
+          if decoded in [#0..#31, #127, '/', '\', '%', '?', '#', ';'] then
+          begin
+            result := HTTP_FORBIDDEN;
+            exit;
+          end;
+          escaped := true;
+          inc(p, 2);
+        end;
+    end;
+    inc(p);
+  end;
+  if len = length(Target) then
+    Path := Target
+  else
+    FastSetString(Path, pointer(Target), len);
+  if escaped then
+    Path := UrlDecodeName(Path); // decode only the terminated path, never the query
+  len := length(Path);
+  if (PosEx('//', Path) <> 0) or
+     (PosEx('/./', Path) <> 0) or
+     (PosEx('/../', Path) <> 0) or
+     (copy(Path, len - 1, 2) = '/.') or
+     (copy(Path, len - 2, 3) = '/..') then
+    result := HTTP_FORBIDDEN
+  else
+    result := HTTP_SUCCESS;
+end;
+
+type
+  THttpProxyLocation = class
+  public
+    Settings: THttpProxyUrlSettings;
+    Path: RawUtf8;        // literal segment mount for Pascal helpers only
+    HostPattern: RawUtf8; // uppercased, empty = any host
+    Matcher, HostMatcher: TMatchs;
+    Router: TUriRouter; // supplies RouteOpaque and RouteAt for the selected route
+    constructor Create(Route: THttpProxyUrl; const OnExecute: TOnHttpServerRequest);
+    destructor Destroy; override;
+  end;
+  THttpProxyLocationObjArray = array of THttpProxyLocation;
+
+  THttpProxyLocationRouter = class(TUriRouter)
+  protected
+    fOwner: THttpProxyServer;
+    fLocations: array of THttpProxyLocationObjArray; // group zero for legacy routes
+    function SelectLocation(Group: integer; const Path, Host: RawUtf8;
+      Met: TUriRouterMethod): THttpProxyLocation;
+    function DoDispatch(Ctxt: THttpServerRequestAbstract; Early: boolean): cardinal;
+  public
+    constructor Create(Owner: THttpProxyServer); reintroduce;
+    destructor Destroy; override;
+    procedure Build(const Routes: THttpProxyUrlObjArray);
+    function DispatchRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+    function DispatchEarly(Ctxt: THttpServerRequestAbstract): cardinal;
+  end;
+
+{ THttpProxyLocation }
+
+const
+  LOCATION_METHODS: TUriRouterMethods = [low(TUriRouterMethod)..high(TUriRouterMethod)];
+
+constructor THttpProxyLocation.Create(Route: THttpProxyUrl;
+  const OnExecute: TOnHttpServerRequest);
+var
+  pattern, prefix, capture: RawUtf8;
+  i, n: PtrInt;
+  ignorecase: boolean;
+begin
+  inherited Create;
+  Settings := Route.Settings;
+  HostPattern := ProxyHostPattern(Settings.Host);
+  if (HostPattern <> '') and
+     (HostPattern[1] <> '[') and
+     ((PosExChar('*', HostPattern) <> 0) or
+      (PosExChar('?', HostPattern) <> 0)) then
+    HostMatcher := TMatchs.Create(TRawUtf8DynArrayFrom([HostPattern]), true);
+  if Route.Source = hpsUndefined then
+    EHttpProxyServer.RaiseUtf8('Unusable source % for location %',
+      [Settings.Source, Settings.Path]);
+  if Settings.Path <> '' then
+  begin
+    if Settings.Url <> '' then
+      EHttpProxyServer.RaiseUtf8('Path cannot be combined with Url: %',
+        [Settings.Path]);
+    pattern := Settings.Path;
+    ignorecase := copy(pattern, 1, 4) = '(?i)';
+    if ignorecase then
+      delete(pattern, 1, 4);
+    if (pattern = '') or
+       (pattern[1] <> '/') or
+       (PosEx('//', pattern) <> 0) or
+       (PosEx('/./', pattern) <> 0) or
+       (PosEx('/../', pattern) <> 0) or
+       (copy(pattern, length(pattern) - 1, 2) = '/.') or
+       (copy(pattern, length(pattern) - 2, 3) = '/..') then
+      EHttpProxyServer.RaiseUtf8('Invalid path pattern %', [Settings.Path]);
+    for i := 1 to length(pattern) do
+      if not (pattern[i] in ['a'..'z', 'A'..'Z', '0'..'9', '/', '.', '_', '-',
+                             '~', '*', '?']) then
+        EHttpProxyServer.RaiseUtf8('Invalid path pattern %', [Settings.Path]);
+    prefix := Settings.StripPrefix;
+    n := length(prefix);
+    if n <> 0 then
+      if (prefix[1] <> '/') or
+         (prefix[n] = '/') or
+         (PosExChar('*', prefix) <> 0) or
+         (PosExChar('?', prefix) <> 0) or
+         (copy(pattern, 1, n) <> prefix) or
+         ((length(pattern) > n) and
+          (pattern[n + 1] <> '/')) then
+        EHttpProxyServer.RaiseUtf8('Invalid strip-prefix % for %',
+          [prefix, Settings.Path]);
+    Matcher := TMatchs.Create(TRawUtf8DynArrayFrom([pattern]), ignorecase);
+    // match on the normalized path, but dispatch from the original target
+    capture := '';
+  end
+  else
+  begin
+    capture := Route.fFastCgiPrefix;
+    Path := capture;
+    if Path = '' then
+      Path := '/';
+  end;
+  Router := TUriRouter.Create(TUriTreeNode);
+  if capture <> '' then
+    Router.Run(LOCATION_METHODS, capture, OnExecute, Route);
+  Router.Run(LOCATION_METHODS, capture + '/', OnExecute, Route);
+  Router.Run(LOCATION_METHODS, capture + '/*', OnExecute, Route);
+end;
+
+destructor THttpProxyLocation.Destroy;
+begin
+  Router.Free;
+  Matcher.Free;
+  HostMatcher.Free;
+  inherited Destroy;
+end;
+
+{ THttpProxyLocationRouter }
+
+constructor THttpProxyLocationRouter.Create(Owner: THttpProxyServer);
+begin
+  inherited Create(TUriTreeNode);
+  fOwner := Owner;
+end;
+
+destructor THttpProxyLocationRouter.Destroy;
+var
+  i: PtrInt;
+begin
+  for i := 0 to length(fLocations) - 1 do
+    ObjArrayClear(fLocations[i]);
+  inherited Destroy;
+end;
+
+procedure THttpProxyLocationRouter.Build(const Routes: THttpProxyUrlObjArray);
+var
+  loc, other: THttpProxyLocation;
+  i, j, group: PtrInt;
+begin
+  SetLength(fLocations, length(fOwner.Settings.Hosts) + 1);
+  for i := 0 to length(Routes) - 1 do
+  begin
+    loc := THttpProxyLocation.Create(Routes[i], fOwner.OnExecute);
+    try
+      group := 0;
+      if loc.Settings.fVirtualHost <> nil then
+        group := loc.Settings.fVirtualHost.fRouteGroup;
+      if PtrUInt(group) >= PtrUInt(length(fLocations)) then
+        EHttpProxyServer.RaiseUtf8('Invalid virtual host route group=%', [group]);
+      for j := 0 to length(fLocations[group]) - 1 do
+      begin
+        other := fLocations[group][j];
+        if (loc.HostPattern = other.HostPattern) and
+           (((loc.Matcher <> nil) and
+             (other.Matcher <> nil) and
+             (loc.Settings.Path = other.Settings.Path)) or
+            ((loc.Matcher = nil) and
+             (other.Matcher = nil) and
+             (loc.Path = other.Path))) then
+          EHttpProxyServer.RaiseUtf8('Duplicate location % %',
+            [loc.Settings.Host, loc.Settings.Path + loc.Settings.Url]);
+      end;
+      PtrArrayAdd(fLocations[group], loc); // preserve rule declaration order
+      loc := nil;
+    finally
+      loc.Free;
+    end;
+  end;
+  Run(LOCATION_METHODS, '/', DispatchRequest);
+  Run(LOCATION_METHODS, '/*', DispatchRequest);
+end;
+
+function THttpProxyLocationRouter.SelectLocation(Group: integer; const Path, Host: RawUtf8;
+  Met: TUriRouterMethod): THttpProxyLocation;
+var
+  loc: THttpProxyLocation;
+  i, n, prefixlen: PtrInt;
+begin
+  result := nil;
+  prefixlen := -1;
+  if cardinal(Group) >= cardinal(length(fLocations)) then
+    exit;
+  for i := 0 to length(fLocations[Group]) - 1 do
+  begin
+    loc := fLocations[Group][i];
+    if loc.HostPattern <> '' then
+      if Host = '' then
+        continue
+      else if loc.HostMatcher <> nil then
+      begin
+        if loc.HostMatcher.Match(Host) < 0 then
+          continue;
+      end
+      else if loc.HostPattern <> Host then
+        continue;
+    if loc.Matcher <> nil then
+    begin
+      if loc.Matcher.Match(Path) >= 0 then
+      begin
+        result := loc;
+        exit; // explicit rules always win in declaration order
+      end;
+      continue;
+    end;
+    // keep segment mounts from the Pascal helpers as a fallback
+    n := length(loc.Path);
+    if (n > prefixlen) and
+       (length(Path) >= n) and
+       CompareMem(pointer(Path), pointer(loc.Path), n) and
+       ((loc.Path = '/') or
+        (length(Path) = n) or
+        (Path[n + 1] = '/')) and
+       ((Met in loc.Settings.Methods) or
+        loc.Settings.HasAccessPolicy) then
+    begin
+      prefixlen := n;
+      result := loc;
+    end;
+  end;
+end;
+
+function THttpProxyLocationRouter.DoDispatch(Ctxt: THttpServerRequestAbstract;
+  Early: boolean): cardinal;
+var
+  path, host, port, authority: RawUtf8;
+  group: integer;
+  front: THttpAsyncServerConnection;
+  met: TUriRouterMethod;
+  loc: THttpProxyLocation;
+begin
+  result := NormalizeProxyLocationPath(Ctxt.Url, path);
+  if result <> HTTP_SUCCESS then
+    exit;
+  result := HTTP_NOTALLOWED;
+  if not UriMethod(Ctxt.Method, met) then
+    exit;
+  group := 0;
+  if fVirtualHosts in fOwner.fFlags then
+  begin
+    result := HTTP_BADREQUEST;
+    if not Ctxt.InheritsFrom(THttpServerRequest) or
+       not Ctxt.Connection.InheritsFrom(THttpAsyncServerConnection) then
+      exit;
+    front := THttpAsyncServerConnection(Ctxt.Connection);
+    group := front.TlsHostIndex;
+    if (fOwner.Settings.Hosts <> nil) and
+       ((group <= 0) or
+        (group >= length(fLocations))) then
+    begin
+      result := HTTP_MISDIRECTED_REQUEST;
+      exit;
+    end;
+    authority := front.Http.Host;
+    if authority <> '' then
+    begin
+      if not HttpParseHostAuthority(authority, host, port) then
+        exit;
+      host := UpperCaseU(host);
+    end;
+  end;
+  result := HTTP_NOTFOUND;
+  loc := SelectLocation(group, path, host, met);
+  if loc = nil then
+    exit;
+  result := HTTP_NOTALLOWED;
+  if not (met in loc.Settings.Methods) then
+    exit;
+  if Early then
+    result := loc.Router.Process(Ctxt, fOwner.OnExecute, fOwner.OnEarlyExecute)
+  else
+  begin
+    result := loc.Router.Process(Ctxt);
+    if result = 0 then
+      result := HTTP_NOTFOUND;
+  end;
+end;
+
+function THttpProxyLocationRouter.DispatchEarly(Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  result := DoDispatch(Ctxt, true);
+end;
+
+function THttpProxyLocationRouter.DispatchRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  result := DoDispatch(Ctxt, false);
+end;
+
 
 { THttpProxyServer }
+
+// resolve directly from the header buffer, without allocating any hop list
+// - RemoteIP and ForwardedFor initially hold the actual trusted TCP peer
+// - validate the entire field before changing either output, including any
+// discarded prefix, duplicate field or hop-by-hop nomination
+function ParseProxyForwardedFor(Proxy: THttpProxyServer;
+  const Headers: RawUtf8; var RemoteIP, ForwardedFor: RawUtf8): boolean;
+const
+  MAX_HOPS = 32;
+  MAX_CHAIN_BYTES = 2048;
+  XFF = 'X-FORWARDED-FOR:';
+  CONN = 'CONNECTION:';
+var
+  p, q, limit, value, valueend, first, last, resolved, dest: PUtf8Char;
+  n, count, resolvedlen, chainlen, peerlen: PtrInt;
+  ip: TIpAddr;
+  trusted: boolean;
+begin
+  result := false;
+  value := nil;
+  valueend := nil;
+  p := pointer(Headers);
+  limit := p + length(Headers);
+  while p < limit do
+  begin
+    q := PosChar(p, limit - p, #10);
+    if q = nil then
+      q := limit;
+    n := q - p;
+    if (n > 0) and
+       (p[n - 1] = #13) then
+      dec(n);
+    if (n >= length(XFF)) and
+       IdemPChar(p, XFF) then
+    begin
+      if (value <> nil) or
+         (n - length(XFF) > MAX_CHAIN_BYTES) then
+        exit;
+      value := p + length(XFF);
+      valueend := p + n;
+    end
+    else if (n > length(CONN)) and
+            IdemPChar(p, CONN) then
+      if not ParseConnectionHeader(p + length(CONN), n - length(CONN), nil) then
+        exit;
+    if q = limit then
+      break;
+    p := q + 1;
+  end;
+  if value = nil then
+    exit;
+  // traverse from the trusted peer towards the client, retaining only the
+  // suffix up to and including the first untrusted address; continue checking
+  // syntax and bounds to the left, but no more subnet lookups are needed
+  p := valueend;
+  count := 0;
+  chainlen := 0;
+  resolved := nil;
+  resolvedlen := 0;
+  trusted := true;
+  repeat
+    q := p;
+    while (q > value) and
+          (q[-1] <> ',') do
+      dec(q);
+    first := q;
+    last := p;
+    while (first < last) and
+          (first^ in [' ', #9]) do
+      inc(first);
+    while (last > first) and
+          (last[-1] in [' ', #9]) do
+      dec(last);
+    n := last - first;
+    if (count = MAX_HOPS) or
+       not IpAddrFromBuffer(first, n, ip) then
+      exit;
+    inc(count);
+    if trusted then
+    begin
+      resolved := first;
+      resolvedlen := n;
+      inc(chainlen, n + 2); // normalized comma+space after each retained hop
+      trusted := Proxy.IsTrustedProxy(ip);
+    end;
+    if q = value then
+      break;
+    p := q - 1;
+  until false;
+  // the retained suffix is now entirely validated: copy it once, normalizing
+  // optional whitespace, then append the original peer - no IP reparsing
+  peerlen := length(RemoteIP);
+  dest := FastSetString(ForwardedFor, chainlen + peerlen);
+  p := resolved;
+  n := valueend - p;
+  repeat
+    count := GetNextItemBufferLen(p, n, ',', first, {TrimValue=}true);
+    MoveFast(first^, dest^, count);
+    inc(dest, count);
+    dest[0] := ',';
+    dest[1] := ' ';
+    inc(dest, 2);
+  until p = nil;
+  MoveFast(pointer(RemoteIP)^, dest^, peerlen);
+  FastSetString(RemoteIP, resolved, resolvedlen);
+  result := true;
+end;
+
+procedure THttpProxyServer.CompileTrustedProxies;
+var
+  i: PtrInt;
+begin
+  SetLength(fTrustedNetworks, length(fSettings.Server.TrustedProxies));
+  for i := 0 to length(fTrustedNetworks) - 1 do
+    if not IpSubNetFromText(fSettings.Server.TrustedProxies[i], fTrustedNetworks[i]) or
+       (fTrustedNetworks[i].Prefix = 0) then // never trust the whole Internet
+      EHttpProxyServer.RaiseUtf8('Invalid TrustedProxies entry "%"',
+        [fSettings.Server.TrustedProxies[i]]);
+end;
+
+function THttpProxyServer.IsTrustedProxy(const Ip: TIpAddr): boolean;
+var
+  i: PtrInt;
+  p: PIpSubNet;
+begin
+  result := true;
+  p := pointer(fTrustedNetworks);
+  for i := 1 to length(fTrustedNetworks) do
+    if IpSubNetMatch(p^, Ip) then
+      exit
+    else
+      inc(p);
+  result := false;
+end;
+
+procedure THttpProxyServer.ResolveRemoteIP(Connection: THttpAsyncServerConnection;
+  const Headers: RawUtf8; var RemoteIP, ForwardedFor: RawUtf8);
+var
+  peer: PIpAddr;
+begin
+  // RemoteIP is initially the original address; Unix peers are never trusted
+  ForwardedFor := '';
+  peer := @Connection.Peer;
+  if not (peer.Family in [nfIP4, nfIP6]) then
+    exit;
+  RemoteIP := Connection.PeerIP;
+  ForwardedFor := RemoteIP;
+  if IsTrustedProxy(peer^) then
+    ParseProxyForwardedFor(self, Headers, RemoteIP, ForwardedFor);
+end;
+
+
 
 constructor THttpProxyServer.Create(aSettings: THttpProxyServerSettings);
 begin
   inherited Create; // call TSynAutoCreateFields
+  fCgiSafe.Init;
   fLog := TSynLog;
   if aSettings = nil then
   begin
@@ -2613,12 +6052,149 @@ begin
     fSettings.Free;
   fSettings := nil;
   ObjArrayClear(fGC);
+  fCgiSafe.Done;
   inherited Destroy;
+end;
+
+procedure THttpProxyServer.PrepareHostCredential(HostIndex: integer;
+  const CertFile, KeyFile: TFileName; out Credential: TNetTlsCredential);
+var
+  host: THttpProxyVirtualHost;
+  tls: TNetTlsContext;
+begin
+  if cardinal(HostIndex) >= cardinal(length(fCredentials)) then
+    EHttpProxyServer.RaiseUtf8('Invalid virtual host index %', [HostIndex]);
+  host := fSettings.Hosts[HostIndex];
+  InitNetTlsContext(tls);
+  if (CertFile = '') or
+     not host.SetupTls(tls) then
+    EHttpProxyServer.RaiseUtf8('Missing certificate for %', [host.Names[0]]);
+  // read once: an empty PFX must never select the default Windows store
+  tls.CertificateBin := StringFromFile(CertFile);
+  if tls.CertificateBin = '' then
+    EHttpProxyServer.RaiseUtf8('Empty or unreadable certificate for %', [host.Names[0]]);
+  StringToUtf8(CertFile, tls.CertificateFile);
+  StringToUtf8(KeyFile, tls.PrivateKeyFile);
+  PrepareNetTlsCredential(tls, host.Names[0], Credential);
+end;
+
+procedure THttpProxyServer.PublishHostCredential(HostIndex: integer;
+  const Credential: TNetTlsCredential);
+var
+  previous: INetTls;
+begin
+  if (cardinal(HostIndex) >= cardinal(length(fCredentials))) or
+     (Credential.Provider = nil) or
+     (Credential.Context.AcceptCert = nil) then
+    EHttpProxyServer.RaiseUtf8('Invalid prepared credential for host %', [HostIndex]);
+  fCredentialLock.Lock;
+  try
+    previous := fCredentials[HostIndex].Provider;
+    fCredentials[HostIndex] := Credential;
+  finally
+    fCredentialLock.UnLock;
+  end;
+  previous := nil;
+end;
+
+procedure THttpProxyServer.ReloadHostCertificate(HostIndex: integer);
+var
+  host: THttpProxyVirtualHost;
+  credential: TNetTlsCredential;
+begin
+  if cardinal(HostIndex) >= cardinal(length(fCredentials)) then
+    EHttpProxyServer.RaiseUtf8('Invalid virtual host index %', [HostIndex]);
+  host := fSettings.Hosts[HostIndex];
+  PrepareHostCredential(HostIndex, host.CertificateFile, host.PrivateKeyFile,
+    credential);
+  PublishHostCredential(HostIndex, credential);
+end;
+
+procedure THttpProxyServer.LoadHostCertificate(HostIndex: integer);
+begin
+  ReloadHostCertificate(HostIndex);
+end;
+
+function THttpProxyServer.SelectCredential(const Name: RawUtf8;
+  Context: PNetTlsContext; var Tls: INetTls): integer;
+var
+  i: PtrInt;
+begin
+  result := 0;
+  Tls := nil;
+  if IsDnsHostName(pointer(Name)) and
+     (StrLen(pointer(Name)) = length(Name)) then
+    for i := 0 to length(fSettings.Hosts) - 1 do
+      if FindPropName(pointer(fSettings.Hosts[i].Names), Name,
+                      length(fSettings.Hosts[i].Names)) >= 0 then
+      begin
+        fCredentialLock.Lock;
+        try
+          Tls := fCredentials[i].Provider;
+          if Tls <> nil then
+          begin
+            Context^ := fCredentials[i].Context;
+            result := i + 1;
+          end;
+        finally
+          fCredentialLock.UnLock;
+        end;
+        exit;
+      end;
+end;
+
+procedure THttpProxyServer.PrepareVirtualHosts;
+var
+  i, j: PtrInt;
+  names: TRawUtf8DynArray;
+  name: RawUtf8;
+begin
+  if fSettings.Hosts = nil then
+    exit;
+  if (psoHttpsSelfSigned in fSettings.Server.Options) or
+     (fSettings.Server.CertificateFile <> '') or
+     (fSettings.Server.PrivateKeyFile <> '') or
+     (fSettings.Server.PrivateKeyPassword <> '') or
+     (fSettings.Server.CACertificatesFile <> '') or
+     fSettings.Server.OptionalClientCertificates or
+     fSettings.Server.RequireClientCertificates then
+    EHttpProxyServer.RaiseU('Specify certificates on each virtual host');
+  for i := 0 to high(fSettings.Url) do
+    if (fSettings.Url[i].fVirtualHost = nil) or
+       (fSettings.Url[i].Host <> '') then
+      EHttpProxyServer.RaiseUtf8('Ambiguous virtual host route %', [fSettings.Url[i].Path])
+    else if fSettings.Url[i].RequireClientCertificate and
+            not (fSettings.Url[i].fVirtualHost.OptionalClientCertificates or
+                 fSettings.Url[i].fVirtualHost.RequireClientCertificates) then
+      EHttpProxyServer.RaiseUtf8('Client authentication disabled for %', [fSettings.Url[i].Path]);
+  SetLength(fCredentials, length(fSettings.Hosts));
+  for i := 0 to high(fCredentials) do
+  begin
+    if (fSettings.Hosts[i] = nil) or
+       (fSettings.Hosts[i].Names = nil) then
+      EHttpProxyServer.RaiseU('Missing virtual host names');
+    fSettings.Hosts[i].fRouteGroup := i + 1;
+    for j := 0 to high(fSettings.Hosts[i].Names) do
+    begin
+      name := fSettings.Hosts[i].Names[j];
+      if not IsDnsHostName(pointer(name)) or
+         (StrLen(pointer(name)) <> length(name)) or
+         (FindPropName(pointer(names), name, length(names)) >= 0) then
+        EHttpProxyServer.RaiseUtf8('Invalid or duplicate virtual host %', [name]);
+      SetLength(names, length(names) + 1);
+      names[high(names)] := name;
+    end;
+    LoadHostCertificate(i);
+  end;
 end;
 
 procedure  THttpProxyServer.SetServer(var aOptions: THttpServerOptions);
 begin
-  fServer := fHttpServerClass.Create(fSettings.Server.Port, nil, nil, '',
+  if fCredentials <> nil then
+    fServer := fHttpServerClass.CreateVirtualHosts(fSettings.Server.Port,
+      fSettings.Server.ThreadCount, aOptions, fLog, SelectCredential)
+  else
+    fServer := fHttpServerClass.Create(fSettings.Server.Port, nil, nil, '',
     fSettings.Server.ThreadCount, 30000, aOptions, fLog);
   if fSettings.Server.ServerName <> '' then
     fServer.ServerName := fSettings.Server.ServerName; // override 'mORMot (OS)'
@@ -2630,23 +6206,42 @@ procedure THttpProxyServer.Start(const aPrivateKeyPassword: SpiUtf8);
 var
   {%H-}log: ISynLog;
   hso: THttpServerOptions;
+  early, responsepolicies, authroutes: boolean;
+  readbytes: integer;
   tls: TNetTlsContext;
   fav: RawByteString;
   i: PtrInt;
+  s: THttpProxyUrlSettings;
 begin
-  fLog.EnterLocal(log, 'Start %', [fSettings], self);
+  // settings may contain inline credentials and file decryption passwords
+  fLog.EnterLocal(log, 'Start', [], self);
   if Assigned(log) then
     include(fFlags, fHasLog);
   if fServer <> nil then
     EHttpProxyServer.RaiseUtf8('Duplicated %.Start', [self]);
+  fCredentials := nil; // no listener or handshakes yet
+  try
+    PrepareVirtualHosts;
+  except
+    fCredentials := nil;
+    raise;
+  end;
+  CompileTrustedProxies; // validate before opening the listener
+  fCgiStopping := false;
+  if fSettings.CgiMaxProcesses <= 0 then
+    fSettings.CgiMaxProcesses := 64;
+  if fSettings.CgiMaxBufferedKB <= 0 then
+    fSettings.CgiMaxBufferedKB := 256 shl 10;
   // compute THttpAsyncServer options from settings
   hso := [hsoNoXPoweredHeader,  // we better hide ourself
           hsoIncludeDateHeader, // as most proxies do
-          hsoThreadSmooting,    // won't hurt and seems the smoothest
-          hsoIocpWriteDirect];  // better IOCP scaling when serving files
+          // hsoThreadSmooting, // REST-oriented
+          hsoWriteDirect];      // much better socket scaling
   if Assigned(log) and
      (psoLogVerbose in fSettings.Server.Options) then
     include(hso, hsoLogVerbose);
+  if psoAuditLog in fSettings.Server.Options then
+    include(hso, hsoAuditLog);
   if psoExcludeDateHeader in fSettings.Server.Options then
     exclude(hso, hsoIncludeDateHeader);
   if psoReusePort in fSettings.Server.Options then
@@ -2657,18 +6252,83 @@ begin
     include(hso, hsoRejectBotUserAgent);
   if psoBan40xIP in fSettings.Server.Options then
     include(hso, hsoBan40xIP);
+  if fTrustedNetworks <> nil then
+    include(hso, hsoHeadersUnfiltered);
+  // async proxy routes need the original end-to-end request headers
+  fFlags := fFlags - [fLocationRouting, fVirtualHosts];
+  if fCredentials <> nil then
+    fFlags := fFlags + [fLocationRouting, fVirtualHosts];
+  early := false;
+  responsepolicies := false;
+  authroutes := false;
+  for i := 0 to length(fSettings.Url) - 1 do
+  begin
+    s := fSettings.Url[i];
+    if s.Disabled then
+      continue;
+    if not VarIsEmptyOrNull(s.ResponseHeaders) then
+    begin
+      responsepolicies := true;
+      include(hso, hsoHeadersUnfiltered); // $http_* on local routes too
+    end;
+    if s.Path <> '' then
+      include(fFlags, fLocationRouting)
+    else if s.StripPrefix <> '' then
+      EHttpProxyServer.RaiseUtf8(
+        'StripPrefix=% requires a Path pattern', [s.StripPrefix]);
+    if (s.fVirtualHost <> nil) or
+       (s.Host <> '') then
+    begin
+      if s.Path = '' then
+        EHttpProxyServer.RaiseU('Host requires a Path pattern');
+      include(fFlags, fVirtualHosts);
+      include(hso, hsoStrictRequestHost);
+    end;
+    if s.Redirect <> '' then
+      include(hso, hsoHeadersUnfiltered); // redirect variables use original headers
+    if s.HasAccessPolicy or
+       (s.MaxRequestBytes > 0) then
+      early := true;
+    if not VarIsEmptyOrNull(s.Authentication) then
+    begin
+      authroutes := true;
+      include(hso, hsoHeadersUnfiltered);
+    end;
+    if s.fAsyncProxy then
+    begin
+      hso := hso + [hsoHeadersUnfiltered, hsoRelayWork];
+      early := true; // also bound the buffered request before reading its body
+    end;
+  end;
+  if (fSettings.Server.OptionalClientCertificates or
+      fSettings.Server.RequireClientCertificates) and
+     (psoHttpsSelfSigned in fSettings.Server.Options) then
+    EHttpProxyServer.RaiseU(
+      'OptionalClientCertificates requires a configured TLS certificate');
   tls.PrivatePassword := aPrivateKeyPassword; // if not in fSettings
-  if (psoHttpsSelfSigned in fSettings.Server.Options) or
+  if (fCredentials <> nil) or
+     (psoHttpsSelfSigned in fSettings.Server.Options) or
      SetupTls(tls) then
     include(hso, hsoEnableTls);
-  // launch the HTTP(S) server
+  fSettings.Server.ResolveBufferSizes(hsoEnableTls in hso, readbytes,
+    fStreamBufferBytes);
+  // launch the HTTP(S) server and tune its shared frontend/upstream socket pool
   SetServer(hso); // virtual method to initialize and set fServer instance
+  fServer.Async.Sockets.ReadMaxBytes := readbytes;
+  fServer.Async.Sockets.WriteMaxBytes := fStreamBufferBytes;
+  if fTrustedNetworks <> nil then
+    fServer.OnResolveRemoteIP := ResolveRemoteIP;
+  if responsepolicies then
+    fServer.OnPrepareResponseHeaders := PrepareResponseHeaders;
+  if early or
+     (fLocationRouting in fFlags) then
+    fServer.OnEarlyRequest := OnEarlyRequest;
   fav := StringFromFile(fSettings.Server.FaviconFile);
   if fav = '' then
   begin
     fav := 'default';
     // a front controller at the root has its own /favicon.ico file
-    for i := 0 to high(fSettings.Url) do
+    for i := 0 to length(fSettings.Url) - 1 do
       with fSettings.Url[i] do
         if (not Disabled) and
            (FastCgiIndex <> '') and
@@ -2676,14 +6336,21 @@ begin
             (Url = '/')) then
           fav := '';
   end;
-  if fav <> '' then
+  // a global exact favicon route would bypass virtual-host selection and ACLs
+  if (fav <> '') and not authroutes and
+     not (fVirtualHosts in fFlags) then
     fServer.SetFavIcon(fav); // do once
-  fServer.IdleEverySecond; // initial setup of background processing
+  fServer.IdleEverySecond;   // initial setup of background processing
   fServer.OnIdle := OnIdle;
   if not (psoDisableGzip in fSettings.Server.Options) then
     fServer.RegisterCompress(CompressGZip);
-  // setup the URI routes
-  AfterServerStarted;
+  // setup the URI routes; do not leave a listener active on invalid config
+  try
+    AfterServerStarted;
+  except
+    Stop;
+    raise;
+  end;
   if hpsRemoteUri in fSources then
   begin
     fPartials := THttpPartials.Create;
@@ -2704,6 +6371,40 @@ begin
   include(fFlags, fUrlSet); // now fUrl[] should remain stable
 end;
 
+procedure THttpProxyServer.CgiReap(Stop: boolean);
+var
+  i: PtrInt;
+  done: TCgiProcessDynArray;
+begin
+  fCgiSafe.Lock;
+  try
+    if Stop then
+    begin
+      fCgiStopping := true;
+      done := fCgi;
+      fCgi := nil;
+    end
+    else
+      for i := high(fCgi) downto 0 do
+        if fCgi[i].ThreadDone <> 0 then
+        begin
+          PtrArrayAdd(done, fCgi[i]);
+          PtrArrayDelete(fCgi, i);
+        end;
+    for i := 0 to length(done) - 1 do
+    begin
+      dec(done[i].fRoute.fCgiCount);
+      dec(fCgiReservedBytes, done[i].fReservedBytes);
+    end;
+  finally
+    fCgiSafe.UnLock;
+  end;
+  if Stop then
+    for i := 0 to length(done) - 1 do
+      done[i].Cancel;
+  ObjArrayClear(done);
+end;
+
 procedure THttpProxyServer.Stop;
 var
   i: PtrInt;
@@ -2712,8 +6413,9 @@ begin
     with fLog.Enter('Stop %', [fServer], self) do
     begin
       fServer.Shutdown;
-      // FastCGI connections do answer via fServer.AsyncResponse
-      for i := 0 to high(fUrl) do
+      // stop both kinds of responders before freeing their HTTP server
+      CgiReap({stop=}true);
+      for i := 0 to length(fUrl) - 1 do
         if fUrl[i].fFastCgi <> nil then
           fUrl[i].fFastCgi.Shutdown;
       FreeAndNil(fServer);
@@ -2725,6 +6427,12 @@ begin
   FreeAndNil(fPartials);
   exclude(fFlags, fUrlSet);
   ObjArrayClear(fUrl);
+  fCredentialLock.Lock;
+  try
+    fCredentials := nil; // listener and its handshakes have been joined
+  finally
+    fCredentialLock.UnLock;
+  end;
 end;
 
 procedure THttpProxyServer.BackgroundFinished(Sender: TObject);
@@ -2737,10 +6445,83 @@ begin
   result := fSettings.Server.SetupTls(tls); // can be overriden if needed
 end;
 
+procedure THttpProxyServer.CheckListenAddress(const Address: RawUtf8);
+var
+  host, port: RawUtf8;
+  addr: TNetAddr;
+begin
+  if Address = '' then
+    exit;
+  {$ifdef OSPOSIX}
+  if IsUnix(pointer(Address)) then
+  begin
+    if addr.SetFrom(Address, '', nlUnix) <> nrOk then
+      EHttpProxyServer.RaiseUtf8('Invalid listener address %', [Address]);
+    exit;
+  end;
+  {$endif OSPOSIX}
+  port := SplitRight(Address, ':', @host);
+  if host = '' then
+    host := '0.0.0.0';
+  if (port = '') or
+     (addr.SetFrom(host, port, nlTcp) <> nrOk) then
+    EHttpProxyServer.RaiseUtf8('Invalid listener address %', [Address]);
+end;
+
+procedure THttpProxyServer.CheckConfig;
+var
+  route: THttpProxyUrlSettings;
+  router: TUriRouter;
+  i: PtrInt;
+  readbytes, streambytes: integer;
+begin
+  if fServer <> nil then
+    EHttpProxyServer.RaiseU('CheckConfig requires a stopped proxy');
+  // validate explicit sizes; the TLS-dependent defaults are resolved at Start
+  fSettings.Server.ResolveBufferSizes(false, readbytes, streambytes);
+  CheckListenAddress(fSettings.Server.Port);
+  try
+    PrepareVirtualHosts;
+    CompileTrustedProxies;
+    if fSettings.Hosts <> nil then
+      include(fFlags, fLocationRouting);
+    for i := 0 to high(fSettings.Url) do
+    begin
+      route := fSettings.Url[i];
+      if route.Disabled then
+        continue;
+      if route.Path <> '' then
+        include(fFlags, fLocationRouting)
+      else if (route.StripPrefix <> '') or
+              (route.Host <> '') then
+        EHttpProxyServer.RaiseU('StripPrefix and Host require a Path pattern');
+    end;
+    router := PrepareRoutes({CheckOnly=}true);
+    router.Free;
+  finally
+    Stop;
+  end;
+end;
+
 procedure THttpProxyServer.AfterServerStarted;
 var
-  uri, nfo: RawUtf8;
   new, old: TUriRouter;
+begin
+  new := PrepareRoutes({CheckOnly=}false);
+  try
+    old := fServer.ReplaceRoute(new); // thread-safe
+    new := nil; // is owned by fServer from now on
+    if old <> nil then
+      PtrArrayAdd(fGC, old); // delayed release at shutdown
+  finally
+    new.Free;
+  end;
+end;
+
+function THttpProxyServer.PrepareRoutes(CheckOnly: boolean): TUriRouter;
+var
+  uri, nfo: RawUtf8;
+  new: TUriRouter;
   one: THttpProxyUrl;
   s: THttpProxyUrlSettings;
   hps: THttpProxySource;
@@ -2750,19 +6531,26 @@ begin
   fUrlOptions := [];
   fFlags := fFlags - [fHasCacheClean, fUrlSet];
   ObjArrayClear(fUrl);
-  new := TUriRouter.Create(TUriTreeNode);
+  if fLocationRouting in fFlags then
+    new := THttpProxyLocationRouter.Create(self)
+  else
+    new := TUriRouter.Create(TUriTreeNode);
   try
     // 1. compute all routes from Settings[]
-    for i := 0 to high(fSettings.Url) do
+    for i := 0 to length(fSettings.Url) - 1 do
     begin
       s := fSettings.Url[i];
       if s.Disabled then
         continue;
       one := THttpProxyUrl.Create(s, self);
       PtrArrayAdd(fUrl, one);
+      one.ParseAllowedIPs;
       // validate source as local file folder or remote http(s) server
       hps := hpsUndefined;
-      if Assigned(s.OnRequest) then
+      if (s.ReturnStatus <> 0) or
+         (s.Redirect <> '') then
+        hps := hpsReturn
+      else if Assigned(s.OnRequest) then
         // execute a callback event
         hps := hpsEvent
       else if s.Source <> '' then
@@ -2780,8 +6568,9 @@ begin
             while (length(one.fFastCgiRoot) > 1) and
                   (one.fFastCgiRoot[length(one.fFastCgiRoot)] = '/') do
               SetLength(one.fFastCgiRoot, length(one.fFastCgiRoot) - 1);
-            one.fFastCgi := TFastCgiAsyncConnections.Create(fServer,
-              one.fRemoteUri, s.FastCgiTimeoutSec, fLog);
+            if not CheckOnly then
+              one.fFastCgi := TFastCgiAsyncConnections.Create(fServer,
+                one.fRemoteUri, s.FastCgiTimeoutSec, fLog);
             if (s.FastCgiIndex <> '') and
                not (hpoFastCgiWsgi in s.Options) then
             begin
@@ -2793,11 +6582,37 @@ begin
             end;
           end;
         end
+        else if IdemPChar(pointer(s.Source), 'CGI://') then
+        begin
+          Utf8ToFileName(copy(s.Source, 7, maxInt), s.fLocalFolder);
+          if DirectoryExists(s.fLocalFolder) then
+          begin
+            hps := hpsCgi;
+            if s.CgiMaxProcesses <= 0 then
+              s.CgiMaxProcesses := 32;
+            if s.CgiMaxOutputKB <= 0 then
+              s.CgiMaxOutputKB := 16384;
+            s.fLocalFolder := ExpandFileName(s.fLocalFolder);
+            StringToUtf8(ExcludeTrailingPathDelimiter(s.fLocalFolder),
+              one.fFastCgiRoot);
+            one.fCgiEnv := 'PATH=' + GetSystemEnv('PATH') + #0;
+            {$ifdef OSWINDOWS}
+            Append(one.fCgiEnv, ['SystemRoot=', GetSystemEnv('SystemRoot'), #0]);
+            {$endif OSWINDOWS}
+          end;
+        end
         else if IsHttp(s.Source) then
         begin
           // detects also 'http://unix:/path/to/socket.sock:/url/path'
           if one.fRemoteUri.From(s.Source) then
-            hps := hpsRemoteUri;
+            if s.fAsyncProxy then
+            begin
+              // the ordinary asynchronous client currently supports TCP only
+              if one.fRemoteUri.Layer = nlTcp then
+                hps := hpsAsyncProxy;
+            end
+            else
+              hps := hpsRemoteUri;
         end
         else
         begin
@@ -2810,17 +6625,27 @@ begin
           end;
         end;
       one.fSource := hps;
+       if s.ConnectionAffinity and
+          ((hps <> hpsAsyncProxy) or
+           one.fRemoteUri.Https or
+           (one.fRemoteUri.Layer <> nlTcp)) then
+         EHttpProxyServer.RaiseUtf8(
+           'ConnectionAffinity requires a plain HTTP TCP reverse proxy for %', [s.Path]);
       if hps = hpsUndefined then
       begin
-        fLog.Add.Log(sllWarning, 'AfterServerStarted: unexpected %', [one], self);
+        if CheckOnly then
+          EHttpProxyServer.RaiseUtf8('Invalid source for route %', [s.Path]);
+        fLog.Add.Log(sllWarning, 'AfterServerStarted: unexpected route %',
+          [s.Path], self);
         continue;
       end;
       include(fSources, hps);
       fUrlOptions := fUrlOptions + s.fOptions;
       // normalize cache settings
       nfo := '';
-      if not (hps in [hpsEvent, hpsFastCgi]) or
-         (one.fFastCgiFolder <> '') then // front controller static files
+      if not CheckOnly and
+         ((not (hps in [hpsEvent, hpsFastCgi, hpsCgi, hpsAsyncProxy, hpsReturn])) or
+          (one.fFastCgiFolder <> '')) then // front controller static files
       begin
         if not (psoDisableMemCache in fSettings.Server.Options) then
         begin
@@ -2854,7 +6679,7 @@ begin
       end;
       // prepare optional hash cache
       one.fAlgos := [];
-      if hps = hpsLocalFolder then
+      if (hps = hpsLocalFolder) and not CheckOnly then
       begin
         if hpoPublishMd5 in s.Options then
           include(one.fAlgos, hfMd5);
@@ -2867,34 +6692,76 @@ begin
             TypeInfo(TRawUtf8DynArrayDynArray), PathCaseInsensitive, SecsPerHour);
       end;
       // compute and register this URI
-      uri := s.fUrl;
-      while (uri <> '') and
-            (uri[length(uri)] = '/') do
-         SetLength(uri, length(uri) - 1);
-      if (uri <> '') and
-         (uri[1] <> '/') then
-        insert('/', uri, 1);
+      if s.Path <> '' then
+        uri := s.StripPrefix
+      else
+      begin
+        uri := s.fUrl;
+        while (uri <> '') and
+              (uri[length(uri)] = '/') do
+          SetLength(uri, length(uri) - 1);
+        if (uri <> '') and
+           (uri[1] <> '/') then
+          insert('/', uri, 1);
+      end;
       one.fFastCgiPrefix := uri;
-      if uri <> '' then
-        new.Run(s.Methods, uri, OnExecute, one);
-      new.Run(s.Methods, uri + '/', OnExecute, one);
-      new.Run(s.Methods, uri + '/*', OnExecute, one);
-      fLog.Add.Log(sllDebug, 'AfterServerStarted: register % URI as % from %%%',
-        [uri, ToText(hps)^, s.fLocalFolder, one.fRemoteUri.URI, nfo], self);
+      if not CheckOnly then
+        fLog.Add.Log(sllDebug, 'PrepareRoutes: register % URI as % from %%%',
+          [uri, ToText(hps)^, s.fLocalFolder, one.fRemoteUri.URI, nfo], self);
     end;
-    // 2. replace existing routes at once
-    old := fServer.ReplaceRoute(new); // thread-safe
-    new := nil; // is owned by fServer from now on
-    if old <> nil then
-      PtrArrayAdd(fGC, old); // delayed release at shutdown
+    BuildRoutes(new);
+    result := new;
+    new := nil;
   finally
     new.Free;
   end;
 end;
 
+procedure THttpProxyServer.BuildRoutes(Router: TUriRouter);
+var
+  one: THttpProxyUrl;
+  settings: THttpProxyUrlSettings;
+  uri: RawUtf8;
+  methods: TUriRouterMethods;
+  i: PtrInt;
+begin
+  if Router is THttpProxyLocationRouter then
+    THttpProxyLocationRouter(Router).Build(fUrl)
+  else
+    for i := 0 to length(fUrl) - 1 do
+    begin
+      one := fUrl[i];
+      if one.Source <> hpsUndefined then
+      begin
+        settings := one.Settings;
+        uri := one.fFastCgiPrefix;
+        if (one.Source = hpsAsyncProxy) or
+           settings.HasAccessPolicy or
+           (settings.MaxRequestBytes > 0) then
+        begin
+          methods := settings.Methods;
+          if settings.HasAccessPolicy then
+            // do not fall ino to a less specific route for an unlisted method
+            methods := [low(TUriRouterMethod) .. high(TUriRouterMethod)];
+          if uri <> '' then
+            Router.Run(methods, uri, OnAsyncRoute, one);
+          Router.Run(methods, uri + '/', OnAsyncRoute, one);
+          Router.Run(methods, uri + '/*', OnAsyncRoute, one);
+        end
+        else
+        begin
+          if uri <> '' then
+            Router.Run(settings.Methods, uri, OnExecute, one);
+          Router.Run(settings.Methods, uri + '/', OnExecute, one);
+          Router.Run(settings.Methods, uri + '/*', OnExecute, one);
+        end;
+      end;
+    end;
+end;
+
 procedure THttpProxyServer.OnIdle(Sender: TObject; NowTix: Int64);
 var
-  i, mem, hash, head: integer;
+  i, j, mem, hash, head: integer;
   tixmin: cardinal;
   one: ^THttpProxyUrl;
   tmp: TSynLogClass; // for Delphi 7 compilation
@@ -2905,12 +6772,21 @@ begin
   mem := 0;
   hash := 0;
   head := 0;
+  if hpsCgi in fSources then
+    CgiReap({stop=}false);
   one := pointer(fUrl);
   for i := 1 to length(fUrl) do
   begin
     inc(mem,  one^.fMemCache.DeleteDeprecated(NowTix));
     inc(hash, one^.fHashCache.DeleteDeprecated(NowTix));
     inc(head, one^.fHeadCache.DeleteDeprecated(NowTix));
+    for j := 0 to length(one^.fAuthentication) - 1 do
+      try
+        one^.fAuthentication[j].Runtime.Refresh;
+      except
+        // avoid including provider data or credential file content in logs
+        fLog.Add.Log(sllWarning, 'HTTP authentication refresh failed', [], self);
+      end;
     if one^.fFastCgi <> nil then
       one^.fFastCgi.Idle(NowTix);
     inc(one);
@@ -2921,7 +6797,7 @@ begin
   // delete deprecated file content in background thread - every 17 minutes
   if not (fHasCacheClean in fFlags) then
     exit;
-  tixmin := (NowTix shr 20) + 1; // check folder every 1048 seconds
+  tixmin := (NowTix shr 20) + 1; // check folder every 2048 seconds
   if fTempFilesTix = tixmin then
     exit;
   fTempFilesTix := tixmin;
@@ -3253,11 +7129,214 @@ begin
       [Ctxt.Method, Ctxt.Url, result, len, MicroSecFrom(start)], self);
 end;
 
+function THttpProxyServer.OnCgi(Ctxt: THttpServerRequest;
+  const Uri: TUriMatchName): cardinal;
+var
+  one: THttpProxyUrl;
+  p: TCgiProcess;
+  script: TFileName;
+  arg, interpreter, block: TRunArg;
+  opt: TRunOptions;
+  started: boolean;
+  slot: PtrInt;
+  outputlimit, reserved: Int64;
+  env: TSynTempAdder;
+
+  function AtLimit: boolean;
+  begin
+    result := (length(fCgi) >= fSettings.CgiMaxProcesses) or
+              (one.fCgiCount >= one.Settings.CgiMaxProcesses) or
+              (fCgiReservedBytes + reserved >
+                Int64(fSettings.CgiMaxBufferedKB) shl 10);
+  end;
+
+begin
+  result := HTTP_NOTFOUND;
+  one := Ctxt.RouteOpaque;
+  env.Init;
+  try
+    if not CgiAppendParams(env, Ctxt, one.fFastCgiRoot, one.fFastCgiPrefix,
+         THttpAsyncServer(Ctxt.Server).SockPort, Uri.Path.Text, Uri.Path.Len,
+         false, '', @script) or
+       ((one.Settings.CgiExtensions <> '') and
+        (GetFileNameExtIndex(script, one.Settings.CgiExtensions) < 0)) or
+       not FileExists(script) then
+      exit;
+    if (one.Settings.CgiInterpreter = '') and
+       not FileIsExecutable(script) then
+    begin
+      result := HTTP_FORBIDDEN;
+      exit;
+    end;
+    env.Add(one.fCgiEnv);
+    {$ifdef OSWINDOWS}
+    block := Utf8DecodeToString(env.Buffer, env.Size);
+    arg := script;
+    interpreter := one.Settings.CgiInterpreter;
+    {$else}
+    FastSetString(block, env.Buffer, env.Size);
+    StringToUtf8(script, arg);
+    StringToUtf8(one.Settings.CgiInterpreter, interpreter);
+    {$endif OSWINDOWS}
+  finally
+    env.Store.Done;
+  end;
+  opt := [roWinNoProcessDetach, roCloseChildren, roStdinNull];
+  if Ctxt.InContent <> '' then
+    opt := opt - [roStdinNull] + [roStdinPipe];
+  // snapshot the route limit for both the reservation and the output pump
+  outputlimit := Int64(one.Settings.CgiMaxOutputKB) shl 10;
+  if outputlimit <= 0 then
+    outputlimit := Int64(16384) shl 10;
+  // DoPump() can append one 64 KiB stdout read before checking fOutputLimit
+  reserved := outputlimit + SizeOf(TBuffer64K) + length(Ctxt.InContent);
+  result := HTTP_BADGATEWAY;
+  p := nil;
+  fCgiSafe.Lock;
+  if AtLimit then
+  begin
+    fCgiSafe.UnLock;
+    CgiReap({stop=}false); // free completed slots before refusing a request
+    fCgiSafe.Lock;
+  end;
+  try
+    if fCgiStopping then
+      exit;
+    if AtLimit then
+    begin
+      fLog.Add.Log(sllWarning, 'OnCgi: process or buffer limit for %', [script], self);
+      result := HTTP_UNAVAILABLE;
+      exit;
+    end;
+    p := TCgiProcess.Create;
+    p.fRoute := one;
+    p.fHttpHandle := Ctxt.AsyncHandle;
+    p.fOutputLimit := outputlimit;
+    p.fReservedBytes := reserved;
+    if one.Settings.CgiTimeoutSec > 0 then
+      p.fDeadline := GetTickCount64 + Int64(one.Settings.CgiTimeoutSec) * 1000;
+    if roStdinPipe in opt then
+      p.StdinContent := Ctxt.InContent;
+    slot := PtrArrayAdd(fCgi, p);
+    try
+      if interpreter = '' then
+        started := p.Start([arg], block, ExtractFilePath(script), opt)
+      else
+        started := p.Start([interpreter, arg], block, ExtractFilePath(script), opt);
+      if not started then
+      begin
+        fLog.Add.Log(sllWarning, 'OnCgi: could not start %', [script], self);
+        exit;
+      end;
+      inc(one.fCgiCount);
+      inc(fCgiReservedBytes, reserved);
+      p := nil; // ownership and reservation pass to CgiReap
+      result := HTTP_ASYNCRESPONSE;
+    finally
+      if p <> nil then
+        PtrArrayDelete(fCgi, slot);
+    end;
+  finally
+    fCgiSafe.UnLock;
+    p.Free;
+  end;
+end;
+
+function THttpProxyServer.OnAsyncProxy(Ctxt: THttpServerRequest;
+  One: THttpProxyUrl; aFront: THttpAsyncServerConnection): cardinal;
+var
+  req: TAsyncProxyRequest;
+begin
+  req.Ctxt := Ctxt;
+  req.Server := fServer;
+  result := req.StartRoute(One, aFront);
+  if (acoAuditLog in fServer.Async.Options) and
+     (result >= 400) and
+     (result <= 599) then
+    fServer.Async.DoAuditLog('OnAsyncProxy conn=% status=%',
+      [Ctxt.ConnectionID, result], self);
+end;
+
+function THttpProxyServer.PrepareResponseHeaders(Ctxt: THttpServerRequest;
+  var Http: THttpRequestContext): boolean;
+var
+  one: THttpProxyUrl;
+  values: TProxyHeaderValues;
+  headers: RawUtf8;
+begin
+  result := true;
+  // this virtual method is called for all routes or the favicon
+  one := Ctxt.RouteOpaque;
+  if (one = nil) or
+     (PtrArrayFind(fUrl, one) < 0) or // ensure is a true THttpProxyUrl
+     (one.fResponsePolicy = nil) then
+    exit;
+  if ProxyPolicyFind(one.fResponsePolicy, 'Server', 6) >= 0 then
+    include(Http.HeadCustom, hhServer); // don't reinsert Server after removal
+  // the upstream callback already applied its response policy
+  if (one.Source = hpsAsyncProxy) and
+     (rfAsynchronous in Http.ResponseFlags) then
+    exit;
+  if one.fResponseCapture <> nil then
+    CaptureProxyHeaderValues(Ctxt, one.fResponseCapture, values);
+  headers := Ctxt.OutCustomHeaders;
+  // verified frontend response headers are appended by SetupResponse, not edited
+  if (Ctxt.AuthenticationOpaque = nil) and
+     (Http.ResponseHeaders <> '') then
+    AppendLine(headers, [Http.ResponseHeaders]);
+  result := ApplyProxyHeaderPolicy(one.fResponsePolicy, values,
+    fServer.HeadersMaximumSize, headers);
+  if not result then
+    exit;
+  if Ctxt.AuthenticationOpaque <> nil then
+    result := length(headers) + length(Http.ResponseHeaders) + 2 <= fServer.HeadersMaximumSize
+  else
+    Http.ResponseHeaders := '';
+  if result then
+    Ctxt.OutCustomHeaders := headers;
+end;
+
 function THttpProxyServer.OnExecute(Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  result := ExecuteRoute(Ctxt, false);
+end;
+
+function THttpProxyServer.OnAsyncRoute(Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  result := ExecuteRoute(Ctxt, false); // buffered compatibility for declined route
+end;
+
+function THttpProxyServer.OnEarlyRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+var
+  router: TUriRouter;
+begin
+  result := 0;
+  if not (Ctxt is THttpServerRequest) then
+    exit;
+  router := fServer.Router;
+  if router is THttpProxyLocationRouter then
+    with THttpProxyLocationRouter(router) do
+      result := Process(Ctxt, DispatchRequest, DispatchEarly)
+  else
+    result := router.Process(Ctxt, OnAsyncRoute, OnEarlyExecute);
+end;
+
+function THttpProxyServer.OnEarlyExecute(Ctxt: THttpServerRequestAbstract): cardinal;
+begin
+  result := ExecuteRoute(Ctxt, true);
+end;
+
+function THttpProxyServer.ExecuteRoute(Ctxt: THttpServerRequestAbstract;
+  Early: boolean): cardinal;
 var
   one: THttpProxyUrl;
   uri: TUriMatchName;
   met: TUriRouterMethod;
+  stream: boolean;
+  http: PHttpRequestContext;
+  limit: Int64;
+  p, e: PUtf8Char;
+  n: PtrInt;
 begin
   // retrieve O(1) execution context
   result := HTTP_NOTFOUND; // 404 by default
@@ -3271,24 +7350,128 @@ begin
   if not (UriMethod(Ctxt.Method, met) and
           (met in one.Settings.Methods)) then
     exit;
-  // retrieve path and resource/file name from URI
-  Ctxt.RouteAt(0, uri.Path);
+  // retrieve the resource path, keeping its original encoding
+  if one.Settings.Path = '' then
+    Ctxt.RouteAt(0, uri.Path)
+  else
+  begin
+    result := HTTP_BADREQUEST;
+    p := pointer(Ctxt.Url);
+    e := PosChar(p, '?');
+    if e = nil then
+      e := p + length(Ctxt.Url);
+    n := ProxyRawPrefixLength(Ctxt.Url, length(one.fFastCgiPrefix));
+    if (n < 0) or
+       (n > e - p) then
+      exit;
+    inc(p, n);
+    if (p < e) and
+       (p^ = '/') then
+      inc(p);
+    uri.Path.Text := p;
+    uri.Path.Len := e - p;
+  end;
   if uri.Path.Len > 512 then // obviously invalid
     exit;
   uri.ParsePath; // compute uri.Name for file-level TUriMatch
   // ensure was not marked as rejected
   result := HTTP_FORBIDDEN; // 403
   if (one.Settings.RejectCsv <> '') and
-     one.fReject.Check(one.Settings.RejectCsv, uri, PathCaseInsensitive) then
+     one.Rejected(uri) then // check the URI-decoded path
     exit;
+  result := one.Authorize(THttpServerRequest(Ctxt));
+  if result <> HTTP_SUCCESS then
+    exit;
+  // PrepareDirect has no ConnectionHttp during early dispatch
+  http := nil;
+  if Ctxt.Connection.InheritsFrom(THttpAsyncServerConnection) then
+    http := @THttpAsyncServerConnection(Ctxt.Connection).Http;
+  result := one.Authenticate(THttpServerRequest(Ctxt), http, Early);
+  if result <> HTTP_SUCCESS then
+    exit;
+  // select opaque content before either streaming or buffered body reception
+  if Early and
+     (one.Source = hpsAsyncProxy) and
+     (http <> nil) then
+  begin
+    include(http^.Options, hroProxyContent);
+    http^.ContentEncoding := nil; // retain the actual header, skip decoding
+  end;
+  // preserve buffered dispatch for callbacks which may inspect the body
+  stream := Early and
+            (one.Source = hpsAsyncProxy) and
+            (http <> nil) and
+            (http^.State in [hrsGetBodyChunkedHexFirst, hrsGetBodyContentLengthFirst]) and
+            not (hfConnectionUpgrade in http^.HeaderFlags) and
+            (http^.Upgrade = '') and
+            not PropNameEquals(Ctxt.InContentType, STATICFILE_CONTENT_TYPE) and
+            (one.Settings.RequestCallbacksHeadersOnly or
+             (not Assigned(one.Settings.OnAuthorize) and
+              not Assigned(one.Settings.OnUpstreamRequest))) and
+            not Assigned(fServer.OnBodyDownload);
+  limit := one.Settings.MaxRequestBytes;
+  if http <> nil then
+  begin
+    // the listener initializes ContentMaxSize before early route dispatch;
+    // only lower it, keeping the parser's accumulated chunk size check
+    if (one.Source = hpsAsyncProxy) and
+       not stream and
+       ((limit <= 0) or
+        (limit > PROXY_BUFFERED_MAX)) then
+      limit := PROXY_BUFFERED_MAX;
+    if (http^.ContentMaxSize > 0) and
+       ((limit <= 0) or
+        (limit > http^.ContentMaxSize)) then
+      limit := http^.ContentMaxSize;
+    if limit > 0 then
+    begin
+      result := HTTP_PAYLOADTOOLARGE;
+      if http^.ContentLength > limit then
+        exit; // before 100 Continue, body allocation or upstream dial
+      if Early then
+        http^.ContentMaxSize := limit;
+    end;
+  end;
+  // defense in depth after buffering / optional decompression
+  if (limit > 0) and
+     (Ctxt.InContentStream = nil) and // a spooled body has its byte count above
+     (length(Ctxt.InContent) > limit) then
+  begin
+    result := HTTP_PAYLOADTOOLARGE;
+    exit;
+  end;
+  if Early then
+  begin
+    if (one.Source = hpsAsyncProxy) and
+       (http <> nil) and
+       (http^.State in [hrsGetBodyChunkedHexFirst, hrsGetBodyContentLengthFirst]) and
+       ((hfConnectionUpgrade in http^.HeaderFlags) or
+        (http^.Upgrade <> '')) then
+    begin
+      result := HTTP_BADREQUEST;
+      exit;
+    end;
+    if stream then
+      result := OnAsyncProxy(THttpServerRequest(Ctxt), one,
+        THttpAsyncServerConnection(Ctxt.Connection))
+    else
+      result := 0; // let the normal path receive the body and dispatch
+    exit;
+  end;
   // actual request processing
   result := HTTP_NOTALLOWED; // 405 Method Not Allowed
   case one.Source of
+    hpsReturn:
+      result := one.ReturnResponse(THttpServerRequest(Ctxt));
     hpsEvent:
       result := one.Settings.OnRequest(Ctxt, uri, met, one);
       // no cache nor method filtering for callback (by design)
     hpsFastCgi:
       result := OnFastCgi(THttpServerRequest(Ctxt), uri);
+    hpsCgi:
+      result := OnCgi(THttpServerRequest(Ctxt), uri);
+    hpsAsyncProxy:
+      result := OnAsyncProxy(THttpServerRequest(Ctxt), one);
   else
     case met of
       urmGet,
@@ -3316,9 +7499,19 @@ end;
 initialization
   {$ifndef HASDYNARRAYTYPE}
   Rtti.RegisterObjArray(
+    TypeInfo(THttpProxyVirtualHostObjArray), THttpProxyVirtualHost);
+  Rtti.RegisterObjArray(
     TypeInfo(THttpProxyUrlObjArray), THttpProxyUrl);
   Rtti.RegisterObjArray(
     TypeInfo(THttpProxyUrlSettingsObjArray), THttpProxyUrlSettings);
   {$endif HASDYNARRAYTYPE}
+  // register mormot.crypt.secure Basic/Digest authenticators
+  THttpAuthMemorySettings.Register('basic', 'Basic');
+  THttpAuthMemorySettings.Register('digest-memory', 'Digest');
+  THttpAuthFileSettings.Register('basic-file', 'Basic');
+  THttpAuthFileSettings.Register('digest', 'Digest');
+  {$ifndef NOKERBEROSCLIENT}
+  THttpAuthKerberosSettings.Register('kerberos', 'Negotiate');
+  {$endif NOKERBEROSCLIENT}
 
 end.

@@ -102,6 +102,8 @@ type
     procedure DoExecute; override;
   public
     constructor Create(aProcess: TWebSocketProcessClient); reintroduce;
+    /// randomized progressive delay shared by Socket.IO and REST clients
+    class procedure ReconnectDelay(var WaitMS, MaxWaitMS: integer);
   end;
 
 
@@ -487,6 +489,15 @@ begin
     '% % %', [fProcess.fProcessName, self, fProcess.Protocol.Name]));
 end;
 
+class procedure TWebSocketProcessClientThread.ReconnectDelay(
+  var WaitMS, MaxWaitMS: integer);
+begin
+  if WaitMS = 0 then
+    MaxWaitMS := 10000 + Random32(5000);
+  if WaitMS < MaxWaitMS then
+    inc(WaitMS, 1 + Random32(199));
+end;
+
 procedure TWebSocketProcessClientThread.DoExecute;
 var
   log: TSynLog;
@@ -496,7 +507,6 @@ begin
   if fProcess <> nil then
   try
     fThreadState := sRun;
-    maxwaitms := 10000 + Random32(5000); // wait up to 10-15 seconds pace
     repeat
       // main processing loop
       log := WebSocketLog.Add;
@@ -505,7 +515,11 @@ begin
         fProcess.ProcessLoop;
       log.Log(sllDebug, 'Execute: after ProcessLoop % (%)',
         [fProcess, ToText(fProcess.fState)^], self);
-      // this connection is finished
+      // a silent peer may still have an open TCP connection
+      if (fProcess.Socket <> nil) and
+         (fProcess.fState = wpsClose) and
+         (fProcess.InvalidPingSendCount <> 0) then
+        fProcess.Socket.Close;
       if (fProcess.Socket <> nil) and
          fProcess.Socket.InheritsFrom(THttpClientWebSockets) then
         with THttpClientWebSockets(fProcess.Socket) do
@@ -518,8 +532,7 @@ begin
       // try to auto-reconnect to the server
       waitms := 0;
       repeat
-        if waitms < maxwaitms then // wait with random increases
-          inc(waitms, Random32(200));
+        ReconnectDelay(waitms, maxwaitms);
         if SleepOrTerminated(waitms) then
           break;
         log.Log(sllDebug,
@@ -692,7 +705,8 @@ begin
   t := fProcess.fOwnerThread as TWebSocketProcessClientThread;
   if t.fThreadState = sCreate then
     SleepHiRes(10); // paranoid warmup of TWebSocketProcessClientThread.Execute
-  if (t.fThreadState <> sRun) or // WebSockets closed by server side
+  if (t.fThreadState <> sRun) or
+     (fProcess.State <> wpsRun) or // ProcessLoop ended before the thread
      not fProcess.Protocol.InheritsFrom(TWebSocketProtocolRest) then
   begin
     result := HTTP_CLIENTERROR; // notify client-side error

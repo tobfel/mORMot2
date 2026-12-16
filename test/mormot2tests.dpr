@@ -82,6 +82,7 @@ uses
   test.orm.sqlite3         in '.\test.orm.sqlite3.pas',
   test.orm.extdb           in '.\test.orm.extdb.pas',
   test.db.duckdb           in '.\test.db.duckdb.pas',
+  test.db.oracle           in '.\test.db.oracle.pas',
   test.orm.threads         in '.\test.orm.threads.pas',
   test.orm.network         in '.\test.orm.network.pas',
   test.soa.core            in '.\test.soa.core.pas',
@@ -116,12 +117,17 @@ begin
       {$else}
       'after kinit user or --ldapusr --ldappwd');
       {$endif OSWINDOWS}
-    Param('ldapusr', 'the LDAP #user for --dns, e.g. name@ad.company.com');
-    Param('ldappwd', 'the LDAP #password for --dns');
-    Option('ldaps',  'force LDAPS connection + plain auth instead of Kerberos');
+    Param('ldapusr',      'the LDAP #user for --dns, e.g. name@ad.company.com');
+    Param('ldappwd',      'the LDAP #password for --dns');
+    Option('ldaps',       'force LDAPS connection + plain auth instead of Kerberos');
+    Param('oraclesb',     'an Oracle single-byte database #server for charset tests');
+    Param('oraclemb',     'an Oracle AL32UTF8 database #server for charset tests');
+    Param('oracleusr',    'the Oracle #user for --oraclesb/--oraclemb');
+    Param('oraclepwd',    'the Oracle #password for --oraclesb/--oraclemb');
     Option('fullthreads', 'force extensive test.core.threads coverage');
-    Param('ntp',     'a NTP/SNTP #server name/IP instead of time.google.com');
-    Option('nontp',  'disable the NTP/SNTP server tests');
+    Option('wsheartbeatwire', 'run real-time WebSocket heartbeat integration tests');
+    Param('ntp',          'a NTP/SNTP #server name/IP instead of time.google.com');
+    Option('nontp',       'disable the NTP/SNTP server tests');
     {$ifdef USE_OPENSSL}
     // refine the OpenSSL library path - RegisterOpenSsl is done in Run method
     OpenSslDefaultCrypto := ParamS('lib&crypto',   'the OpenSSL libcrypto #filename');
@@ -186,6 +192,7 @@ begin
     TTestExternalDatabase,
     TTestDuckDB,
     TTestQuack,
+    TTestOracleCharset,
     TTestClientServerAccess,
     TTestMultiThreadProcess
   ]);

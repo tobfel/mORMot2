@@ -13,11 +13,13 @@ Details are available [on out GitHub repository](https://github.com/synopse/mORM
 - XML pull/SAX/DOM Parser
 - YAML 1.2 Read and Write Support
 - JOP tool JSON/XML/YAML/CSV/Text processor with DSL
-- HTTP Proxy Cache with FastCGI support
+- HTTP Proxy Cache with CGI/FastCGI/TLS support
 - HTTP over TFTP proxy
-- SChannel rewrite with full server-side support
+- SChannel rewrite with full TLS server-side support
 - DuckDB support (`mormot.db.sql.duckdb.pas`), including ORM integration and a native client of the DuckDB Quack protocol
+- BZip2 support (`mormot.lib.bzip2.pas`), with pure pascal decompression and `libbz2` compression
 ### Breaking Changes
+- WebSockets now close after `DisconnectAfterInvalidHeartbeatCount` consecutive failed or unanswered PINGs, even during outgoing traffic. Allow for long-running handlers on the peer's reader thread. Set this count to 0 for keep-alives without a PONG timeout, or `HeartbeatDelay` to 0 to disable PINGs. See [#944](https://github.com/synopse/mORMot2/issues/944).
 - refactored main units to reduce their size: you may need to explicitly add `mormot.core.fmt`, `mormot.core.datetime` or `mormot.core.search` to your uses clause now
 - extracted the `ICrypt*` / `TCrypt*` high-level factories from `mormot.crypt.secure.pas` into the new `mormot.crypt.factory.pas` unit: add it to your `uses` clause if you call `Rnd()` `Hash()` `Sign()` `Cipher()` `Asym()` `Cert()` `Store()` or use `ICryptCert` / `ICryptStore`
 - extracted `THttpPeerCache` from `mormot.net.server.pas` into the new `mormot.net.peercache.pas` unit: add it to your `uses` clause if you use the peer-to-peer cache
@@ -25,6 +27,9 @@ Details are available [on out GitHub repository](https://github.com/synopse/mORM
 - extracted `THttpProxyServer` from `mormot.net.async.pas` into the new `mormot.net.proxy.pas` unit: add it to your `uses` clause if you use the HTTP proxy cache
 - deprecated GetExecutableVersion and TSynLog format as RawUtf8
 - refined cross-platform and cross-cpu conditionals (e.g. new internal `ASM*` definitions)
+- `mormot.crypt.x509` now writes Ed25519 certificates with the RFC 8410 signature OID: the `x509-eddsa-int` certificates of previous versions had the X25519 OID, so are now rejected and should be reissued
+- `OpenSslLoad()` `X509Load()` and the OpenSSL store now select the algorithm of a certificate from its subject public key, not from its issuer signature: e.g. a P-384 certificate self-signed with SHA-256 is now loaded as ES384, and a RSA certificate issued by an ECC authority as RS256 - use an explicit factory to select another algorithm
+- `TRestHttpClientWebsockets` now reconnects in the background and restores SOA callbacks within the same authenticated session over WSS or encrypted `synopsebin`. `OnWebSocketsUpgraded` may run on the reconnect thread. Check `RestoredCallbacks` before registering again. Set `Settings^.ClientAutoReconnect` and `Settings^.ClientRestoreCallbacks` to `false` before the first upgrade for the previous on-demand behavior. See [#944](https://github.com/synopse/mORMot2/issues/944).
 ### Changed
 - Numerous bug fixes, optimisations and enhancements
 

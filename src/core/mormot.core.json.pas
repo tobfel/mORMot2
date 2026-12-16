@@ -990,7 +990,7 @@ type
     function WasIf(var P: PUtf8Char): boolean; virtual; abstract;
     /// called with P^=$ to recognize $(ident) into Value/Len
     function Expand(P: PUtf8Char; var Value: PUtf8Char; var Len: PtrInt;
-      KeepMarker: boolean): PUtf8Char; virtual; abstract;
+      KeepMarker: boolean; Required: boolean = true): PUtf8Char; virtual; abstract;
     /// called with P^=$ to recognize and append $(ident) as plain unescaped text
     function ExpandTo(P: PUtf8Char; W: TTextWriter): PUtf8Char; virtual; abstract;
   end;
@@ -1079,6 +1079,7 @@ function JsonReformat(const Json: RawUtf8;
   Format: TTextWriterJsonFormat = jsonHumanReadable): RawUtf8;
 
 /// read a file content, and apply JsonReformat() to normalize it
+// - returns an empty string on read or reformat failure, never partial output
 function JsonNormalizeFromFile(const FileName: TFileName;
   Format: TTextWriterJsonFormat = jsonCompact): RawUtf8;
 
@@ -2779,7 +2780,7 @@ var
   JsonSet: PJsonCharSet; // will use a register for this lookup table
   {$endif CPUX86}
 label
-  ident, stop, assign;
+  ident, stop, assign, parse, skipspace;
 begin
   {$ifndef CPUX86}
   JsonSet := @JSON_CHARS;
@@ -2788,6 +2789,7 @@ begin
   if P = nil then
     exit;
   repeat
+parse:
     {$ifdef WIN32DELPHI} // inlined GotoNextNotSpace()
     if P^ in [#1 .. ' '] then // Delphi i386 seems to prefer this kind of code
       repeat
@@ -2815,10 +2817,17 @@ begin
               exit; // buffer overflow detected as \#0
           until false;
           inc(P);
-          if (StackCount <> 0) or
-             (State = stObjectName) then
+          if State = stObjectName then
+          begin
+            if not ExpectStandard then
+              continue;
+            if P^ = ':' then
+              goto assign;
+            goto skipspace;
+          end;
+          if StackCount <> 0 then
             continue;
-          break;
+          goto skipspace;
         end;
       jtFirstDigit: // '-', '0'..'9'
         begin
@@ -2832,23 +2841,29 @@ begin
           if (StackCount <> 0) or
              (State = stObjectName) then
             continue;
-          break;
+          goto skipspace;
         end;
       jtNullFirstChar: // 'n'
         if (PInteger(P)^ = NULL_LOW) and
-           (jcEndOfJsonValueField in JsonSet[P[4]]) then // #0#9#10#13 ,}]
+           (jcEndOfJsonValueField in JsonSet[P[4]]) and // #0#9#10#13 ,}]
+           ((State <> stObjectName) or
+            not ExpectStandard) then
           inc(P, 3)
         else
           goto ident;
       jtTrueFirstChar: // 't'
         if (PInteger(P)^ = TRUE_LOW) and
-           (jcEndOfJsonValueField in JsonSet[P[4]]) then // #0#9#10#13 ,}]
+           (jcEndOfJsonValueField in JsonSet[P[4]]) and // #0#9#10#13 ,}]
+           ((State <> stObjectName) or
+            not ExpectStandard) then
           inc(P, 3)
         else
           goto ident;
       jtFalseFirstChar: // 'f'
         if (PInteger(P + 1)^ = FALSE_LOW2) and
-           (jcEndOfJsonValueField in JsonSet[P[5]]) then // #0#9#10#13 ,}]
+           (jcEndOfJsonValueField in JsonSet[P[5]]) and // #0#9#10#13 ,}]
+           ((State <> stObjectName) or
+            not ExpectStandard) then
           inc(P, 4)
         else
           goto ident;
@@ -2894,10 +2909,12 @@ stop:     n := StackCount;
           exit
         else
           goto stop;
-      jtAssign: // :
+      jtAssign, // :
+      jtEqual: // =
         begin
-assign:   if State <> stObjectName then
-            exit;
+          if (State <> stObjectName) or
+             ExpectStandard then
+            exit; // strict assignment must follow a quoted name
           State := stObjectValue;
           inc(P);
           continue;
@@ -2929,11 +2946,6 @@ assign:   if State <> stObjectName then
             if P^ < ' ' then
               exit;
           until P^ = '''';
-      jtEqual: // =
-        if ExpectStandard then
-          exit
-        else
-          goto assign;
       jtDollar,
       jtIdentifierFirstChar: // _$a..zA..Z (exclude digits)
         begin
@@ -3003,19 +3015,35 @@ ident:    if ExpectStandard then
         if StackCount <> 0 then
           exit // unclosed array or object
         else
-          break; // return #0
+          goto skipspace; // return #0
     else
       exit; // paranoid (every and each TJsonToken should be handled above)
     end;
     // if we are here we know this was an identifier or value
     inc(P);
-    if (StackCount = 0) and
-       (State <> stObjectName) then
+    if (StackCount <> 0) or
+       (State = stObjectName) then
+      continue;
+skipspace:
+    while P^ in [#1 .. ' '] do
+      inc(P);
+    if StackCount = 0 then
       break;
+    if State = stObjectName then
+    begin
+      if P^ <> ':' then
+        exit; // missing colon
+assign:
+      State := stObjectValue;
+      inc(P);
+      if P^ <= ' ' then
+        goto skipspace;
+    end;
+    if jcEndOfJsonFieldOr0 in JsonSet[P^] then
+      exit; // missing value
+    goto parse;
   until false;
-  while P^ in [#1 .. ' '] do
-    inc(P);
-  result := P; // points to the next meaningful char
+  result := P;
 end;
 
 function TJsonParser.GotoEnd(P: PUtf8Char; var EndOfObject: AnsiChar): PUtf8Char;
@@ -3241,7 +3269,8 @@ begin
     dec(l);
     if m = pmTemplate then
     begin
-      Reformat(v); // format templates as already-evaluated blocks
+      if not Reformat(v) then // format already-evaluated template blocks
+        result := nil;        // propagate a recursive parser failure
       exit;
     end;
   end
@@ -3266,6 +3295,47 @@ begin
   ReformatEndValue;
 end;
 
+// check the text after a property name not directly followed by ':'
+// - return true if a line feed then a value without : or = would make it the
+// value of this name, e.g. 'a:1'#10'b'#10'c:2' would set "c:2" as "b" value
+// - comma and closing bracket are rejected by the Reformat() main loop
+function JsonNameMissingValue(P: PUtf8Char): boolean;
+var
+  eol: boolean;
+  c: PUtf8Char;
+begin
+  eol := false;
+  repeat
+    case P^ of
+      #10, #13:
+        eol := true;
+      #1 .. #9, #11, #12, #14 .. ' ':
+        ;
+      '#': // # comment until the end of line
+        begin
+          P := GotoNextLineSmall(P);
+          eol := true;
+          continue;
+        end;
+      '/': // /*...*/ or // comment, including the spaces after it
+        begin
+          c := GotoEndOfSlashComment(P);
+          if c = P then
+            break; // not a comment, but an unquoted value
+          if not eol then
+            eol := PosChar(P, c - P, #10) <> nil;
+          P := c;
+          continue;
+        end;
+    else
+      break;
+    end;
+    inc(P);
+  until false;
+  result := eol and
+            not (P^ in [':', '=', '{', '[']);
+end;
+
 function TJsonParser.Reformat(P: PUtf8Char): boolean;
 var
   {$ifndef CPUX86}
@@ -3274,7 +3344,7 @@ var
   Value: PUtf8Char;
   ValueLen: PtrInt;
 label
-  dquote, ident, ident0, comment;
+  dquote, ident, ident0, endvalue, comment;
 begin
   result := false;
   {$ifndef CPUX86}
@@ -3300,7 +3370,7 @@ dquote:   ReformatBeginValue;
               W.AddNoJsonEscapeForcedUnicode(Value, ValueLen) // all \u####
             else // jsonEscapeNoUnicode:
               W.AddNoJsonEscapeForcedNoUnicode(Value, ValueLen); // pure UTF-8
-          ReformatEndValue;
+          goto endvalue;
         end;
       jtSingleQuote: // 'string'
         begin
@@ -3314,17 +3384,18 @@ dquote:   ReformatBeginValue;
           else
           begin
             Value := P; // no nested quote support
-            repeat
-              inc(P);
+            while P^ <> '''' do
+            begin
               if P^ < ' ' then
                 exit;
-            until P^ = '''';
+              inc(P);
+            end;
             ValueLen := P - Value;
             inc(P);
             if not AddUnquoted(Value, ValueLen, {ident=}false) then
               W.AddJsonStringBuffer(Value, ValueLen); // as "string"
           end;
-          ReformatEndValue;
+          goto endvalue;
         end;
       jtFirstDigit: // '-', '0'..'9'
         begin
@@ -3335,7 +3406,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddNoJsonEscape(P, Value - P); // true number, unbounded length
             P := Value;
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3348,7 +3419,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddShort4(NULL_LOW);
             inc(P, 4);
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3361,7 +3432,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddShort4(TRUE_LOW, 4);
             inc(P, 4);
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3374,7 +3445,7 @@ dquote:   ReformatBeginValue;
           begin
             W.AddShorter(BOOL_STR[false]);
             inc(P, 5);
-            ReformatEndValue;
+            goto endvalue;
           end
           else
             goto ident;
@@ -3387,7 +3458,11 @@ dquote:   ReformatBeginValue;
         else if P[1] = '"' then
           P := PreprocString(P)           // $"..." substitution
         else
+        begin
           P := PreprocVar(P);             // $(ident) or $if$ $else$ $endif$
+          if P = nil then
+            exit;
+        end;
       jtNone, // handle unexpected chars - full UTF-8 range - as potential value
       jtIdentifierFirstChar: // _$a..zA..Z (exclude digits)
         begin
@@ -3402,14 +3477,22 @@ ident:    Value := P;
               inc(P);
             until (jcEndOfJsonFieldNotName in JsonSet[P^]) or // #0 , ] } { [ #10 #
                   (PCardinal(P)^ = $202f2f20); // detect ' // xx' not 'http://xx'
-          if P^ = #0 then
-             exit; // unquoted values should not appear stand-alone
+          if (P^ = #0) and
+             ((StackCount = 0) or
+              (State = stObjectName)) then
+            exit; // only a value within an object or array may end the input
           ValueLen := P - Value;
           while Value[ValueLen - 1] <= ' ' do // trim right
             dec(ValueLen);
           if not AddUnquoted(Value, ValueLen, {ident=}true) then
             W.AddJsonStringBuffer(Value, ValueLen); // as regular "string"
-          ReformatEndValue;
+endvalue: ReformatEndValue;
+          if State = stObjectValue then // a property name was just written
+            if P^ = ':' then
+              inc(P) // regular "name":value JSON: no need to parse ':' again
+            else if (StackCount <> 0) and // not a root value
+                    JsonNameMissingValue(P) then
+              exit;
         end;
       jtObjectStart, jtArrayStart: // { [
         begin
@@ -3439,8 +3522,9 @@ ident:    Value := P;
         end;
       jtObjectStop, jtArrayStop: // } ]
         begin
-          if StackCount = 0 then
-            exit; // invalid input
+          if (StackCount = 0) or          // invalid input
+             (State = stObjectValue) then // missing value, e.g. {a:1,b:}
+            exit;
           dec(StackCount);
           State := Stack[StackCount];
           dec(W.fHumanReadableLevel);
@@ -3459,7 +3543,8 @@ ident:    Value := P;
         begin
           inc(P);
           Value := P;
-          while (P^ <> #0) and (P^ <> #10) do
+          while (P^ <> #0) and
+                (P^ <> #10) do
             inc(P);
           if jrfComments in Fmt then
             goto comment;
@@ -3488,10 +3573,20 @@ comment:    AddStartComment;
             W.AddDirect(#10);
           end;
         end;
+      jtComma:
+        if (State = stObjectValue) and
+           (StackCount <> 0) then
+          exit // missing value, e.g. {a:1,b,c:2} or {a:1,b:,c:2}
+        else
+          inc(P);
       jtEndOfBuffer:
-        break;
+        if (State = stObjectValue) and
+           (StackCount <> 0) then
+          exit // missing value at the end of an implicit Hjson object
+        else
+          break;
     else
-      inc(P); // jtComma/jtAssign/jtEqual are just ignored from input
+      inc(P); // jtAssign/jtEqual are just ignored from input
     end;
   until false;
   if jrfTrailingComma in Fmt then
@@ -3997,15 +4092,17 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
               if c3 > 15 then
                 exit;
               c2 := c2 or c3;
-              if c1 <= UTF16_HISURROGATE_MAX then // inlined Utf16SurrogateToUtf8()
-                c1 := ((c1 - UTF16_SURROGATE_OFFSET) shl 10) or
-                      (c2 xor UTF16_LOSURROGATE_MIN)
-              else
-                c1 := ((c2 - UTF16_SURROGATE_OFFSET) shl 10) or
-                      (c1 xor UTF16_LOSURROGATE_MIN);
-              if (c1 >= UTF16_SURROGATE_MIN) and
-                 (c1 <= UTF16_SURROGATE_MAX) then // in U+10000 to U+10FFFF range
+              if (c2 >= UTF16_HISURROGATE_MIN) and
+                 (c2 <= UTF16_LOSURROGATE_MAX) and
+                 ((c1 <= UTF16_HISURROGATE_MAX) <>
+                  (c2 <= UTF16_HISURROGATE_MAX)) then
               begin
+                if c1 <= UTF16_HISURROGATE_MAX then
+                  c1 := ((c1 - UTF16_SURROGATE_OFFSET) shl 10) or
+                        (c2 xor UTF16_LOSURROGATE_MIN)
+                else
+                  c1 := ((c2 - UTF16_SURROGATE_OFFSET) shl 10) or
+                        (c1 xor UTF16_LOSURROGATE_MIN);
                 PCardinal(D)^ := (c1 shr 18) or (((c1 shr 12) and $3f) shl 8) or
                   (((c1 shr 6) and $3f) shl 16) or ((c1 and $3f) shl 24) or UTF8_10FF;
                 inc(D, 4);
@@ -4013,8 +4110,7 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
                 continue;
               end;
             end;
-            inc(P);
-            D^ := '?'; // unexpected surrogate without its pair or invalid range
+            D^ := '?'; // unpaired surrogate: do not consume the next char
             inc(D);
           end;
         until false;
@@ -5341,8 +5437,13 @@ end;
 
 function JsonNormalizeFromFile(const FileName: TFileName;
   Format: TTextWriterJsonFormat): RawUtf8;
+var
+  json: RawUtf8;
 begin
-  JsonBufferReformat(pointer(RawUtf8FromFile(FileName)), result, Format);
+  json := RawUtf8FromFile(FileName);
+  if (StrLen(pointer(json)) <> length(json)) or
+     not JsonBufferReformat(pointer(json), result, Format) then
+    result := '';
 end;
 
 function JsonBufferReformatToFile(P: PUtf8Char; const Dest: TFileName;
@@ -7186,16 +7287,15 @@ begin
   end
   else
     start := nil;
-  result := parser.Reformat(Json);
-  if start = nil then // no manual ending } of HJson implicit object
-    exit;
-  result := result and
-            (parser.StackCount = 1);
+  result := parser.Reformat(Json) and
+            (parser.StackCount = ord(start <> nil));
   if not result then
   begin
     fHumanReadableLevel := level;
-    exit; // do not close an incomplete or already-closed implicit object
+    exit; // incomplete or already-closed document
   end;
+  if start = nil then
+    exit; // no implicit object to close
   if (jrfTrailingComma in parser.Fmt) and
      not (parser.State in [stObjectNameFirst, stValueFirst]) then
     AddDirect(',');
@@ -11467,14 +11567,10 @@ function JsonNormalizeToObject(var ObjectInstance; const From: RawUtf8;
 var
   json: RawUtf8;
 begin
-  if From = '' then
-    result := false
-  else
-  begin
-    JsonBufferReformat(pointer(From), json, jsonUnquotedPropNameCompact);
+  result := JsonBufferReformat(pointer(From), json, jsonUnquotedPropNameCompact);
+  if result then // don't modify the instance from an invalid input
     JsonToObject(ObjectInstance, pointer(json), result,
       TObjectListItemClass, Options, Interning);
-  end;
 end;
 
 function JsonSettingsToObject(const JsonContent: RawUtf8; Instance: TObject): boolean;

@@ -29,6 +29,9 @@ uses
   mormot.db.sql,
   mormot.db.sql.sqlite3,
   mormot.db.sql.oledb,
+  {$ifdef USEIBX}
+  mormot.db.sql.ibx,
+  {$endif USEIBX}
   mormot.db.nosql.bson,
   mormot.db.raw.sqlite3,
   mormot.db.raw.sqlite3.static,
@@ -66,6 +69,10 @@ type
   protected
     fExternalModel: TOrmModel;
     fPeopleData: TOrmTable;
+    {$ifdef USEIBX}
+    procedure FailIbxRollback(Sender: TSqlDBConnection;
+      Event: TOnSqlDBProcessEvent);
+    {$endif USEIBX}
     /// regular Engine*() from another thread during a BATCH of this thread
     procedure BatchFromOtherThread(Sender: TObject);
     /// test an external DuckDB database via direct REST calls
@@ -89,6 +96,10 @@ type
     procedure NextIDSelectMaxFailure;
     /// SharedTransaction() when the actual Commit fails
     procedure SharedTransactionCommitFailure;
+    /// NewStatementPrepared() cache after a connection lost without Disconnect
+    procedure StatementCacheLostConnection;
+    /// split an external BATCH DELETE and clear the associated references
+    procedure BatchDelete;
     /// initialize needed RESTful client (and server) instances
     // - i.e. a RESTful direct access to an external DB
     procedure ExternalRecords;
@@ -190,6 +201,8 @@ uses
 {$endif OSWINDOWS}
 
 type
+  TSqlDBConnectionHook = class(TSqlDBConnection);
+
   // class hooks to access DMBS property for TTestExternalDatabase.AutoAdaptSQL
   TSqlDBConnectionPropertiesHook = class(TSqlDBConnectionProperties);
   TRestStorageExternalHook = class(TRestStorageExternal);
@@ -202,6 +215,33 @@ type
   end;
 
   TSqlDBSQLite3ConnectionPropertiesNoStatement = class(TSqlDBSQLite3ConnectionProperties)
+  public
+    function NewConnection: TSqlDBConnection; override;
+  end;
+
+  // a connection which can be "lost" without any Disconnect, as e.g. when
+  // TSqlDBZeosConnection is closed by the driver after "server has gone away",
+  // and counting its statements to detect any reuse from the cache
+  TSqlDBSQLite3ConnectionLost = class(TSqlDBSQLite3Connection)
+  protected
+    procedure CacheChanged(Sender: TObject);
+  public
+    Lost: boolean;
+    Created, Destroyed, PublishedRefCount, BoundIDs: integer;
+    procedure WatchCachePublication;
+    function IsConnected: boolean; override;
+    function NewStatement: TSqlDBStatement; override;
+  end;
+
+  TSqlDBSQLite3StatementCounted = class(TSqlDBSQLite3Statement)
+  public
+    Num: integer; // 1,2,3... in creation order
+    procedure BindArray(Param: integer; ParamType: TSqlDBFieldType;
+      const Values: TRawUtf8DynArray; ValuesCount: integer); override;
+    destructor Destroy; override;
+  end;
+
+  TSqlDBSQLite3ConnectionPropertiesLost = class(TSqlDBSQLite3ConnectionProperties)
   public
     function NewConnection: TSqlDBConnection; override;
   end;
@@ -230,7 +270,7 @@ begin
   Done := true;
 end;
 
-function TSqlDBSQLite3ConnectionNoStatement.NewStatement: TSqlDBStatement;
+function TSqlDBSQLite3ConnectionNoStatement.{%H-}NewStatement: TSqlDBStatement;
 begin
   raise ESynLogSilent.Create('NewStatement failed');
 end;
@@ -238,6 +278,66 @@ end;
 function TSqlDBSQLite3ConnectionPropertiesNoStatement.NewConnection: TSqlDBConnection;
 begin
   result := TSqlDBSQLite3ConnectionNoStatement.Create(self);
+end;
+
+procedure TSqlDBSQLite3ConnectionLost.WatchCachePublication;
+begin
+  PublishedRefCount := -1;
+  fCache.OnChange := CacheChanged;
+end;
+
+procedure TSqlDBSQLite3ConnectionLost.CacheChanged(Sender: TObject);
+var
+  cache: TRawUtf8List;
+begin
+  cache := TRawUtf8List(Sender);
+  if cache.Count <> 0 then
+    PublishedRefCount :=
+      TSqlDBStatement(cache.Objects[cache.Count - 1]).RefCount;
+end;
+
+function TSqlDBSQLite3ConnectionLost.IsConnected: boolean;
+begin
+  result := not Lost and
+            inherited IsConnected;
+end;
+
+function TSqlDBSQLite3ConnectionLost.NewStatement: TSqlDBStatement;
+begin
+  Lost := false; // as TSqlDBZeosConnection.NewStatement reconnects
+  inc(Created);
+  result := TSqlDBSQLite3StatementCounted.Create(self);
+  TSqlDBSQLite3StatementCounted(result).Num := Created;
+end;
+
+procedure TSqlDBSQLite3StatementCounted.BindArray(Param: integer;
+  ParamType: TSqlDBFieldType; const Values: TRawUtf8DynArray; ValuesCount: integer);
+var
+  i: integer;
+begin
+  // emulate array binding of a single DELETE parameter on SQLite3
+  inherited BindArray(Param, ParamType, Values, ValuesCount);
+  inc(TSqlDBSQLite3ConnectionLost(Connection).BoundIDs, ValuesCount);
+  for i := 0 to ValuesCount - 1 do
+  begin
+    if i <> 0 then
+    begin
+      ExecutePrepared;
+      Reset;
+    end;
+    Bind(Param, GetInt64(pointer(Values[i])));
+  end;
+end;
+
+destructor TSqlDBSQLite3StatementCounted.Destroy;
+begin
+  inc(TSqlDBSQLite3ConnectionLost(Connection).Destroyed);
+  inherited Destroy;
+end;
+
+function TSqlDBSQLite3ConnectionPropertiesLost.NewConnection: TSqlDBConnection;
+begin
+  result := TSqlDBSQLite3ConnectionLost.Create(self);
 end;
 
 
@@ -882,6 +982,40 @@ var
   i, n: integer;
   ids: array[0..3] of TID;
   res: TIDDynArray;
+  bak: boolean;
+
+  procedure TestReconnect;
+  const
+    SQL = 'select 1 from rdb$database';
+  var
+    conn: TSqlDBZeosConnection;
+    st: ISqlDBStatement;
+    direct: boolean;
+  begin
+    conn := Props.ThreadSafeConnection as TSqlDBZeosConnection;
+    conn.ClearStatementCache;
+    for direct := false to true do
+    begin
+      st := conn.NewStatementPrepared(SQL, true, true);
+      Check(scOnClient in st.Instance.Cache, 'Zeos cached');
+      conn.Database.Close; // driver closes without mORMot Disconnect
+      Check(not conn.Connected, 'Zeos driver closed');
+      if direct then
+        conn.Connect
+      else
+        with conn.NewStatement do
+          Free;
+      Check(conn.Connected, 'Zeos reconnected');
+      Check(not (scOnClient in st.Instance.Cache), 'Zeos stale cache cleared');
+      st := nil; // old statement may no longer be executable
+      st := conn.NewStatementPrepared(SQL, true, true);
+      st.ExecutePrepared;
+      Check(st.Step, 'Zeos fresh statement');
+      CheckEqual(st.ColumnInt(0), 1, 'Zeos fresh value');
+      st := nil;
+    end;
+  end;
+
 begin
   if not FileExists(FIREBIRDEMBEDDEDDLL) then
     exit;
@@ -900,7 +1034,13 @@ begin
         Server := TRestServerDB.Create(Model, SQLITE_MEMORY_DATABASE_NAME);
         try
           Server.CreateMissingTables;
-          Http := TRestHttpServer.Create(HTTP_DEFAULTPORT, Server);
+          bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+          TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+          try
+            Http := TRestHttpServer.Create(HTTP_DEFAULTPORT, Server);
+          finally
+            TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+          end;
           Client := TRestHttpClient.Create('localhost', HTTP_DEFAULTPORT,
             TOrmModel.Create(Model));
           Client.Model.Owner := Client;
@@ -966,6 +1106,7 @@ begin
             Client.Free;
             Http.Free;
           end;
+          TestReconnect; // no more concurrent HTTP requests
         finally
           Server.Free;
         end;
@@ -1331,20 +1472,201 @@ begin
   end;
 end;
 
+{$ifdef USEIBX}
+procedure TTestExternalDatabase.FailIbxRollback(Sender: TSqlDBConnection;
+  Event: TOnSqlDBProcessEvent);
+begin
+  // inherited Rollback has decremented the count before this notification
+  if Event = speRollback then
+    ESqlDBException.RaiseU('forced IBX rollback failure');
+end;
+{$endif USEIBX}
+
 procedure TTestExternalDatabase.SharedTransactionCommitFailure;
+
+  procedure CheckStartTransaction(owner: TSqlDBSQLite3Connection);
+  var
+    other: TSqlDBSQLite3ConnectionProperties;
+    c: TSqlDBSQLite3Connection;
+    db: TSqlDataBase;
+    saved: boolean;
+    rows: Int64;
+
+    procedure CheckRejected(aConn: TSqlDBConnection);
+    var
+      rejected: boolean;
+    begin
+      rejected := false;
+      try
+        aConn.StartTransaction;
+      except
+        on ESqlDBException do
+          rejected := true;
+      end;
+      Check(rejected, 'second BEGIN');
+    end;
+
+  begin
+    db := owner.DB;
+    other := TSqlDBSQLite3ConnectionProperties.Create(db);
+    try
+      c := other.MainConnection as TSqlDBSQLite3Connection;
+      c.Connect;
+      Check(c.DB = db);
+      owner.StartTransaction;
+      db.Execute('INSERT INTO p VALUES (10)');
+      // neither connection may discard the pending insert
+      saved := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        CheckRejected(owner);
+        CheckRejected(c);
+        Check(other.SharedTransaction(2, transBegin) = nil, 'shared BEGIN');
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := saved;
+      end;
+      CheckEqual(owner.TransactionCount, 1);
+      CheckEqual(c.TransactionCount, 0);
+      Check(db.TransactionActive);
+      owner.Commit;
+      Check(not db.TransactionActive);
+      db.Execute('select count(*) from p', rows);
+      CheckEqual(rows, 1, 'first insert committed');
+      // retry the same session and nest via SharedTransaction
+      Check(other.SharedTransaction(2, transBegin) = c, 'retry');
+      Check(other.SharedTransaction(2, transBegin) = c, 'nested');
+      other.ExecuteNoResult('INSERT INTO p VALUES (20)', []);
+      Check(other.SharedTransaction(2, transCommitWithException) = c);
+      CheckEqual(c.TransactionCount, 1);
+      Check(db.TransactionActive);
+      Check(other.SharedTransaction(2, transRollback) = c);
+      CheckEqual(c.TransactionCount, 0);
+      Check(not db.TransactionActive);
+      db.Execute('select count(*) from p', rows);
+      CheckEqual(rows, 1, 'second insert rolled back');
+      // SQLite may roll back on its own, leaving the logical count set
+      owner.StartTransaction;
+      db.Execute('INSERT INTO p VALUES (30)');
+      saved := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        try
+          db.Execute('INSERT OR ROLLBACK INTO p VALUES (10)');
+          Check(false, 'OR ROLLBACK should raise');
+        except
+          on ESqlite3Exception do
+            Check(not db.TransactionActive, 'SQLite automatic rollback');
+        end;
+        CheckEqual(owner.TransactionCount, 1, 'stale logical transaction');
+        CheckRejected(owner);
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := saved;
+      end;
+      CheckEqual(owner.TransactionCount, 1);
+      Check(not db.TransactionActive);
+      owner.Rollback; // finalize the logical transaction
+      CheckEqual(owner.TransactionCount, 0);
+      owner.StartTransaction;
+      db.Execute('INSERT INTO p VALUES (30)');
+      owner.Commit;
+      CheckEqual(owner.TransactionCount, 0);
+      Check(not db.TransactionActive);
+      db.Execute('select count(*) from p', rows);
+      CheckEqual(rows, 2, 'BEGIN after logical rollback');
+    finally
+      other.Free;
+    end;
+  end;
+
 var
   props: TSqlDBSQLite3ConnectionProperties;
   conn: TSqlDBConnection;
   raised: boolean;
 
-  function Count(const table: RawUtf8): integer;
+  function Count(db: TSqlDBConnectionProperties; const table: RawUtf8): integer;
   begin
-    with props.Execute(FormatUtf8('select count(*) from %', [table]), []) do
+    with db.Execute(FormatUtf8('select count(*) from %', [table]), []) do
     begin
       CheckUtf8(Step, table);
       result := ColumnInt(0);
     end;
   end;
+
+  {$ifdef USEIBX}
+  // Requires FBIntf and the embedded Firebird engine.
+  procedure CheckIbxRollback;
+  var
+    db: TSqlDBIbxConnectionProperties;
+    c: TSqlDBIbxConnection;
+    fn: TFileName;
+    saved: boolean;
+  begin
+    fn := TemporaryFileName(GetCurrentDir);
+    db := TSqlDBIbxConnectionProperties.Create('', StringToUtf8(fn), '', '');
+    try
+      db.ExecuteNoResult('create table items(id integer primary key)', []);
+      c := db.MainConnection as TSqlDBIbxConnection;
+      c.StartTransaction;
+      db.ExecuteNoResult('insert into items values (1)', []);
+      c.Commit;
+      c.StartTransaction;
+      db.ExecuteNoResult('insert into items values (2)', []);
+      c.Rollback;
+      CheckEqual(c.TransactionCount, 0);
+      Check(not c.Transaction.InTransaction, 'IBX rollback');
+      c.Disconnect;
+      CheckEqual(Count(db, 'items'), 1, 'IBX after reconnect');
+      // a live transaction must not be committed just because its count is 0
+      Check(c.RollbackOnDisconnect);
+      c.StartTransaction;
+      db.ExecuteNoResult('insert into items values (3)', []);
+      TSqlDBConnectionHook(c).fTransactionCount := 0;
+      c.Disconnect;
+      CheckEqual(Count(db, 'items'), 1, 'IBX disconnect rollback');
+      // simulate a failure in inherited Rollback, including on disconnect
+      c.StartTransaction;
+      db.ExecuteNoResult('insert into items values (4)', []);
+      c.OnProcess := FailIbxRollback;
+      saved := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        try
+          c.Rollback;
+          Check(false, 'IBX rollback should raise');
+        except
+          on ESqlDBException do
+            CheckEqual(c.TransactionCount, 1, 'IBX failed rollback counter');
+        end;
+        Check(c.Transaction.InTransaction);
+        try
+          c.Disconnect;
+          Check(false, 'IBX disconnect should raise');
+        except
+          on ESqlDBException do
+            CheckEqual(c.TransactionCount, 0, 'IBX disconnect counter');
+        end;
+      finally
+        c.OnProcess := nil;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := saved;
+      end;
+      Check(not c.IsConnected, 'IBX detached after failed rollback');
+      CheckEqual(Count(db, 'items'), 1, 'IBX failed rollback not committed');
+      // keep explicitly configured commit-on-disconnect behavior
+      c.RollbackOnDisconnect := false;
+      try
+        c.StartTransaction;
+        db.ExecuteNoResult('insert into items values (5)', []);
+        c.Disconnect;
+        CheckEqual(Count(db, 'items'), 2, 'IBX disconnect commit');
+      finally
+        c.RollbackOnDisconnect := true;
+      end;
+    finally
+      db.Free;
+      DeleteFile(fn);
+    end;
+  end;
+  {$endif USEIBX}
 
 begin
   // a failed COMMIT (here a SQLite3 deferred foreign key) left the connection
@@ -1366,11 +1688,12 @@ begin
       Check(props.SharedTransaction(1, transCommitWithoutException) = nil, 'commit');
       CheckEqual(conn.TransactionCount, 0, 'counter');
       Check(not TSqlDBSQLite3Connection(conn).DB.TransactionActive, 'rolled back');
-      CheckEqual(Count('c'), 0, 'row rolled back');
+      CheckEqual(Count(props, 'c'), 0, 'row rolled back');
       // another transaction counted on the same connection is kept as such
       conn := props.SharedTransaction(1, transBegin);
       Check(conn <> nil, 'begin 2');
-      conn.StartTransaction;
+      // simulate a second counted level without issuing another SQLite3 BEGIN
+      inc(TSqlDBConnectionHook(conn).fTransactionCount);
       props.ExecuteNoResult('INSERT INTO p VALUES (1)', []);
       props.ExecuteNoResult('INSERT INTO c VALUES (999)', []);
       Check(props.SharedTransaction(1, transCommitWithoutException) = nil, 'commit 2');
@@ -1378,7 +1701,7 @@ begin
       Check(TSqlDBSQLite3Connection(conn).DB.TransactionActive, 'left to its owner');
       conn.Rollback;
       CheckEqual(conn.TransactionCount, 0, 'counter 2');
-      CheckEqual(Count('p'), 0, 'owner rolled back');
+      CheckEqual(Count(props, 'p'), 0, 'owner rolled back');
       // with exception: same cleaning, and the error is propagated
       conn := props.SharedTransaction(1, transBegin);
       props.ExecuteNoResult('INSERT INTO c VALUES (999)', []);
@@ -1398,9 +1721,79 @@ begin
     Check(props.SharedTransaction(1, transBegin) <> nil, 'begin again');
     Check(props.SharedTransaction(1, transRollback) <> nil, 'rollback');
     CheckEqual(conn.TransactionCount, 0, 'counter 4');
+    CheckStartTransaction(TSqlDBSQLite3Connection(conn));
   finally
     props.Free;
     DeleteFile('sharedtx.db3');
+  end;
+  {$ifdef USEIBX}
+  CheckIbxRollback;
+  {$endif USEIBX}
+end;
+
+procedure TTestExternalDatabase.StatementCacheLostConnection;
+var
+  props: TSqlDBSQLite3ConnectionProperties;
+  conn: TSqlDBSQLite3ConnectionLost;
+  held: ISqlDBStatement;
+  reconnect: boolean;
+
+  function Run(const sql: RawUtf8; value: integer): integer; // returns Num
+  var
+    st: ISqlDBStatement;
+  begin
+    st := conn.NewStatementPrepared(sql, true, true);
+    st.Bind(1, value);
+    st.ExecutePrepared;
+    Check(st.Step, 'step');
+    CheckEqual(st.ColumnInt(0), value, sql);
+    result := TSqlDBSQLite3StatementCounted(st.Instance).Num;
+  end;
+
+begin
+  // when the connection was lost without any Disconnect (e.g. Zeos closes
+  // it on "server has gone away"), the cached statements were reused once
+  // NewStatement reconnected this instance: with Zeos, their parameters
+  // positions were cleared, so "select ?" was executed as "5select ?"
+  props := TSqlDBSQLite3ConnectionPropertiesLost.Create(
+    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+  try
+    for reconnect := false to true do
+    begin
+      props.ReconnectAfterConnectionError := reconnect;
+      conn := props.NewConnection as TSqlDBSQLite3ConnectionLost;
+      try
+        conn.Connect;
+        CheckEqual(Run('select ?', 1), 1, 'prepared');
+        CheckEqual(Run('select ?', 2), 1, 'cached');
+        conn.Lost := true;
+        CheckEqual(Run('select ?', 3), 2, 'not reused after lost');
+        CheckEqual(conn.Destroyed, 1, 'lost statement released');
+        CheckEqual(Run('select ?', 4), 2, 'new statement cached');
+        // a statement still in use when the connection is lost
+        held := conn.NewStatementPrepared('select ?+1', true, true);
+        CheckEqual(conn.Created, 3, 'held');
+        conn.Lost := true;
+        CheckEqual(Run('select ?', 5), 4, 'not reused after lost 2');
+        CheckEqual(conn.Destroyed, 2, 'held not released');
+        held.Bind(1, 10);
+        held.ExecutePrepared;
+        Check(held.Step, 'held step');
+        CheckEqual(held.ColumnInt(0), 11, 'held value');
+        held := nil;
+        CheckEqual(conn.Destroyed, 3, 'held released by its owner');
+        // AddObject() notifies before the cache acquires its own reference:
+        // the caller must already hold one to prevent concurrent reuse/free.
+        conn.WatchCachePublication;
+        CheckEqual(Run('select ?*1', 6), 5, 'published');
+        Check(conn.PublishedRefCount > 0, 'caller reference before publication');
+      finally
+        held := nil;
+        conn.Free;
+      end;
+    end;
+  finally
+    props.Free;
   end;
 end;
 
@@ -1459,6 +1852,64 @@ begin
     end;
   finally
     model.Free;
+  end;
+end;
+
+procedure TTestExternalDatabase.BatchDelete;
+var
+  props: TSqlDBConnectionProperties;
+  model: TOrmModel;
+  server: TRestServerDB;
+  link: TOrmTestJoin;
+  batch: TRestBatch;
+  res: TIDDynArray;
+  i: integer;
+begin
+  props := TSqlDBSQLite3ConnectionPropertiesLost.Create(
+    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+  model := TOrmModel.Create([TOrmPeopleExt, TOrmTestJoin]);
+  try
+    TSqlDBConnectionPropertiesHook(props).fBatchSendingAbilities := [cDelete];
+    props.BatchMaxSentAtOnce := 3;
+    OrmMapExternal(model, TOrmPeopleExt, props, 'BatchPeople');
+    server := TRestServerDB.Create(model, SQLITE_MEMORY_DATABASE_NAME);
+    try
+      server.Server.CreateMissingTables;
+      link := TOrmTestJoin.Create;
+      try
+        for i := 1 to 6 do
+        begin
+          props.ExecuteNoResult('insert into BatchPeople (ID) values (?)', [i]);
+          link.IDValue := 0;
+          link.People := TOrmPeopleExt(i);
+          CheckEqual(server.Orm.Add(link, true), i);
+        end;
+        batch := TRestBatch.Create(server.Orm, TOrmPeopleExt, 1000);
+        try
+          for i := 1 to 5 do
+            CheckEqual(batch.Delete(i), i - 1);
+          CheckEqual(server.Orm.BatchSend(batch, res), HTTP_SUCCESS);
+        finally
+          batch.Free;
+        end;
+        CheckEqual(TSqlDBSQLite3ConnectionLost(props.MainConnection).BoundIDs, 5);
+        CheckEqual(server.Orm.TableRowCount(TOrmPeopleExt), 1);
+        for i := 1 to 5 do
+        begin
+          Check(server.Orm.Retrieve(i, link));
+          CheckEqual(link.People.ID, 0);
+        end;
+        Check(server.Orm.Retrieve(6, link));
+        CheckEqual(link.People.ID, 6);
+      finally
+        link.Free;
+      end;
+    finally
+      server.Free;
+    end;
+  finally
+    model.Free;
+    props.Free;
   end;
 end;
 

@@ -1714,11 +1714,11 @@ type
     procedure AppendTo(var Dvo: TDocVariantData; Options: TLdapResultOptions;
       const ObjectAttributeField: RawUtf8; Dom: PSid = nil);
     /// export all results as a TDocVariant object variant
-    function GetVariant(Options: TLdapResultOptions = [];
+    function GetVariant(const Options: TLdapResultOptions = [];
       const ObjectAttributeField: RawUtf8 = '*'): variant;
     /// export all results as a JSON object
     // - use a transient TDocVariant for the conversion
-    function GetJson(Options: TLdapResultOptions = [];
+    function GetJson(const Options: TLdapResultOptions = [];
       const ObjectAttributeField: RawUtf8 = '*';
       Format: TTextWriterJsonFormat = jsonCompact): RawUtf8;
     /// export all results as LDIF text, as specified by RFC 2849
@@ -2803,6 +2803,7 @@ type
   TBasicAuthServerKerberos = class(TBasicAuthServerExternal)
   protected
     fKerberosSpn: RawUtf8;
+    fKerberosOnly: boolean;
     {$ifdef OSWINDOWS}
     fGroupSid: RawSidDynArray;
     {$endif OSWINDOWS}
@@ -2848,9 +2849,14 @@ type
   TBasicAuthServerLdap = class(TBasicAuthServerExternal)
   protected
     fLdapSettings: TLdapClientSettings;
+    fCACertificatesFile: RawUtf8;
+    fVerifyServer: boolean;
     function ExternalServerAsk(const aUser: RawUtf8;
       const aPassword: SpiUtf8): boolean; override;
   public
+    /// require a verified LDAPS or LDAP StartTLS connection on every bind
+    constructor CreateVerified(const aRealm, aLdapUri: RawUtf8;
+      const aCAFile: TFileName; aTimeoutMs, aCacheTimeoutSec: integer);
     /// initialize the BASIC access authentication engine via a LDAP client
     // - will try to connect to aLdapUri or the default LDAP server if none set
     // - if aRealm is not set, will use the Kerberos realm (e.g. 'ad.mycorp.com')
@@ -5739,7 +5745,7 @@ begin
   end;
 end;
 
-function TLdapResultList.GetVariant(Options: TLdapResultOptions;
+function TLdapResultList.GetVariant(const Options: TLdapResultOptions;
   const ObjectAttributeField: RawUtf8): variant;
 begin
   VarClear(result);
@@ -5747,12 +5753,13 @@ begin
   AppendTo(TDocVariantData(result), Options, ObjectAttributeField);
 end;
 
-function TLdapResultList.GetJson(Options: TLdapResultOptions;
+function TLdapResultList.GetJson(const Options: TLdapResultOptions;
   const ObjectAttributeField: RawUtf8; Format: TTextWriterJsonFormat): RawUtf8;
 var
-  v: variant;
+  v: TDocVariantData; // explicit inlined GetVariant() to circumvent Delphi 2010 bug
 begin
-  v := GetVariant(Options, ObjectAttributeField);
+  v.Init(mFast, dvObject);
+  AppendTo(v, Options, ObjectAttributeField);
   DocVariantType.ToJson(@v, result, '', '', Format);
 end;
 
@@ -8614,6 +8621,7 @@ begin
   else if r = '' then
     r := mormot.core.unicode.LowerCase(SplitRight(fKerberosSpn, '@'));
   inherited Create(r, daSHA3_256);
+  fUsers.TimeOutSeconds := aCacheTimeoutSec;
   if not InitializeDomainAuth then
     ELdap.RaiseUtf8('%.Create: no SSPI/GSSAPI available', [self]);
 end;
@@ -8634,6 +8642,21 @@ begin
   InvalidateSecContext(client);
   try
     try
+      if fKerberosOnly and 
+         (aFullUserName = nil) then
+      begin
+        {$ifdef OSWINDOWS}
+        // an explicit Kerberos initiator obtains a service ticket using
+        // these credentials: no local acceptor or NTLM fallback is needed
+        ClientSspiAuthWithPassword(client, '', aUser, aPassword,
+          fKerberosSpn, dataout, {KerberosOnly=}true);
+        result := dataout <> '';
+        {$else}
+        result := ClientSspiAuthWithPassword(client, 'onlypass', aUser,
+          aPassword, fKerberosSpn, dataout, GSS_C_MECH_KRB5);
+        {$endif OSWINDOWS}
+        exit;
+      end;
       {$ifdef OSPOSIX} // this 'onlypass' single pass trick is GSSAPI only
       if aFullUserName = nil then
         // simple aUser/aPassword credential check needs no server side
@@ -8733,6 +8756,35 @@ begin
   Create(aRealm, TLdapClientSettings.Create(aLdapUri), aCacheTimeoutSec);
 end;
 
+constructor TBasicAuthServerLdap.CreateVerified(const aRealm, aLdapUri: RawUtf8;
+  const aCAFile: TFileName; aTimeoutMs, aCacheTimeoutSec: integer);
+var
+  uri: RawUtf8;
+  target: TUri;
+begin
+  inherited Create(aRealm, daSHA3_256);
+  uri := aLdapUri;
+  if IdemPChar(pointer(uri), 'LDAP+TLS://') then
+    uri := 'ldap://' + copy(uri, length(LDAP_STARTTLS_SCHEME) + 1, MaxInt)
+  else if not IdemPChar(pointer(uri), 'LDAPS://') then
+    EDigest.RaiseU('basic-ldap requires ldaps:// or ldap+tls://');
+  if not target.From(uri) or
+     (target.Server = '') or
+     (target.User <> '') or
+     (target.Password <> '') then
+    EDigest.RaiseU('Invalid basic-ldap LDAP URI');
+  if (aCAFile <> '') and
+     not FileExists(aCAFile) then
+    EDigest.RaiseU('Invalid basic-ldap CA certificates file');
+  // validate the server during the user bind: no anonymous bind or
+  // domain controller discovery is needed to load the configuration
+  fLdapSettings := TLdapClientSettings.Create(aLdapUri);
+  fLdapSettings.TimeOut := aTimeoutMs;
+  fVerifyServer := true;
+  fCACertificatesFile := StringToUtf8(aCAFile);
+  fUsers.TimeOutSeconds := aCacheTimeoutSec;
+end;
+
 destructor TBasicAuthServerLdap.Destroy;
 begin
   inherited Destroy;
@@ -8755,6 +8807,11 @@ begin
   // try to use those credentials to bind to the LDAP server
   client := TLdapClient.Create(fLdapSettings);
   try
+    if fVerifyServer then
+    begin
+      client.TlsContext^.IgnoreCertificateErrors := false;
+      client.TlsContext^.CACertificatesFile := fCACertificatesFile;
+    end;
     client.Settings.UserName := u;
     client.Settings.Password := aPassword;
     result := client.Bind;
@@ -8764,8 +8821,98 @@ begin
 end;
 
 
+{ HTTP Basic providers registered when this unit is linked }
+
+type
+  THttpAuthDirectorySettings = class(THttpAuthRealmSettings)
+  protected
+    fCacheTimeoutSec: integer;
+    procedure CheckSettings;
+  public
+    constructor Create; override;
+  published
+    property CacheTimeoutSec: integer
+      read fCacheTimeoutSec write fCacheTimeoutSec;
+  end;
+
+  THttpAuthLdapSettings = class(THttpAuthDirectorySettings)
+  protected
+    fLdapUri: RawUtf8;
+    fCACertificatesFile: TFileName;
+    fTimeoutMs: integer;
+  public
+    constructor Create; override;
+    function NewServer: IHttpAuthServer; override;
+  published
+    property LdapUri: RawUtf8
+      read fLdapUri write fLdapUri;
+    property CACertificatesFile: TFileName
+      read fCACertificatesFile write fCACertificatesFile;
+    property TimeoutMs: integer
+      read fTimeoutMs write fTimeoutMs;
+  end;
+
+  THttpAuthBasicKerberosSettings = class(THttpAuthDirectorySettings)
+  protected
+    fServicePrincipal: RawUtf8;
+  public
+    function NewServer: IHttpAuthServer; override;
+  published
+    property ServicePrincipal: RawUtf8
+      read fServicePrincipal write fServicePrincipal;
+  end;
+
+constructor THttpAuthDirectorySettings.Create;
+begin
+  inherited Create;
+  fCacheTimeoutSec := 5 * 60;
+end;
+
+procedure THttpAuthDirectorySettings.CheckSettings;
+begin
+  CheckRealm;
+  if fCacheTimeoutSec <= 0 then
+    EDigest.RaiseU('Authentication cache-timeout-sec must be positive');
+end;
+
+constructor THttpAuthLdapSettings.Create;
+begin
+  inherited Create;
+  fTimeoutMs := 5000;
+end;
+
+function THttpAuthLdapSettings.NewServer: IHttpAuthServer;
+begin
+  CheckSettings;
+  if fTimeoutMs <= 0 then
+    EDigest.RaiseU('basic-ldap timeout-ms must be positive');
+  result := TBasicAuthServerLdap.CreateVerified(fRealm, fLdapUri,
+    fCACertificatesFile, fTimeoutMs, fCacheTimeoutSec);
+end;
+
+function THttpAuthBasicKerberosSettings.NewServer: IHttpAuthServer;
+var
+  serviceEnd, realmStart: PtrInt;
+  auth: TBasicAuthServerKerberos;
+begin
+  CheckSettings;
+  serviceEnd := PosExChar('/', fServicePrincipal);
+  realmStart := PosExChar('@', fServicePrincipal);
+  if (serviceEnd <= 1) or
+     (realmStart <= serviceEnd + 1) or
+     (realmStart = length(fServicePrincipal)) then
+    EDigest.RaiseU('basic-kerberos requires a service-principal of the form service/host@REALM');
+  auth := TBasicAuthServerKerberos.Create(fServicePrincipal, fRealm, fCacheTimeoutSec);
+  auth.fKerberosOnly := true;
+  result := auth;
+end;
+
+
 initialization
   InitializeUnit;
+  // register authentication providers for mormot.net.proxy
+  THttpAuthLdapSettings.Register('basic-ldap', 'Basic');
+  THttpAuthBasicKerberosSettings.Register('basic-kerberos', 'Basic');
 
 end.
 
