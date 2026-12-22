@@ -213,8 +213,17 @@ type
     /// test the TDynArrayHashed object and methods (dictionary features)
     // - this test will create an array of 200,000 items to test speed
     procedure TDynArrayHashedSlow(Context: TObject);
+    /// exercise stable bulk compaction and both hash maintenance algorithms
+    procedure DoTDynArrayDeleteSeveral;
+    /// exercise dictionary bulk removal with and without timeouts
+    procedure DoTSynDictionaryDeleteSeveral;
+    /// exercise dictionary expiration and callback fallback
+    procedure DoTSynDictionaryDeleteDeprecated;
+    /// keep duplicate keys loaded from JSON or binary, even after expiration
+    procedure DoTSynDictionaryLoadDuplicates;
     /// test the TSynDictionary class
     procedure TSynDictionarySlow(Context: TObject);
+    function BulkCanDelete(const aKey, aValue; aIndex: integer): boolean;
     /// test UTF-8 and Win-Ansi conversion (from or to, through RawUnicode)
     procedure Utf8Slow(Context: TObject);
     /// test the TSynTimeZone class and its cross-platform local time process
@@ -229,6 +238,7 @@ type
     procedure DoRunRedirect(Dummy: TObject);
     /// test TExternalProcess class
     procedure CheckStdinContent;
+    procedure CheckExternalProcessCallbacks;
     procedure DoTExternalProcess(Sender: TObject);
   published
     /// test RecordCopy(), TRttiMap and TRttiFilter
@@ -1154,6 +1164,7 @@ const
       for k := 0 to 1 do
       begin
         DeleteFile(fn);
+        fn := TemporaryFileName(WorkDir, 'test-settings', 'ini');
         if k = 1 then
           Check(FileFromString('', fn));
         a.SettingsOptions := [];
@@ -1675,6 +1686,7 @@ var
 const
   CITIES_MAX = 200000;
 begin
+  DoTDynArrayDeleteSeveral;
   // default Init() will hash and compare binary content before string, i.e. firmID
   AmountDA.Init(TypeInfo(TAmountDynArray), AmountCollection);
   Check(AmountDA.Info.Parser = ptDynArray);
@@ -1689,6 +1701,11 @@ begin
   AmountDA.ForceReHash;
   for i := 1 to length(AmountCollection) do
     Check(AmountDA.FindHashed(i) = i - 1);
+  i := 100;
+  Check(AmountDA.FindHashedAndDelete(i) = 99);
+  Check(AmountDA.FindHashed(i) < 0);
+  i := 99;
+  Check(AmountDA.FindHashed(i) = 98);
   // default Init() will hash and compare the WHOLE binary content, i.e. 8 bytes
   AmountIDA1.Init(TypeInfo(TAmountIDynArray), AmountICollection);
   Check(AmountIDA1.Info.Parser = ptDynArray);
@@ -1784,7 +1801,7 @@ begin
   // add CITIES_MAX items
   for i := 1 to 2000 do
   begin
-    City.Name := IntToString(i);
+    City.Name := mormot.core.text.IntToString(i);
     City.Latitude := i * 3.14;
     City.Longitude := i * 6.13;
     CheckEqual(ACities.FindHashedAndUpdate(City, true), i + 2, 'multiple ReHash');
@@ -1793,7 +1810,7 @@ begin
   ACities.Capacity := CITIES_MAX + 30; // will trigger HASH_PO2
   for i := 2001 to CITIES_MAX do
   begin
-    City.Name := IntToString(i);
+    City.Name := mormot.core.text.IntToString(i);
     City.Latitude := i * 3.14;
     City.Longitude := i * 6.13;
     if i = 8703 then
@@ -1803,12 +1820,12 @@ begin
   end;
   for i := 1 to CITIES_MAX do
   begin
-    N := IntToString(i);
+    N := mormot.core.text.IntToString(i);
     Check(ACities.FindHashed(N) = i + 2);
   end;
   for i := 1 to CITIES_MAX do
   begin
-    N := IntToString(i);
+    N := mormot.core.text.IntToString(i);
     j := ACities.FindHashed(N);
     Check(j >= 0);
     if i and 127 = 0 then
@@ -1820,7 +1837,7 @@ begin
   end;
   for i := 1 to CITIES_MAX do
   begin
-    N := IntToString(i);
+    N := mormot.core.text.IntToString(i);
     j := ACities.FindHashed(N);
     if i and 127 = 0 then
       Check(j < 0, 'deteled')
@@ -1831,6 +1848,13 @@ begin
       CheckSame(Cities[j].Longitude, i * 6.13);
     end;
   end;
+  // delete the last item without shifting any remaining hash indexes
+  N := mormot.core.text.IntToString(integer(CITIES_MAX));
+  j := ACities.Count - 1;
+  Check(ACities.FindHashedAndDelete(N) = j);
+  Check(ACities.FindHashed(N) < 0);
+  N := mormot.core.text.IntToString(integer(CITIES_MAX - 1));
+  Check(ACities.FindHashed(N) = j - 1);
 end;
 
 type
@@ -2165,6 +2189,562 @@ begin
     PChar(pointer(TFV(A).Detailed)), PChar(pointer(TFV(B).Detailed)));
 end;
 
+type
+  TBulkDeleteObject = class
+    ID: integer;
+    Destroyed: PInteger;
+    destructor Destroy; override;
+  end;
+  TBulkDeleteObjArray = array of TBulkDeleteObject;
+
+destructor TBulkDeleteObject.Destroy;
+begin
+  inc(Destroyed^);
+  inherited Destroy;
+end;
+
+function BulkCollisionHash(const Item; Hasher: THasher): cardinal;
+begin
+  result := $ffffffff; // last bucket for PO2/Lemire, same bucket on all targets
+end;
+
+function BulkDeleteTwo(const Item, Target): integer;
+begin
+  result := ord((integer(Item) <> integer(Target)) and
+                (integer(Item) <> integer(Target) + 2));
+end;
+
+procedure TTestCoreBase.DoTDynArrayDeleteSeveral;
+var
+  a, shared: TRawUtf8DynArray;
+  integers: TIntegerDynArray;
+  h: TDynArrayHashed;
+  target: integer;
+  match: RawUtf8;
+  records: TAmountDynArray;
+  objects: TBulkDeleteObjArray;
+  d: TDynArray;
+  ndx: TIntegerDynArray;
+  i, destroyed, count: integer;
+  o: TBulkDeleteObject;
+
+  procedure TestHashed(n, shape: integer; rehash: boolean);
+  var
+    values, indexes: TIntegerDynArray;
+    h: TDynArrayHashed;
+    count, i, j, k: integer;
+  begin
+    if n = 32 then
+      h.Init(TypeInfo(TIntegerDynArray), values, BulkCollisionHash,
+        nil, nil, @count)
+    else
+      h.InitSpecific(TypeInfo(TIntegerDynArray), values, ptInteger, @count);
+    h.Capacity := n;
+    h.Count := n;
+    for i := 0 to n - 1 do
+      values[i] := i;
+    h.ForceReHash;
+    SetLength(indexes, 4);
+    case shape of
+      0: // scattered
+        begin
+          indexes[0] := 0;
+          indexes[1] := 3;
+          indexes[2] := n div 2;
+          indexes[3] := n - 1;
+        end;
+      1: // contiguous middle
+        for i := 0 to 3 do
+          indexes[i] := n div 2 + i;
+      2: // contiguous tail
+        for i := 0 to 3 do
+          indexes[i] := n - 4 + i;
+    end;
+    h.DynArray^.Sorted := true;
+    CheckEqual(h.DeleteSeveral(nil, 0, rehash), 0);
+    CheckEqual(h.DeleteSeveral(pointer(indexes), 4, rehash), 4);
+    CheckEqual(count, n - 4);
+    Check(h.DynArray^.Sorted);
+    j := 0;
+    k := 0;
+    for i := 0 to n - 1 do
+      if (k < 4) and
+         (i = indexes[k]) then
+      begin
+        CheckEqual(h.FindHashed(i), -1);
+        inc(k);
+      end
+      else
+      begin
+        CheckEqual(values[j], i);
+        CheckEqual(h.FindHashed(i), j);
+        inc(j);
+      end;
+    // clear via the bulk API, then verify the hash is usable again
+    SetLength(indexes, count);
+    for i := 0 to count - 1 do
+      indexes[i] := i;
+    CheckEqual(h.DeleteSeveral(pointer(indexes), length(indexes), rehash),
+      n - 4);
+    CheckEqual(count, 0);
+    i := n + 1;
+    CheckEqual(h.FindHashed(i), -1);
+    CheckEqual(h.FindHashedAndUpdate(i, true), 0);
+    CheckEqual(h.FindHashed(i), 0);
+  end;
+
+begin
+  // exercise both 16-bit (where available) and 32-bit hash tables
+  for i := 0 to 2 do
+  begin
+    TestHashed(10000, i, false);
+    TestHashed(10000, i, true);
+    TestHashed(100000, i, false);
+    TestHashed(100000, i, true);
+  end;
+  TestHashed(32, 0, false); // deliberate collisions, including wraparound
+  // select the LAST matching items, with no mutation during the scan
+  SetLength(a, 5);
+  a[0] := 'x';
+  a[1] := 'a';
+  a[2] := 'x';
+  a[3] := 'b';
+  a[4] := 'x';
+  shared := a;
+  d.Init(TypeInfo(TRawUtf8DynArray), a);
+  d.Compare := SortDynArrayAnsiString;
+  match := 'x';
+  CheckEqual(d.FindAndDeleteAll(match, nil, 0), 0);
+  CheckEqual(d.FindAndDeleteAll(match, nil, -1), 0);
+  CheckEqual(d.FindAndDeleteAll(match, nil, 2), 2);
+  CheckEqual(length(a), 3);
+  CheckEqual(a[0], 'x');
+  CheckEqual(a[1], 'a');
+  CheckEqual(a[2], 'b');
+  CheckEqual(length(shared), 5);
+  CheckEqual(shared[2], 'x');
+  CheckEqual(shared[4], 'x');
+  CheckEqual(d.FindAndDeleteAll(match, nil), 1);
+  CheckEqual(d.FindAndDeleteAll(match, nil, MaxInt), 0);
+  CheckEqual(a[0], 'a');
+  CheckEqual(a[1], 'b');
+  // known unique keys, sparse scattered deletion without a full rehash
+  h.InitSpecific(TypeInfo(TIntegerDynArray), integers, ptInteger);
+  h.Count := 40;
+  for i := 0 to 39 do
+    integers[i] := i;
+  h.ForceReHash;
+  target := 5;
+  CheckEqual(h.FindAndDeleteAll(target, BulkDeleteTwo, MaxInt, true), 2);
+  CheckEqual(h.Count, 38);
+  CheckEqual(h.FindHashed(target), -1);
+  target := 7;
+  CheckEqual(h.FindHashed(target), -1);
+  target := 8;
+  CheckEqual(h.FindHashed(target), 6);
+  SetLength(ndx, 3);
+  ndx[0] := 0;
+  ndx[1] := 2;
+  ndx[2] := 5;
+  SetLength(a, 6);
+  for i := 0 to 5 do
+    a[i] := Int32ToUtf8(i);
+  shared := a;
+  d.Init(TypeInfo(TRawUtf8DynArray), a);
+  CheckEqual(d.DeleteSeveral(pointer(ndx), 3), 3);
+  CheckEqual(length(a), 3);
+  CheckEqual(a[0], '1');
+  CheckEqual(a[1], '3');
+  CheckEqual(a[2], '4');
+  CheckEqual(length(shared), 6);
+  for i := 0 to 5 do
+    CheckEqual(shared[i], Int32ToUtf8(i));
+  // managed record fields and an external count/capacity
+  d.Init(TypeInfo(TAmountDynArray), records, @count);
+  d.Capacity := 12;
+  d.Count := 6;
+  for i := 0 to 5 do
+  begin
+    records[i].firmID := i;
+    records[i].amount := Int32ToUtf8(i);
+  end;
+  CheckEqual(d.DeleteSeveral(pointer(ndx), 3), 3);
+  CheckEqual(count, 3);
+  for i := 0 to count - 1 do
+    CheckEqual(records[i].amount, Int32ToUtf8(records[i].firmID));
+  CheckEqual(records[0].firmID, 1);
+  CheckEqual(records[1].firmID, 3);
+  CheckEqual(records[2].firmID, 4);
+  // owned objects are destroyed exactly once
+  {$ifndef HASDYNARRAYTYPE}
+  Rtti.RegisterObjArray(TypeInfo(TBulkDeleteObjArray), TBulkDeleteObject);
+  {$endif HASDYNARRAYTYPE}
+  destroyed := 0;
+  d.Init(TypeInfo(TBulkDeleteObjArray), objects);
+  try
+    d.Count := 6;
+    for i := 0 to 5 do
+    begin
+      o := TBulkDeleteObject.Create;
+      o.ID := i;
+      o.Destroyed := @destroyed;
+      objects[i] := o;
+    end;
+    CheckEqual(d.DeleteSeveral(pointer(ndx), 3), 3);
+    CheckEqual(destroyed, 3);
+    CheckEqual(objects[0].ID, 1);
+    CheckEqual(objects[1].ID, 3);
+    CheckEqual(objects[2].ID, 4);
+    // NoFinalize permits explicitly transferring ownership
+    o := objects[0];
+    d.NoFinalize := true;
+    try
+      CheckEqual(d.DeleteSeveral(pointer(ndx), 1), 1);
+      CheckEqual(destroyed, 3);
+      o.Free;
+    finally
+      d.NoFinalize := false;
+    end;
+  finally
+    d.Clear;
+  end;
+  CheckEqual(destroyed, 6);
+end;
+
+function TTestCoreBase.BulkCanDelete(const aKey, aValue;
+  aIndex: integer): boolean;
+var
+  key: integer;
+begin
+  key := PInteger(@aKey)^;
+  CheckEqual(key, aIndex); // descending callback order leaves these indexes intact
+  CheckEqual(PRawUtf8(@aValue)^, Int32ToUtf8(key));
+  result := key and 1 = 0;
+end;
+
+procedure TTestCoreBase.DoTSynDictionaryDeleteDeprecated;
+const
+  N = 1000;
+  TIX = 100;
+var
+  dict: TSynDictionary;
+  timeouts: TCardinalDynArray;
+  i, j, expected, mode, step: integer;
+  value: RawUtf8;
+  callback: boolean;
+begin
+  for mode := 0 to 2 do
+  begin
+    callback := mode = 2;
+    if mode = 1 then
+      step := 20 // sparse scattered expiration: use index mapping
+    else
+      step := 3; // dense expiration: rehash, or callback fallback
+    dict := TSynDictionary.Create(TypeInfo(TIntegerDynArray),
+      TypeInfo(TRawUtf8DynArray), false, 60);
+    try
+      dict.Capacity := N + 100;
+      for i := 0 to N - 1 do
+      begin
+        value := Int32ToUtf8(i);
+        CheckEqual(dict.Add(i, value), i);
+      end;
+      if mode = 1 then // a successful unique load must allow mapping too
+        Check(dict.LoadFromBinary(dict.SaveToBinary));
+      // deterministic timestamps; no Sleep(), no wall-clock dependency
+      timeouts := dict.TimeOut;
+      for i := 0 to N - 1 do
+        timeouts[i] := TIX + 1;
+      timeouts := nil;
+      CheckEqual(dict.DeleteDeprecated(Int64(TIX - 1) * 1000), 0);
+      timeouts := dict.TimeOut;
+      expected := 0;
+      for i := 0 to N - 1 do
+        if i mod step = 0 then
+        begin
+          timeouts[i] := TIX - 1;
+          if not callback or
+             (i and 1 = 0) then
+            inc(expected);
+        end
+        else if i mod step = 1 then
+          timeouts[i] := TIX // equal is not expired
+        else
+          timeouts[i] := 0; // zero is never expired
+      timeouts := nil;
+      if callback then
+        dict.OnCanDeleteDeprecated := BulkCanDelete;
+      CheckEqual(dict.DeleteDeprecated(Int64(TIX) * 1000), expected);
+      CheckEqual(dict.Count, N - expected);
+      j := 0;
+      for i := 0 to N - 1 do
+        if (i mod step = 0) and
+           (not callback or
+            (i and 1 = 0)) then
+          CheckEqual(dict.Find(i), -1)
+        else
+        begin
+          CheckEqual(dict.Find(i), j);
+          Check(dict.FindAndCopy(i, value, false));
+          CheckEqual(value, Int32ToUtf8(i));
+          case i mod step of
+            0: CheckEqual(dict.TimeOut[j], TIX - 1);
+            1: CheckEqual(dict.TimeOut[j], TIX);
+          else
+            CheckEqual(dict.TimeOut[j], 0);
+          end;
+          inc(j);
+        end;
+      // same tick is throttled, even if an entry has meanwhile expired
+      timeouts := dict.TimeOut;
+      for i := 0 to j - 1 do
+        timeouts[i] := TIX - 1;
+      timeouts := nil;
+      dict.OnCanDeleteDeprecated := nil;
+      CheckEqual(dict.DeleteDeprecated(Int64(TIX) * 1000), 0);
+      CheckEqual(dict.DeleteDeprecated(Int64(TIX + 1) * 1000), j);
+      CheckEqual(dict.Count, 0);
+      Check(length(dict.TimeOut) = 0);
+      i := N;
+      value := 'after';
+      CheckEqual(dict.Add(i, value), 0);
+      Check(dict.FindAndCopy(i, value, false));
+      CheckEqual(value, 'after');
+    finally
+      dict.Free;
+    end;
+  end;
+end;
+
+procedure TTestCoreBase.DoTSynDictionaryDeleteSeveral;
+const
+  N = 1000;
+  TIX = 100;
+var
+  dict: TSynDictionary;
+  requested: TIntegerDynArray;
+  timeouts: TCardinalDynArray;
+  timed: boolean;
+  i, j: integer;
+  value: RawUtf8;
+begin
+  for timed := false to true do
+  begin
+    dict := TSynDictionary.Create(TypeInfo(TIntegerDynArray),
+      TypeInfo(TRawUtf8DynArray), false, 60 * ord(timed));
+    try
+      if timed then
+        dict.ThreadUse := uRWLock
+      else
+        dict.ThreadUse := uNoLock;
+      dict.Capacity := N + 100;
+      for i := 0 to N - 1 do
+      begin
+        value := Int32ToUtf8(i);
+        CheckEqual(dict.Add(i, value), i);
+      end;
+      if timed then
+      begin
+        timeouts := dict.TimeOut;
+        for i := 0 to N - 1 do
+          timeouts[i] := TIX + i;
+        timeouts := nil;
+      end;
+      CheckEqual(dict.DeleteSeveral(nil, 0), 0);
+      CheckEqual(dict.DeleteSeveral(nil, 1), 0);
+      SetLength(requested, 5);
+      requested[0] := N - 1;
+      requested[1] := 0;
+      requested[2] := N - 1; // repeated key
+      requested[3] := 7; // odd key; explicit deletion ignores callback
+      requested[4] := -1; // missing key
+      dict.OnCanDeleteDeprecated := BulkCanDelete;
+      CheckEqual(dict.DeleteSeveral(pointer(requested), length(requested)), 3);
+      dict.OnCanDeleteDeprecated := nil;
+      CheckEqual(dict.Count, N - 3);
+      CheckEqual(dict.DeleteSeveral(pointer(requested), length(requested)), 0);
+      // dense contiguous deletion triggers one full rehash
+      SetLength(requested, 490);
+      for i := 0 to high(requested) do
+        requested[i] := 10 + i;
+      CheckEqual(dict.DeleteSeveral(pointer(requested), length(requested)), 490);
+      CheckEqual(dict.Count, N - 493);
+      j := 0;
+      for i := 0 to N - 1 do
+        if (i = 0) or (i = 7) or (i = N - 1) or
+           ((i >= 10) and (i < 500)) then
+          CheckEqual(dict.Find(i), -1)
+        else
+        begin
+          CheckEqual(dict.Find(i), j);
+          Check(dict.FindAndCopy(i, value, false));
+          CheckEqual(value, Int32ToUtf8(i));
+          if timed then
+            CheckEqual(dict.TimeOut[j], TIX + i);
+          inc(j);
+        end;
+      CheckEqual(j, dict.Count);
+      if not timed then
+        CheckEqual(length(dict.TimeOut), 0);
+      // all requests include both retained and already deleted keys
+      SetLength(requested, N);
+      for i := 0 to N - 1 do
+        requested[i] := i;
+      CheckEqual(dict.DeleteSeveral(pointer(requested), N), N - 493);
+      CheckEqual(dict.Count, 0);
+      CheckEqual(length(dict.TimeOut), 0);
+      i := N;
+      value := 'after';
+      CheckEqual(dict.Add(i, value), 0);
+      Check(dict.FindAndCopy(i, value, false));
+      CheckEqual(value, 'after');
+      CheckEqual(dict.DeleteSeveral(@i, 1), 1);
+      CheckEqual(dict.Count, 0);
+      // extraction must hold the exclusive lock through both array deletions
+      i := 1;
+      value := 'first';
+      CheckEqual(dict.Add(i, value), 0);
+      i := 2;
+      value := 'second';
+      CheckEqual(dict.Add(i, value), 1);
+      if timed then
+      begin
+        timeouts := dict.TimeOut;
+        timeouts[1] := TIX;
+        timeouts := nil;
+      end;
+      i := 1;
+      Check(dict.FindAndExtract(i, value));
+      CheckEqual(value, 'first');
+      Check(not dict.FindAndExtract(i, value));
+      i := 2;
+      CheckEqual(dict.Find(i, false), 0);
+      if timed then
+        CheckEqual(dict.TimeOut[0], TIX);
+      Check(dict.FindAndExtract(i, value));
+      CheckEqual(value, 'second');
+      CheckEqual(dict.Count, 0);
+      Check(length(dict.TimeOut) = 0);
+    finally
+      dict.Free;
+    end;
+  end;
+end;
+
+procedure TTestCoreBase.DoTSynDictionaryLoadDuplicates;
+const
+  N = 40;
+  TIX = 100;
+var
+  dict: TSynDictionary;
+  keys, values, copied, requested: TRawUtf8DynArray;
+  timeouts: TCardinalDynArray;
+  json, key, value: RawUtf8;
+  binary: RawByteString;
+  ci, frombinary: boolean;
+  i, j: integer;
+begin
+  SetLength(keys, N);
+  SetLength(values, N);
+  for ci := false to true do
+  begin
+    // three equal keys, including case-insensitive equivalence
+    keys[0] := 'a';
+    keys[1] := 'a';
+    if ci then
+      keys[1] := 'A';
+    keys[2] := 'a';
+    for i := 3 to N - 1 do
+      keys[i] := Int32ToUtf8(i);
+    json := '{';
+    for i := 0 to N - 1 do
+    begin
+      values[i] := Int32ToUtf8(i);
+      if i <> 0 then
+        json := json + ',';
+      json := json + '"' + keys[i] + '":"' + values[i] + '"';
+    end;
+    json := json + '}';
+    // same serialization as TSynDictionary.SaveToBinary, but allow duplicates
+    binary := AlgoSynLZ.Compress(
+      DynArraySave(keys, TypeInfo(TRawUtf8DynArray)) +
+      DynArraySave(values, TypeInfo(TRawUtf8DynArray)));
+    for frombinary := false to true do
+    begin
+      dict := TSynDictionary.Create(TypeInfo(TRawUtf8DynArray),
+        TypeInfo(TRawUtf8DynArray), ci);
+      try
+        if frombinary then
+          Check(dict.LoadFromBinary(binary))
+        else
+          Check(dict.LoadFromJson(json));
+        CheckEqual(dict.Count, N);
+        CheckEqual(dict.SaveToJson, json);
+        Check(length(dict.TimeOut) = 0);
+        // non-expiring loads may contain duplicate keys too. The sparse
+        // removal must rehash, preserving the other equivalent entries.
+        SetLength(requested, 3);
+        requested[0] := 'a';
+        requested[1] := '10';
+        if ci then
+          requested[2] := 'A'
+        else
+          requested[2] := 'a';
+        CheckEqual(dict.DeleteSeveral(pointer(requested), 3), 2);
+        CheckEqual(dict.Count, N - 2);
+        key := 'a';
+        Check(dict.FindAndCopy(key, value, false));
+        CheckEqual(value, '1');
+        key := '10';
+        CheckEqual(dict.Find(key), -1);
+        dict.TimeOutSeconds := 60; // clears the dictionary before enabling timeout
+        CheckEqual(dict.Count, 0);
+        if frombinary then
+          Check(dict.LoadFromBinary(binary))
+        else
+          Check(dict.LoadFromJson(json));
+        CheckEqual(dict.Count, N);
+        CheckEqual(dict.SaveToJson, json); // retain every loaded entry and its order
+        key := 'a';
+        Check(dict.FindAndCopy(key, value, false));
+        CheckEqual(value, '0');
+        // expire the first two duplicate keys (5% density): a mapped deletion
+        // would lose the third duplicate during collision chain repair
+        timeouts := dict.TimeOut;
+        for i := 0 to N - 1 do
+          timeouts[i] := TIX + 1;
+        timeouts[0] := TIX - 1;
+        timeouts[1] := TIX - 1;
+        timeouts := nil;
+        CheckEqual(dict.DeleteDeprecated(Int64(TIX) * 1000), 2);
+        CheckEqual(dict.Count, N - 2);
+        dict.CopyValues(copied);
+        CheckEqual(length(copied), N - 2);
+        for i := 2 to N - 1 do
+        begin
+          j := i - 2;
+          CheckEqual(copied[j], values[i]);
+          CheckEqual(dict.Find(keys[i]), j);
+          Check(dict.FindAndCopy(keys[i], value, false));
+          CheckEqual(value, values[i]);
+          CheckEqual(dict.TimeOut[j], TIX + 1);
+        end;
+        // the next expiration can empty the dictionary, and insertion works
+        CheckEqual(dict.DeleteDeprecated(Int64(TIX + 2) * 1000), N - 2);
+        CheckEqual(dict.Count, 0);
+        Check(length(dict.TimeOut) = 0);
+        key := 'a';
+        value := 'reused';
+        CheckEqual(dict.Add(key, value), 0);
+        Check(dict.FindAndCopy(key, value, false));
+        CheckEqual(value, 'reused');
+      finally
+        dict.Free;
+      end;
+    end;
+  end;
+end;
+
 procedure TTestCoreBase._TDynArray;
 var
   AI, AI2: TIntegerDynArray;
@@ -2209,8 +2789,8 @@ const
     F.Minor := i + 1;
     F.Release := i + 2;
     F.Build := i + 3;
-    F.Main := IntToString(i + 1000);
-    F.Detailed := IntToString(2000 - i);
+    F.Main := mormot.core.text.IntToString(i + 1000);
+    F.Detailed := mormot.core.text.IntToString(2000 - i);
     F.BuildDateTime := BUILDDATETIME;
     F.BuildYear := i + 2011;
   end;
@@ -2223,7 +2803,7 @@ const
     for i := 0 to AFP.Count - 1 do
     begin
       Check(AF2[i].value = i);
-      Check(AF2[i].Text = IntToString(i));
+      Check(AF2[i].Text = mormot.core.text.IntToString(i));
       Fill(F1, i * 2);
       Fill(F2, i * 2 + 1);
       Check(RecordEquals(F1, AF2[i].V1, TypeInfo(TFV)));
@@ -2741,8 +3321,8 @@ begin
       Check(Minor = i + 1);
       Check(Release = i + 2);
       Check(Build = i + 3);
-      Check(Main = IntToString(i + 1000));
-      Check(Detailed = IntToString(2000 - i));
+      Check(Main = mormot.core.text.IntToString(i + 1000));
+      Check(Detailed = mormot.core.text.IntToString(2000 - i));
       CheckSame(BuildDateTime, BUILDDATETIME);
       Check(BuildYear = i + 2011);
     end;
@@ -2877,7 +3457,7 @@ begin
     Fill(F2.V1, i * 2);
     F2.Value := i;
     Fill(F2.V2, i * 2 + 1);
-    F2.Text := IntToString(i);
+    F2.Text := mormot.core.text.IntToString(i);
     Check(AFP.Add(F2) = i);
   end;
   Check(AFP.Count = 1001);
@@ -3000,7 +3580,7 @@ begin
   ACities.Clear;
   for i := 0 to 10000 do
   begin
-    City.Name := IntToString(i);
+    City.Name := mormot.core.text.IntToString(i);
     City.Latitude := i * 3.14;
     City.Longitude := i * 6.13;
     Check(ACities.Add(City) = i);
@@ -3013,7 +3593,7 @@ begin
   CheckEqual(count, 0);
   for i := 0 to 100000 do
   begin
-    City.Name := IntToString(i);
+    City.Name := mormot.core.text.IntToString(i);
     City.Latitude := i * 3.14;
     City.Longitude := i * 6.13;
     Check(ACities.Add(City) = i);
@@ -3715,6 +4295,10 @@ var
   {$endif FPC}
   i: PtrInt;
   l: TSynList;
+  ol: TSynObjectListLocked;
+  snapshot: TPointerDynArray;
+  refs: array[0..4] of TBulkDeleteObject;
+  destroyed: integer;
 begin
   l := TSynList.Create;
   try
@@ -3738,9 +4322,71 @@ begin
      inc(i);
    end;
    {$endif HASITERATORS}
+   l.Clear;
+   for i := 0 to 5 do
+     l.Add(pointer(i));
+   snapshot := l.List;
+   CheckEqual(l.DeleteRange(-1, 1), 0);
+   CheckEqual(l.DeleteRange(4, 3), 0);
+   CheckEqual(l.DeleteSeveral([1, 1]), 0);
+   CheckEqual(l.DeleteSeveral([3, 1]), 0);
+   CheckEqual(l.DeleteSeveral([0, 6]), 0);
+   CheckEqual(l.DeleteSeveral([]), 0);
+   CheckEqual(l.Count, 6);
+   CheckEqual(l.DeleteSeveral([1, 4]), 2);
+   CheckEqual(l.Count, 4);
+   Check(l[0] = nil);
+   Check(l[1] = pointer(2));
+   Check(l[2] = pointer(3));
+   Check(l[3] = pointer(5));
+   for i := 0 to 5 do
+     Check(snapshot[i] = pointer(i));
+   snapshot := nil;
+   CheckEqual(l.DeleteRange(1, 2), 2);
+   Check(l[1] = pointer(5));
+   CheckEqual(l.DeleteSeveral([0, 1]), 2);
+   CheckEqual(l.Count, 0);
+   CheckEqual(l.Add(pointer(7)), 0);
   finally
     l.Free;
   end;
+  // positional methods also work on object lists, under the caller's lock
+  destroyed := 0;
+  ol := TSynObjectListLocked.Create(true);
+  try
+    for i := 0 to high(refs) do
+    begin
+      refs[i] := TBulkDeleteObject.Create;
+      refs[i].Destroyed := @destroyed;
+      ol.Add(refs[i]);
+    end;
+    ol.Safe.WriteLock;
+    try
+      CheckEqual(ol.DeleteSeveral([1, 5]), 0);
+      CheckEqual(destroyed, 0);
+      snapshot := ol.List;
+      CheckEqual(ol.DeleteSeveral([0, 2]), 2);
+      CheckEqual(destroyed, 2);
+      Check(ol[0] = pointer(refs[1]));
+      Check(ol[1] = pointer(refs[3]));
+      Check(snapshot[0] = pointer(refs[0])); // addresses only: objects were freed
+      Check(snapshot[2] = pointer(refs[2]));
+      snapshot := nil;
+      CheckEqual(ol.DeleteRange(1, 2, {dontfree=}true), 2);
+      CheckEqual(destroyed, 2);
+      refs[3].Free;
+      refs[4].Free;
+      CheckEqual(ol.Count, 1);
+      CheckEqual(ol.DeleteRange(0, 1), 1);
+      CheckEqual(ol.Count, 0);
+      CheckEqual(destroyed, 5);
+    finally
+      ol.Safe.WriteUnLock;
+    end;
+  finally
+    ol.Free;
+  end;
+  CheckEqual(destroyed, 5);
 end;
 
 procedure TTestCoreBase._GUID;
@@ -4027,11 +4673,12 @@ type
   TRunRedirectTest = class
   public
     Output: RawUtf8;
-    Calls: integer;
-    FirstCallEmpty, AbortOnText: boolean;
+    Calls, Bytes: integer;
+    FirstCallEmpty, AbortOnText, RaiseOnText: boolean;
     SeenPid: cardinal;
     ThreadIndex: PtrInt;
     function OnOutput(const text: RawByteString; pid: cardinal): boolean;
+    function OnCount(const text: RawByteString; pid: cardinal): boolean;
   end;
 
 function TRunRedirectTest.OnOutput(const text: RawByteString; pid: cardinal): boolean;
@@ -4044,6 +4691,112 @@ begin
   Output := Output + text;
   result := AbortOnText and
             (text <> '');
+end;
+
+function TRunRedirectTest.OnCount(const text: RawByteString; pid: cardinal): boolean;
+begin
+  inc(Calls);
+  inc(Bytes, length(text));
+  SeenPid := pid;
+  ThreadIndex := TSynLog.ThreadIndex;
+  if RaiseOnText then
+    raise ESynLogSilent.Create('test output callback failure');
+  result := false;
+end;
+
+// reuse the thread number recycling test for callback failure scenarios
+procedure TTestCoreBase.CheckExternalProcessCallbacks;
+const
+  DATA_SIZE = 1 shl 18; // above the normal pipe capacity
+  {$ifdef OSWINDOWS}
+  ECHO = 'cmd /c echo hi';
+  BOTH = 'cmd /d /c "type mormot-callback.tmp & ' +
+         'type mormot-callback.tmp >&2 & exit /b 3"';
+  {$else}
+  ECHO = 'echo hi';
+  BOTH = 'cat mormot-callback.tmp; cat mormot-callback.tmp >&2; exit 3';
+  {$endif OSWINDOWS}
+var
+  p: TExternalProcess;
+  r, e: TRunRedirectTest;
+  data: RawByteString;
+  fn: TFileName;
+  expected: TExternalProcessCallbackFailures;
+  i, code: integer;
+  ndx: PtrInt;
+begin
+  fn := WorkDir + 'mormot-callback.tmp';
+  SetLength(data, DATA_SIZE);
+  FillCharFast(pointer(data)^, DATA_SIZE, ord('x'));
+  if CheckFailed(FileFromString(data, fn), 'callback data') then
+    exit;
+  r := TRunRedirectTest.Create;
+  e := TRunRedirectTest.Create;
+  try
+    ndx := 0;
+    for i := 0 to 19 do
+    begin
+      // 17 short successful runs and 3 failure runs, no extra Start() calls
+      expected := [];
+      r.RaiseOnText := (i = 1) or (i = 3);
+      e.RaiseOnText := (i = 2) or (i = 3);
+      if r.RaiseOnText then
+        include(expected, epcfOutput);
+      if e.RaiseOnText then
+        include(expected, epcfError);
+      r.Calls := 0;
+      e.Calls := 0;
+      r.Bytes := 0;
+      e.Bytes := 0;
+      p := TExternalProcess.Create;
+      try
+        p.OnOutput := r.OnCount;
+        if expected = [] then
+        begin
+          if CheckFailed(p.Start(ECHO), 'threadnumber') then
+            exit;
+          CheckEqual(p.WaitFor(10000), 0, 'threadnumber');
+          Check(p.CallbackFailures = [], 'no callback failure');
+        end
+        else
+        begin
+          p.OnError := e.OnCount;
+          if CheckFailed(p.Start(BOTH, '', WorkDir,
+              RUN_PROCESS - [roStderrMerge] + [roStderrPipe]), 'callbacks') then
+            exit;
+          code := p.WaitFor(10000);
+          if CheckFailed(code = 3, 'callback failure must not block child') then
+          begin
+            p.Kill; // fail quickly on regression, do not wait for graceful exit
+            exit;
+          end;
+          CheckEqual(p.ExitCode, 3, 'callback exitcode');
+          CheckEqual(p.WaitFor(0), 3, 'callback wait again');
+          Check(p.CallbackFailures = expected, 'callback failures');
+          if r.RaiseOnText then
+            CheckEqual(r.Calls, 1, 'failed stdout callback suppressed')
+          else
+            CheckEqual(r.Bytes, DATA_SIZE, 'healthy stdout drained');
+          if e.RaiseOnText then
+            CheckEqual(e.Calls, 1, 'failed stderr callback suppressed')
+          else
+            CheckEqual(e.Bytes, DATA_SIZE, 'healthy stderr drained');
+          CheckEqual(p.ReadAvailable, '', 'callback stdout not buffered');
+          CheckEqual(p.ReadErrorAvailable, '', 'callback stderr not buffered');
+        end;
+        Check(r.SeenPid = p.Pid, 'callback pid');
+      finally
+        p.Free;
+      end;
+      if i = 0 then
+        ndx := r.ThreadIndex;
+    end;
+    Check(r.ThreadIndex < ndx + 10, 'threadnumber reused');
+  finally
+    e.Free;
+    r.Free;
+    DeleteFile(fn);
+  end;
 end;
 
 procedure TTestCoreBase.CheckStdinContent;
@@ -4341,7 +5094,6 @@ var
   bg, pid, hfd: cint;
   fds: TFilDes;
   files, i: integer;
-  ndx: PtrInt;
 begin
   CheckStdinContent;
   // basic execution with stdout and exit code
@@ -4437,27 +5189,7 @@ begin
     p.Free;
     r.Free;
   end;
-  // the background thread releases its TSynLog thread number when it ends
-  r := TRunRedirectTest.Create;
-  try
-    ndx := 0;
-    for i := 0 to 19 do
-    begin
-      p := TExternalProcess.Create;
-      try
-        p.OnOutput := r.OnOutput;
-        Check(p.Start('echo hi'), 'threadnumber');
-        CheckEqual(p.WaitFor(10000), 0, 'threadnumber');
-      finally
-        p.Free;
-      end;
-      if i = 0 then
-        ndx := r.ThreadIndex;
-    end;
-    Check(r.ThreadIndex < ndx + 10, 'threadnumber reused');
-  finally
-    r.Free;
-  end;
+  CheckExternalProcessCallbacks;
   // explicit arguments are neither parsed nor given to the shell
   p := TExternalProcess.Create;
   try
@@ -4779,7 +5511,6 @@ var
   start: Int64;
   pid: cardinal;
   files, i, timeout: integer;
-  ndx: PtrInt;
   sec: TPipeSecurity;
   rd, wr: THandle;
 begin
@@ -4880,27 +5611,7 @@ begin
     p.Free;
     r.Free;
   end;
-  // the background thread releases its TSynLog thread number when it ends
-  r := TRunRedirectTest.Create;
-  try
-    ndx := 0;
-    for i := 0 to 19 do
-    begin
-      p := TExternalProcess.Create;
-      try
-        p.OnOutput := r.OnOutput;
-        Check(p.Start('cmd /c echo hi'), 'threadnumber');
-        CheckEqual(p.WaitFor(10000), 0, 'threadnumber');
-      finally
-        p.Free;
-      end;
-      if i = 0 then
-        ndx := r.ThreadIndex;
-    end;
-    Check(r.ThreadIndex < ndx + 10, 'threadnumber reused');
-  finally
-    r.Free;
-  end;
+  CheckExternalProcessCallbacks;
   // explicit arguments are quoted as CommandLineToArgvW() expects: cmd
   // "echo" shows the command line as it was received
   p := TExternalProcess.Create;
@@ -6575,6 +7286,23 @@ begin
   i32 := nil;
   DeduplicateInteger(i32);
   CheckEqual(i32, nil);
+  CheckEqual(DeduplicateInteger(PIntegerArray(nil), 0), 0);
+  SetLength(i32, 6);
+  i32[0] := 3;
+  i32[1] := -1;
+  i32[2] := 3;
+  i32[3] := 2;
+  i32[4] := -1;
+  i32[5] := 123; // beyond the logical count
+  CheckEqual(DeduplicateInteger(PIntegerArray(pointer(i32)), 1), 1);
+  CheckEqual(i32[0], 3);
+  CheckEqual(DeduplicateInteger(PIntegerArray(pointer(i32)), 5), 3);
+  CheckEqual(length(i32), 6);
+  CheckEqual(i32[0], -1);
+  CheckEqual(i32[1], 2);
+  CheckEqual(i32[2], 3);
+  CheckEqual(i32[5], 123);
+  i32 := nil;
   SetLength(i32, 2);
   i32[0] := 1;
   QuickSortInteger(i32);
@@ -8075,7 +8803,7 @@ begin
     Check(SysUtils.IntToStr(k) = u);
     Check(IsAnsiCompatible(s));
     Check(Int64ToUtf8(k) = s);
-    Check(IntToString(k) = u);
+    Check(mormot.core.text.IntToString(k) = u);
     Check(format('%d', [k]) = u);
     Check(FormatUtf8('%', [k]) = s);
     Check(FormatSql('?', [], [k]) = ':(' + s + '):');
@@ -8879,7 +9607,7 @@ begin
   CheckEqual(IdemPCharArrayBy2(pointer(res), 'ONTWTH'), 0);
   CheckEqual(IdemPCharArrayBy2(pointer(res), 'TWONTW'), 1);
   CheckEqual(IdemPCharArrayBy2(pointer(res), 'TWTHON'), 2);
-  CheckEqual(IdemPCharSep('one','one|two|three'), -1);
+  CheckEqual(IdemPCharSep('one','one|two|three|'), -1);
   CheckEqual(IdemPCharSep('one','ONE|TWO|THREE|'), 0);
   CheckEqual(IdemPCharSep('one','ZERO|ONE|TWO|THREE|'), 1);
   CheckEqual(IdemPCharSep('One','ONE|'), 0);
@@ -9875,6 +10603,14 @@ begin
   Check(UnQuoteSqlStringVar('"one "" two', U) = nil);
   Check(not IsValidEmail(''));
   Check(IsValidEmail('test@synopse.info'));
+  Check(not IsValidEmail(PUtf8Char(nil)));
+  Check(not IsValidEmail('a@b.de, c@d.de'));
+  Check(not IsValidEmail('a@b.de '));
+  Check(not IsValidEmail('a@b.de>x'));
+  Check(not IsValidEmail('a@b.de'#13#10'x'));
+  Check(not IsValidEmail('a@b.de'#10'x'));
+  Check(not IsValidEmail('a@b.de'#9));
+  Check(not IsValidEmail('a@b.de;'));
   Check(not IsValidEmail('test @synopse.info'));
   Check(not IsValidEmail('test@ synopse.info'));
   Check(not IsValidEmail('test@synopse'));
@@ -12575,6 +13311,9 @@ begin
     Check(Process(0, 'test@synopse.info', Msg));
     Check(Msg = '');
     Msg := '';
+    Check(not Process(0, 'a@b.de, c@d.de', Msg));
+    Check(Msg <> '');
+    Msg := '';
     Check(not Process(0, 'test@ synopse.info', Msg));
     Check(Msg <> '');
     Msg := '';
@@ -13386,6 +14125,32 @@ begin
     st.Free;
     for i := 0 to high(fn) do
       check(DeleteFile(fn[i]));
+  end;
+  // An empty in-memory file must not absorb the following attachment.
+  st := THttpMultiPartStream.Create;
+  try
+    st.AddFileContent('notes', 'notes.txt', '');
+    st.AddFileContent('report', 'report.txt', 'report data');
+    st.Flush;
+    dec := THttpMultiPartDecoder.CreateFromContentType(st, st.MultipartContentType);
+    try
+      if Check(dec.NextPart, 'empty file') then
+      begin
+        CheckEqual(dec.FileName, 'notes.txt');
+        CheckEqual(ReadAll(dec.Content), '', 'empty file content');
+      end;
+      if Check(dec.NextPart, 'next file') then
+      begin
+        CheckEqual(dec.FileName, 'report.txt');
+        CheckEqual(ReadAll(dec.Content), 'report data');
+      end;
+      Check(not dec.NextPart);
+      Check(dec.Close);
+    finally
+      dec.Free;
+    end;
+  finally
+    st.Free;
   end;
   // incremental decoding of a huge section using a small work buffer, with
   // '--xyz' delimiter near-misses so that the scanner has to handle
@@ -14389,6 +15154,7 @@ const
   MAX = 10000;
 var
   nv: TSynNameValue;
+  items: TSynNameValueItemDynArray;
   i: integer;
   v: RawUtf8;
   tmp: TSynTempBuffer;
@@ -14445,6 +15211,32 @@ begin
   check(nv.InitFromJson('{a:10,b:"bee"}', false));
   checkEqual(nv.Count, 2);
   checkEqual(nv.AsCsv('=', ';'), 'a=10;b=bee;');
+  // legacy binary data may have duplicate (case-insensitive) names
+  SetLength(items, 4);
+  items[0].Name := 'a';
+  items[0].Value := 'drop';
+  items[1].Name := 'b';
+  items[1].Value := 'keep';
+  items[2].Name := 'A';
+  items[2].Value := 'drop';
+  items[3].Name := 'c';
+  items[3].Value := 'drop';
+  nv.BlobData := DynArraySave(items, TypeInfo(TSynNameValueItemDynArray));
+  CheckEqual(nv.Count, 4);
+  CheckEqual(nv.DeleteByValue('drop', 2), 2); // includes a later duplicate
+  CheckEqual(nv.Count, 2);
+  CheckEqual(nv.Find('a'), 0);
+  CheckEqual(nv.Find('b'), 1);
+  CheckEqual(nv.Find('c'), -1);
+  // deleting the indexed duplicate must make the other one findable
+  items[2].Value := 'survivor';
+  nv.BlobData := DynArraySave(items, TypeInfo(TSynNameValueItemDynArray));
+  CheckEqual(nv.DeleteByValue('drop', MaxInt), 2);
+  CheckEqual(nv.Count, 2);
+  CheckEqual(nv.Find('a'), 1);
+  CheckEqual(nv.Value('a'), 'survivor');
+  CheckEqual(nv.DeleteByValue('survivor'), 1);
+  CheckEqual(nv.Find('a'), -1);
 end;
 
 procedure TTestCoreBase.TSynUniqueIdentifierSlow(Sender: TObject);
@@ -14812,6 +15604,12 @@ var
   b: byte;
   sdk: TSDKey;
 begin
+  /// exercise dictionary bulk removal with and without timeouts
+  DoTSynDictionaryDeleteSeveral;
+  /// exercise dictionary expiration and callback fallback
+  DoTSynDictionaryDeleteDeprecated;
+  /// keep duplicate keys loaded from JSON or binary, even after expiration
+  DoTSynDictionaryLoadDuplicates;
   rnd := ThreadRandom; // use the TLecuyer of this thread
   SetDict;
   try

@@ -1151,6 +1151,7 @@ type
   protected
     fKeys: TDynArrayHashed;
     fValues: TDynArray;
+    fKeysMayHaveDuplicates: boolean; // conservatively disable mapped deletion
     fTimeOut: TCardinalDynArray;
     fSafe: TSynLocker; // Padding[] are used to store counts and tix
     fOnCanDelete: TOnSynDictionaryCanDelete;
@@ -1158,6 +1159,7 @@ type
     function InArray(const aKey, aArrayValue; aAction: TSynDictionaryInArray;
       aCompare: TDynArraySortCompare): boolean;
     procedure AdjustAfterLoad;
+    procedure DeleteIndexes(Indexes: PIntegerArray; DeleteCount: PtrInt);
     function ComputeNextTimeOut: cardinal;
       {$ifdef HASINLINE} inline; {$endif}
     function GetCapacity: integer;
@@ -1225,6 +1227,13 @@ type
     // - returns the index of the deleted item, -1 if aKey was not found
     // - this method is thread-safe, since it will lock the instance
     function Delete(const aKey): PtrInt;
+    /// delete several key/value associations from an array of keys
+    // - Keys points to KeyCount consecutive items of the exact key type
+    // - returns the number of deleted entries; missing and repeated keys ignored
+    // - if loaded data contains duplicate keys, only the entry found at the
+    // start of this operation is deleted for each matching key
+    // - thread-safe: one write lock; does not call OnCanDeleteDeprecated
+    function DeleteSeveral(Keys: pointer; KeyCount: PtrInt): PtrInt;
     /// delete a key/value association from its internal index
     // - this method is not thread-safe: you should use fSafe.Lock/Unlock
     // e.g. then Find/FindValue to retrieve the index value
@@ -1411,6 +1420,12 @@ type
     /// returns how many items are currently stored in this dictionary
     // - this method is NOT thread-safe so should be protected by fSafe.Lock/UnLock
     function Count: integer;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// wrapper to quickly check if TimeOutSeconds is set
+    function HasTimeout: boolean;
+      {$ifdef HASINLINE} inline; {$endif}
+    /// wrapper to quickly check if the associated fSafe lock is activated
+    function HasLock: boolean;
       {$ifdef HASINLINE} inline; {$endif}
     /// direct access to the primary key identifiers
     // - if you want to access the keys, you should use fSafe.Lock/Unlock
@@ -6006,6 +6021,25 @@ begin
 end;
 {$endif DELPHI_ARM32_UNALIGNED}
 
+procedure _JS_OnePropDirect(var c: TJsonSaveContext; p: PRttiCustomProp;
+  Data: PAnsiChar);
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  // direct value write (record field or plain class property)
+  c.Info := p^.Value;
+  c.Prop := p;
+  inc(Data, p^.OffsetGet);
+  if c.Info.JsonSave <> nil then
+    {$ifdef DELPHI_ARM32_UNALIGNED}
+    if IsUnalignedValue(Data, c.Info) then
+      _JS_Unaligned(Data, c)
+    else
+    {$endif DELPHI_ARM32_UNALIGNED}
+      TRttiJsonSave(c.Info.JsonSave)(Data, c)
+  else
+    c.W.AddNull;
+end;
+
 procedure _JS_OneProp(var c: TJsonSaveContext; p: PRttiCustomProp; Data: PAnsiChar);
   {$ifdef HASINLINE} inline; {$endif}
 begin
@@ -6013,20 +6047,7 @@ begin
      (rcfSpi in p^.Value.Flags) then
     c.W.AddShorter('"***"')
   else if p^.OffsetGet >= 0 then // avoid GPF
-  begin
-    // direct value write (record field or plain class property)
-    c.Info := p^.Value;
-    c.Prop := p;
-    if c.Info.JsonSave <> nil then
-      {$ifdef DELPHI_ARM32_UNALIGNED}
-      if IsUnalignedValue(Data + p^.OffsetGet, c.Info) then
-        _JS_Unaligned(Data + p^.OffsetGet, c)
-      else
-      {$endif DELPHI_ARM32_UNALIGNED}
-        TRttiJsonSave(c.Info.JsonSave)(Data + p^.OffsetGet, c)
-    else
-      c.W.AddNull;
-  end
+    _JS_OnePropDirect(c, p, Data)
   else
     // need to call a getter method
     p^.AddValueJson(c.W, Data, c.Options);
@@ -6041,9 +6062,14 @@ var
   item: TRttiCustom;
   p: PRttiCustomProp;
   f: integer;
+  direct: boolean;
 begin
   // {"fieldCount":2,"rowCount":20,"values":["f1","f2","1v1",1v2,"2v1",2v2...]}
   item := c.Info;
+  direct := (rcfHasOffsetGetProperties in item.Flags) and
+            not (rcfHookWriteProperty in item.Flags) and
+            (item.Props.CountNonVoid = item.Props.Count) and
+            not (woHideSensitivePersonalInformation in c.Options);
   c.W.BlockBegin('{', c.Options);
   c.W.AddShort('"fieldCount":');
   c.W.AddU(item.Props.CountNonVoid);
@@ -6059,17 +6085,25 @@ begin
         v := Data;
       p := pointer(item.Props.List);
       f := item.Props.Count;
-      repeat
-        if p^.Name <> '' then
-        begin
-          if not (rcfHookWriteProperty in item.Flags) or
-             not TORHook(v).RttiWritePropertyValue(c.W, p, c.Options) then
-            _JS_OneProp(c, p, v);
-          c.W.AddComma;  // no c.W.BlockAfterItem() if non-expanded
-        end;
-        inc(p);
-        dec(f);
-      until f = 0;
+      if direct then
+        repeat
+          _JS_OnePropDirect(c, p, v);
+          c.W.AddComma;
+          inc(p);
+          dec(f);
+        until f = 0
+      else
+        repeat
+          if p^.Name <> '' then
+          begin
+            if not (rcfHookWriteProperty in item.Flags) or
+               not TORHook(v).RttiWritePropertyValue(c.W, p, c.Options) then
+              _JS_OneProp(c, p, v);
+            c.W.AddComma; // no c.W.BlockAfterItem() if non-expanded
+          end;
+          inc(p);
+          dec(f);
+        until f = 0;
       inc(Data, item.Cache.Size);
       dec(n);
     until n = 0;
@@ -9492,6 +9526,16 @@ begin // we need a function to avoid URW1111 Internal Error on Delphi
   result := fSafe.Padding[DIC_KEYCOUNT].VInteger;
 end;
 
+function TSynDictionary.HasTimeout: boolean;
+begin
+  result := fSafe.Padding[DIC_TIMESEC].VInteger <> 0;
+end;
+
+function TSynDictionary.HasLock: boolean;
+begin
+  result := fSafe.RWUse <> uNoLock;
+end;
+
 function TSynDictionary.GetTimeOutSeconds: cardinal;
 begin // we need a function to avoid URW1111 Internal Error on Delphi
   result := fSafe.Padding[DIC_TIMESEC].VInteger;
@@ -9528,21 +9572,58 @@ procedure TSynDictionary.AdjustAfterLoad;
 var
   i: PtrInt;
   timeout: cardinal;
+  duplicates: integer;
 begin
-  fKeys.ForceRehash; // warning: duplicated keys won't be identified
   fTimeOut := nil;
   if fSafe.Padding[DIC_TIMESEC].VInteger = 0 then
+  begin
+    fKeys.ForceReHash; // no expiration: keep the original loading performance
+    fKeysMayHaveDuplicates := fKeys.Count > 1; // bulk deletion must be conservative
     exit;
+  end;
+  // keep all loaded keys (even duplicates) for backward compatibility
+  fKeys.Hasher.ForceReHash(@duplicates);
+  fKeysMayHaveDuplicates := duplicates <> 0;
+  if fKeysMayHaveDuplicates then
+    fKeys.ForceReHash; // restore all hash entries as in the original loader
   SetLength(fTimeOut, fKeys.Capacity);
   timeout := ComputeNextTimeOut;
   for i := 0 to fSafe.Padding[DIC_KEYCOUNT].VInteger - 1 do
     fTimeOut[i] := timeout;
 end;
 
+procedure TSynDictionary.DeleteIndexes(Indexes: PIntegerArray; DeleteCount: PtrInt);
+var
+  n, timeoutcount: integer;
+  timeouts: TDynArray;
+begin
+  n := fSafe.Padding[DIC_KEYCOUNT].VInteger;
+  fKeys.DeleteSeveral(Indexes, DeleteCount,
+    {aRehash=}(DeleteCount < n) and
+      (fKeysMayHaveDuplicates or
+       ((DeleteCount > 1) and (Int64(DeleteCount) * 10 > n))));
+  fValues.DeleteSeveral(Indexes, DeleteCount);
+  if DeleteCount = n then
+  begin
+    fTimeOut := nil;
+    fKeysMayHaveDuplicates := false;
+  end
+  else if fSafe.Padding[DIC_TIMESEC].VInteger <> 0 then
+  begin
+    // length(fTimeOut) is a capacity, not the original logical count
+    timeouts.Init(TypeInfo(TCardinalDynArray), fTimeOut, @timeoutcount);
+    timeoutcount := n; // Init resets the external count
+    timeouts.DeleteSeveral(Indexes, DeleteCount);
+  end;
+end;
+
 function TSynDictionary.DeleteDeprecated(tix64: Int64): integer;
 var
   i, tomove: PtrInt;
+  n: integer;
   tix32, c32, timeout32: cardinal;
+  ndx: TIntegerDynArray;
+  writelocked: boolean;
 begin
   result := 0;
   if (self = nil) or
@@ -9557,34 +9638,70 @@ begin
   if (c32 = tix32) or
      not LockedExc32(fSafe.Padding[DIC_TIMETIX].VCardinal, tix32, c32) then
     exit; // no need to search more often than every second
+  writelocked := false;
   fSafe.ReadWriteLock; // would upgrade to cWrite only if needed
   try
-    for i := fSafe.Padding[DIC_KEYCOUNT].VInteger - 1 downto 0 do
+    n := fSafe.Padding[DIC_KEYCOUNT].VInteger;
+    if Assigned(fOnCanDelete) then
     begin
-      timeout32 := fTimeOut[i];
-      if (tix32 > timeout32) and
-         (timeout32 <> 0) and
-         (not Assigned(fOnCanDelete) or
-          fOnCanDelete(fKeys.ItemPtr(i)^, fValues.ItemPtr(i)^, i)) then
+      // preserve callback order and the intermediate dictionary state
+      for i := n - 1 downto 0 do
       begin
-        if result = 0 then
-          fSafe.Lock; // = cWrite
-        fKeys.Delete(i);
-        fValues.Delete(i);
-        tomove := fSafe.Padding[DIC_KEYCOUNT].VInteger - i;
-        if tomove <> 0 then
-          MoveFast(fTimeOut[i + 1], fTimeOut[i], tomove * 4);
-        inc(result);
+        timeout32 := fTimeOut[i];
+        if (tix32 > timeout32) and
+           (timeout32 <> 0) and
+           (not Assigned(fOnCanDelete) or
+            fOnCanDelete(fKeys.ItemPtr(i)^, fValues.ItemPtr(i)^, i)) then
+        begin
+          if not writelocked then
+          begin
+            fSafe.Lock; // = cWrite
+            writelocked := true;
+          end;
+          fKeys.Delete(i);
+          fValues.Delete(i);
+          tomove := fSafe.Padding[DIC_KEYCOUNT].VInteger - i;
+          if tomove <> 0 then
+            MoveFast(fTimeOut[i + 1], fTimeOut[i], tomove * 4);
+          inc(result);
+        end;
       end;
-    end;
-    if result <> 0 then
+      if result <> 0 then
+      begin
+        fKeys.ForceReHash; // mandatory after direct fKeys.Delete(i)
+        if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
+        begin
+          fTimeOut := nil;
+          fKeysMayHaveDuplicates := false;
+        end;
+      end;
+    end
+    else
     begin
-      if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
-        fTimeout := nil;
-      fKeys.ForceReHash; // mandatory after direct fKeys.Delete(i)
+      // gather increasing original indexes, without allocation if none expire
+      for i := 0 to n - 1 do
+      begin
+        timeout32 := fTimeOut[i];
+        if (tix32 <= timeout32) or
+           (timeout32 = 0) then
+          continue;
+        if not writelocked then
+        begin
+          fSafe.Lock; // = cWrite
+          writelocked := true;
+          // a reader may have refreshed this timeout before the upgrade
+          timeout32 := fTimeOut[i];
+          if (tix32 <= timeout32) or
+             (timeout32 = 0) then
+            continue;
+        end;
+        AddInteger(ndx, result, i);
+      end;
+      if result <> 0 then
+        DeleteIndexes(pointer(ndx), result);
     end;
   finally
-    if result > 0 then
+    if writelocked then
       fSafe.UnLock; // = cWrite
     fSafe.ReadWriteUnLock;
   end;
@@ -9601,6 +9718,7 @@ begin
     fKeys.Hasher.ForceReHash(nil); // mandatory to avoid GPF
     fValues.Clear;
     fTimeOut := nil;
+    fKeysMayHaveDuplicates := false;
   finally
     fSafe.UnLock;
   end;
@@ -9613,7 +9731,8 @@ var
   tim: cardinal;
 begin
   tim := ComputeNextTimeOut;
-  fSafe.Lock; // = RWLock(cWrite) - cReadWrite is not possible here
+  if fSafe.RWUse <> uNoLock then
+    fSafe.Lock; // = RWLock(cWrite) - cReadWrite is not possible here
   try
     result := fKeys.FindHashedForAdding(aKey^, added);
     if added then
@@ -9637,7 +9756,8 @@ begin
     else
       result := -1;
   finally
-    fSafe.UnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.UnLock;
   end;
 end;
 
@@ -9658,11 +9778,13 @@ begin
     result := fKeys.FindHashed(aKey);
     if result >= 0 then
     begin
-      fSafe.Lock;
+      if fSafe.RWUse <> uNoLock then
+        fSafe.Lock;
       fValues.ItemClear(fValues.ItemPtr(result));
       if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
         fTimeOut[result] := 0;
-      fSafe.UnLock;
+      if fSafe.RWUse <> uNoLock then
+        fSafe.UnLock;
     end;
   finally
     fSafe.ReadWriteUnLock;
@@ -9677,13 +9799,52 @@ begin
     if result >= 0 then
     begin
       fValues.Delete(result);
-      if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
-        if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
-          fTimeout := nil
-        else
-          MoveFast(fTimeOut[result + 1], fTimeOut[result],
-            (fSafe.Padding[DIC_KEYCOUNT].VInteger - result) * 4);
+      if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
+      begin
+        fTimeOut := nil;
+        fKeysMayHaveDuplicates := false;
+      end
+      else if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
+        MoveFast(fTimeOut[result + 1], fTimeOut[result],
+          (fSafe.Padding[DIC_KEYCOUNT].VInteger - result) * 4);
     end;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
+function TSynDictionary.DeleteSeveral(Keys: pointer; KeyCount: PtrInt): PtrInt;
+var
+  P: PAnsiChar;
+  siz, i, found: PtrInt;
+  ndx: TIntegerDynArray;
+  n: integer;
+begin
+  result := 0;
+  if (self = nil) or
+     (Keys = nil) or
+     (KeyCount <= 0) then
+    exit;
+  fSafe.Lock;
+  try
+    if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
+      exit;
+    P := Keys;
+    siz := fKeys.Info.Cache.ItemSize;
+    n := 0;
+    for i := 1 to KeyCount do
+    begin
+      // resolve all keys against the original hash table, without updating TTL
+      found := fKeys.FindHashed(P^);
+      if found >= 0 then
+        AddInteger(ndx, n, found);
+      inc(P, siz);
+    end;
+    if n = 0 then
+      exit;
+    n := DeduplicateInteger(pointer(ndx), n);
+    DeleteIndexes(pointer(ndx), n);
+    result := n;
   finally
     fSafe.UnLock;
   end;
@@ -9812,8 +9973,7 @@ end;
 function TSynDictionary.Find(const aKey; aUpdateTimeOut: boolean): PtrInt;
 var
   tim: cardinal;
-begin
-  // caller is expected to call fSafe.Lock/Unlock
+begin // caller is expected to have called fSafe.Lock/Unlock
   if self <> nil then
   begin
     result := fKeys.Hasher.FindOrNew(fKeys.Hasher.HashOne(@aKey), @aKey);
@@ -9878,7 +10038,8 @@ begin
   if (self = nil) or
      (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then // no entry
     exit;
-  fSafe.ReadLock;
+  if fSafe.RWUse <> uNoLock then
+    fSafe.ReadLock;
   {$ifdef HASFASTTRYFINALLY}
   try
   {$else}
@@ -9893,7 +10054,8 @@ begin
   {$ifdef HASFASTTRYFINALLY}
   finally
   {$endif HASFASTTRYFINALLY}
-    fSafe.ReadUnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.ReadUnLock;
   end;
 end;
 
@@ -9951,24 +10113,26 @@ begin
   if (self = nil) or
      (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then // no entry
     exit;
-  fSafe.ReadWriteLock;
+  if fSafe.RWUse <> uNoLock then
+    fSafe.Lock;
   try
     ndx := fKeys.FindHashedAndDelete(aKey);
     if ndx < 0 then
       exit;
-    fSafe.Lock;
     fValues.ItemMoveTo(ndx, @aValue); // faster than ItemCopy()
     fValues.Delete(ndx);
-    if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
-      if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
-        fTimeout := nil
-      else
-        MoveFast(fTimeOut[ndx + 1], fTimeOut[ndx],
-          (fSafe.Padding[DIC_KEYCOUNT].VInteger - ndx) * 4);
-    fSafe.UnLock;
+    if fSafe.Padding[DIC_KEYCOUNT].VInteger = 0 then
+    begin
+      fTimeOut := nil;
+      fKeysMayHaveDuplicates := false;
+    end
+    else if fSafe.Padding[DIC_TIMESEC].VInteger > 0 then
+      MoveFast(fTimeOut[ndx + 1], fTimeOut[ndx],
+        (fSafe.Padding[DIC_KEYCOUNT].VInteger - ndx) * 4);
     result := true;
   finally
-    fSafe.ReadWriteUnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.UnLock;
   end;
 end;
 
@@ -9978,7 +10142,8 @@ begin
   if (self = nil) or
      (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then // no entry
     exit;
-  fSafe.ReadLock;
+  if fSafe.RWUse <> uNoLock then
+    fSafe.ReadLock;
   {$ifdef HASFASTTRYFINALLY}
   try
   {$else}
@@ -9988,7 +10153,8 @@ begin
   {$ifdef HASFASTTRYFINALLY}
   finally
   {$endif HASFASTTRYFINALLY}
-    fSafe.ReadUnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.ReadUnLock;
   end;
 end;
 
@@ -9999,11 +10165,13 @@ begin
   if (self = nil) or
      (fSafe.Padding[DIC_KEYCOUNT].VInteger = 0) then // no entry
     exit;
-  fSafe.ReadLock;
+  if fSafe.RWUse <> uNoLock then
+    fSafe.ReadLock;
   try
     result := fValues.Find(aValue, aCompare) >= 0;
   finally
-    fSafe.ReadUnLock;
+    if fSafe.RWUse <> uNoLock then
+      fSafe.ReadUnLock;
   end;
 end;
 
@@ -10183,6 +10351,7 @@ begin
     CustomVariantOptions := @JSON_[mFast]; // may contain TDocVariant values
   fSafe.Lock;
   try
+    fKeysMayHaveDuplicates := true; // until AdjustAfterLoad succeeds
     if (fKeys.LoadFromJson(pointer(k), nil, CustomVariantOptions) <> nil) and
        (fKeys.Count = n) and
        (fValues.LoadFromJson(pointer(v), nil, CustomVariantOptions) <> nil) and
@@ -10209,6 +10378,7 @@ begin
   rdr.Init(plain);
   fSafe.Lock;
   try
+    fKeysMayHaveDuplicates := true; // until AdjustAfterLoad succeeds
     try
       RTTI_BINARYLOAD[rkDynArray](fKeys.Value,   rdr, fKeys.Info.Info);
       RTTI_BINARYLOAD[rkDynArray](fValues.Value, rdr, fValues.Info.Info);

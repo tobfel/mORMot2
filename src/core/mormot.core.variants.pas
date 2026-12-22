@@ -1092,6 +1092,7 @@ type
     procedure InternalNotFound(var Dest: variant; aIndex: integer); overload;
     function InternalNotFound(aName: PUtf8Char): PVariant; overload;
     function InternalNotFound(aIndex: integer): PDocVariantData; overload;
+    procedure InternalDelete(Indexes: PIntegerArray; Index, DeleteCount: PtrInt);
     function RangeVoid(var Offset, Limit: integer): boolean;
     procedure ClearFast;
       {$ifdef HASINLINE}inline;{$endif}
@@ -1790,6 +1791,15 @@ type
     // - will call Delete() on the found entry, if aDeleteFoundEntry is true
     function GetValueEnumerate(const aName: RawUtf8; aTypeInfo: PRttiInfo;
       out aValue; aDeleteFoundEntry: boolean = false): boolean;
+    /// retrieve boolean properties matching the items of an RTTI set
+    // - aEnabled/aDisabled receive the matching true/false items (or empty sets)
+    // using the current RTTI enumeration names
+    // - aTypeInfo should be the set type (up to ENUM_MAX bits)
+    // - returns the number of matching properties, ignoring unrelated names
+    // - raises EDocVariant for invalid types, non-boolean or duplicate aliases
+    // - optionally deletes all matching properties, only after validation
+    function GetSetFromBooleans(aTypeInfo: PRttiInfo;
+      out aEnabled; out aDisabled; aDeleteFoundEntries: boolean = false): integer;
     /// returns a JSON object containing all properties matching the
     // first characters of the supplied property name
     // - returns null if the document is not a dvObject
@@ -2170,6 +2180,12 @@ type
     /// delete a value/item in this document, from its index
     // - return TRUE on success, FALSE if the supplied index is not correct
     function Delete(Index: PtrInt): boolean; overload;
+    /// stable deletion of a contiguous range of items
+    // - returns the number deleted, or 0 if the range is invalid
+    function DeleteRange(Index, DeleteCount: PtrInt): PtrInt;
+    /// stable deletion of strictly increasing original zero-based indexes
+    // - returns 0 for invalid or duplicate indexes, without changing the document
+    function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt): PtrInt;
     /// delete a value/item in this document, from its name
     // - return TRUE on success, FALSE if the supplied name does not exist
     function Delete(const aName: RawUtf8; aValue: PVariant = nil): boolean; overload;
@@ -3401,6 +3417,8 @@ type
     function Model: TDocVariantModel;
     /// how many items or name/value pairs are stored in this instance
     function Len: integer;
+    /// current allocated storage capacity
+    function Capacity: integer;
     /// returns itself as a IDocList, or nil if is a IDocDict
     function AsList: IDocList;
     /// returns itself as a IDocDic, or nil if is a IDocList
@@ -3484,6 +3502,11 @@ type
     function Count(const value: RawUtf8): integer; overload;
     /// removes the element at the specified position, not returning it
     function Del(position: integer): boolean;
+    /// removes a contiguous zero-based range of elements
+    function DeleteRange(position, count: PtrInt): PtrInt;
+    /// removes elements at several original zero-based positions
+    // - positions should be strictly increasing and without duplicates
+    function DeleteSeveral(const positions: array of integer): PtrInt;
     /// check if a specified value is present in the list
     function Exists(const value: variant;
       caseinsensitive: boolean = false): boolean; overload;
@@ -3546,6 +3569,9 @@ type
     /// removes the first occurrence of the element with the specified value
     function Remove(const value: RawUtf8;
       caseinsensitive: boolean = false): integer; overload;
+    /// removes all occurrences of the element with the specified value
+    function RemoveAll(const value: variant;
+      caseinsensitive: boolean = false): integer;
     /// reverses the sorting order of the elements
     procedure Reverse;
     /// sorts the list ascending by default
@@ -3774,6 +3800,8 @@ type
     {$ifdef HASIMPLICITOPERATOR}
     /// default iterator over all key/value pairs of this IDocDict
     function GetEnumerator: TDocDictEnumerator;
+    /// allow to iterate over all key/value pairs, as Python dict.items()
+    function Items: TDocDictEnumerator;
     /// allow to iterate over all keys of this IDocDict
     function Keys: TDocKeyEnumerator;
     /// allow to iterate over all values of this IDocDict
@@ -10015,6 +10043,85 @@ begin
   TSynVarData(v[n]).VType := varEmpty; // avoid GPF
 end;
 
+procedure TDocVariantData.InternalDelete(Indexes: PIntegerArray; Index, DeleteCount: PtrInt);
+var
+  j, ndx: PtrInt;
+begin
+  if DeleteCount = VCount then
+  begin
+    Void;
+    exit;
+  end;
+  if VName <> nil then
+    EnsureUnique(VName); // as SetLength() does
+  EnsureUnique(VValue);
+  for j := DeleteCount - 1 downto 0 do // backwards as usual deletion
+  begin
+    if Indexes = nil then
+      ndx := Index + j
+    else
+      ndx := Indexes[j];
+    if VName <> nil then
+      FastAssignNew(VName[ndx]);
+    VarClear(VValue[ndx]);
+  end;
+  if Indexes = nil then
+  begin
+    if VName <> nil then
+      DynArrayCompactRange(pointer(VName), VCount, SizeOf(pointer), Index, DeleteCount);
+    DynArrayCompactRange(pointer(VValue), VCount, SizeOf(variant), Index, DeleteCount);
+  end
+  else
+  begin
+    if VName <> nil then
+      DynArrayCompactSeveral(pointer(VName), VCount, SizeOf(pointer), Indexes, DeleteCount);
+    DynArrayCompactSeveral(pointer(VValue), VCount, SizeOf(variant), Indexes, DeleteCount);
+  end;
+  dec(VCount, DeleteCount);
+end;
+
+function TDocVariantData.DeleteRange(Index, DeleteCount: PtrInt): PtrInt;
+begin
+  result := 0;
+  if (DeleteCount <= 0) or
+     (PtrUInt(Index) >= PtrUInt(VCount)) or
+     (DeleteCount > VCount - Index) then
+    exit;
+  if DeleteCount = 1 then
+    Delete(Index)
+  else
+    InternalDelete(nil, Index, DeleteCount);
+  result := DeleteCount;
+end;
+
+function TDocVariantData.DeleteSeveral(Indexes: PIntegerArray;
+  DeleteCount: PtrInt): PtrInt;
+var
+  j, ndx, previous: PtrInt;
+begin
+  result := 0;
+  if (Indexes = nil) or
+     (DeleteCount <= 0) or
+     (DeleteCount > VCount) then
+    exit;
+  previous := -1;
+  for j := 0 to DeleteCount - 1 do
+  begin
+    ndx := Indexes[j];
+    if (ndx <= previous) or
+       (ndx >= VCount) then
+      exit;
+    previous := ndx;
+  end;
+  if previous - Indexes[0] + 1 = DeleteCount then
+    result := DeleteRange(Indexes[0], DeleteCount)
+  else
+  begin
+    InternalDelete(Indexes, Indexes[0], DeleteCount);
+    result := DeleteCount;
+  end;
+end;
+
 function TDocVariantData.Extract(aIndex: integer; var aValue: variant;
   aName: PRawUtf8): boolean;
 var
@@ -10174,31 +10281,38 @@ end;
 function TDocVariantData.DeleteByValue(const aValue: Variant;
   CaseInsensitive: boolean): integer;
 var
-  ndx: PtrInt;
+  j: PtrInt;
+  n: integer; // not PtrInt
+  v: PVarData;
+  ndx: TIntegerDynArray;
 begin
-  result := 0;
+  n := 0;
+  v := pointer(VValue);
   if VarIsEmptyOrNull(aValue) then
   begin
-    for ndx := VCount - 1 downto 0 do
-      if VarDataIsEmptyOrNull(@VValue[ndx]) then
-      begin
-        Delete(ndx);
-        inc(result);
-      end;
+    for j := 0 to VCount - 1 do
+    begin
+      if VarDataIsEmptyOrNull(v) then
+        AddInteger(ndx, n, j);
+      inc(v);
+    end;
   end
   else
-    for ndx := VCount - 1 downto 0 do
-      if FastVarDataComp(@VValue[ndx], @aValue, CaseInsensitive) = 0 then
-      begin
-        Delete(ndx);
-        inc(result);
-      end;
+    for j := 0 to VCount - 1 do
+    begin
+      if FastVarDataComp(v, @aValue, CaseInsensitive) = 0 then
+        AddInteger(ndx, n, j);
+      inc(v);
+    end;
+  result := DeleteSeveral(pointer(ndx), n);
 end;
 
 function TDocVariantData.DeleteByStartName(
   aStartName: PUtf8Char; aStartNameLen: integer): integer;
 var
   ndx: PtrInt;
+  n: integer; // not PtrInt
+  indexes: TIntegerDynArray;
   up: TByteToAnsiChar;
 begin
   result := 0;
@@ -10209,12 +10323,11 @@ begin
      (aStartNameLen = 0) then
     exit;
   UpperCopy255Buf(@up, aStartName, aStartNameLen)^ := #0;
-  for ndx := Count - 1 downto 0 do
-    if IdemPChar(pointer(names[ndx]), up) then
-    begin
-      Delete(ndx);
-      inc(result);
-    end;
+  n := 0;
+  for ndx := 0 to VCount - 1 do
+    if IdemPChar(pointer(VName[ndx]), up) then
+      AddInteger(indexes, n, ndx);
+  result := DeleteSeveral(pointer(indexes), n);
 end;
 
 function TDocVariantData.IsVoid: boolean;
@@ -10376,6 +10489,53 @@ begin
   if aDeleteFoundEntry then
     Delete(ndx);
   result := true;
+end;
+
+function TDocVariantData.GetSetFromBooleans(aTypeInfo: PRttiInfo;
+  out aEnabled; out aDisabled; aDeleteFoundEntries: boolean): integer;
+var
+  r: TRttiCustom;
+  j, ndx: PtrInt;
+  v: PVarData;
+  enabled, disabled, bit: QWord;
+  found: array[0..ENUM_MAX - 1] of integer;
+begin
+  if (aTypeInfo = nil) or
+     (aTypeInfo^.Kind <> rkSet) then
+    EDocVariant.RaiseU('GetSetFromBooleans expects set RTTI');
+  r := Rtti.RegisterType(aTypeInfo);
+  if (r.Size = 0) or
+     (r.Cache.EnumMax >= ENUM_MAX) then
+    EDocVariant.RaiseU('GetSetFromBooleans expects a set up to 64 bits');
+  if (cardinal(VType) <> DocVariantVType) or
+     not IsObject then
+    EDocVariant.RaiseU('GetSetFromBooleans expects an object');
+  enabled := 0;
+  disabled := 0;
+  result := 0;
+  for j := 0 to VCount - 1 do
+  begin
+    ndx := r.GetEnumFromText(pointer(VName[j]), length(VName[j]));
+    if (ndx < PtrInt(r.Cache.EnumMin)) or
+       (ndx > PtrInt(r.Cache.EnumMax)) then
+      continue;
+    bit := QWord(1) shl ndx;
+    if ((enabled or disabled) and bit) <> 0 then
+      EDocVariant.RaiseUtf8('Duplicate set option "%"', [VName[j]]);
+    v := VarDataFromVariant(VValue[j]);
+    if v^.VType <> varBoolean then
+      EDocVariant.RaiseUtf8('Expected a boolean for "%"', [VName[j]]);
+    if v^.VBoolean then
+      enabled := enabled or bit
+    else
+      disabled := disabled or bit;
+    found[result] := j;
+    inc(result);
+  end;
+  MoveFast(enabled, aEnabled, r.Size);
+  MoveFast(disabled, aDisabled, r.Size);
+  if aDeleteFoundEntries then
+    DeleteSeveral(@found, result);
 end;
 
 function TDocVariantData.GetAsDocVariant(const aName: RawUtf8;
@@ -12403,6 +12563,7 @@ type
     function Kind: TDocVariantKind;
     function Model: TDocVariantModel;
     function Len: integer;
+    function Capacity: integer;
     procedure ToJson(W: TJsonWriter; Options: TTextWriterWriteObjectOptions); override;
     function Value: PDocVariantData;
     function AsList: IDocList;
@@ -12461,9 +12622,12 @@ type
     function PopItem(out value: variant; position: integer): boolean; overload;
     function PopItem(out value: IDocDict; position: integer): boolean; overload;
     function Del(position: integer): boolean;
+    function DeleteRange(position, count: PtrInt): PtrInt;
+    function DeleteSeveral(const positions: array of integer): PtrInt;
     function Reduce(const keys: array of RawUtf8): IDocList;
     function Remove(const value: variant): integer; overload;
     function Remove(const value: RawUtf8; caseinsens: boolean): integer; overload;
+    function RemoveAll(const value: variant; caseinsens: boolean): integer;
     procedure Reverse;
     procedure Sort(reverse: boolean; compare: TVariantCompare);
     procedure SortByKeyValue(const key: RawUtf8; reverse: boolean;
@@ -12553,6 +12717,7 @@ type
     {$ifdef HASIMPLICITOPERATOR}
     function GetV(const key: RawUtf8): TDocValue;
     function GetEnumerator: TDocDictEnumerator;
+    function Items: TDocDictEnumerator;
     function Keys: TDocKeyEnumerator;
     function Values: TDocValueEnumerator;
     {$endif HASIMPLICITOPERATOR}
@@ -13087,6 +13252,11 @@ begin
   result := fValue^.VCount;
 end;
 
+function TDocAny.Capacity: integer;
+begin
+  result := fValue^.Capacity;
+end;
+
 procedure TDocAny.ToJson(W: TJsonWriter; Options: TTextWriterWriteObjectOptions);
 begin
   DocVariantType.ToJson(W, PVarData(fValue));
@@ -13480,6 +13650,16 @@ begin
   result := fValue^.Delete(position);
 end;
 
+function TDocList.DeleteRange(position, count: PtrInt): PtrInt;
+begin
+  result := fValue^.DeleteRange(position, count);
+end;
+
+function TDocList.DeleteSeveral(const positions: array of integer): PtrInt;
+begin
+  result := fValue^.DeleteSeveral(pointer(@positions[0]), length(positions));
+end;
+
 function TDocList.Reduce(const keys: array of RawUtf8): IDocList;
 begin
   result := DocList(Model);
@@ -13498,6 +13678,11 @@ begin
   result := Index(value, caseinsens, 0);
   if result >= 0 then
     fValue^.Delete(result);
+end;
+
+function TDocList.RemoveAll(const value: variant; caseinsens: boolean): integer;
+begin
+  result := fValue^.DeleteByValue(value, caseinsens);
 end;
 
 procedure TDocList.Reverse;
@@ -14097,6 +14282,11 @@ begin
   result.Curr.Key.V := pointer(fValue^.VName);
   dec(result.Curr.Value.V); // for the first MoveNext
   dec(result.Curr.Key.V);
+end;
+
+function TDocDict.Items: TDocDictEnumerator;
+begin
+  result := GetEnumerator;
 end;
 
 function TDocDict.Keys: TDocKeyEnumerator;

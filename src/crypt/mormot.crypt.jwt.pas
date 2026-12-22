@@ -131,6 +131,8 @@ type
     /// match the jrcJwtID "jti" claim 64-bit desobfuscated value
     // - is not decoded if joNoJwtIDCheck option was defined
     id: TSynUniqueIdentifierBits;
+    /// internal cache context: exclusions supplied to Verify()
+    cacheexcluded: TJwtClaims;
   end;
 
   /// pointer to a JWT decoded content, as processed by TJwtAbstract
@@ -192,9 +194,12 @@ type
     fCache: TSynDictionary; // TRawUtf8DynArray/TJwtContentDynArray
     procedure SetCacheTimeoutSeconds(value: integer); virtual;
     procedure SetCacheResults(res: TJwtResults);
+    procedure SetOptions(value: TJwtOptions);
+    procedure SetVerifyTimeToleranceSeconds(value: integer);
     function PayloadToJson(const DataNameValue: array of const;
       const Issuer, Subject, Audience: RawUtf8; NotBefore: TDateTime;
       ExpirationMinutes: cardinal): RawUtf8; virtual;
+    function GetCurrentUnixTime: TUnixTime; virtual; // for testing
     function CheckAgainstActualTimestamp(var Jwt: TJwtContent): boolean;
     procedure ParsePayload(P: PUtf8Char; var Jwt: TJwtContent;
       excluded: TJwtClaims);
@@ -301,7 +306,7 @@ type
       read fAlgorithm;
     /// allow to tune the Verify and Compute method process
     property Options: TJwtOptions
-      read fOptions write fOptions;
+      read fOptions write SetOptions;
     /// the JWT Registered Claims, as implemented by this instance
     // - Verify() method will ensure all claims are defined in the payload,
     // then fill TJwtContent.reg[] with all corresponding values
@@ -313,7 +318,7 @@ type
     /// allow to relax the "exp" and "nbf" claims against current timestamp
     // - default is 30 seconds, to allow small clock sync issue between nodes
     property VerifyTimeToleranceSeconds: integer
-      read fVerifyTimeToleranceSeconds write fVerifyTimeToleranceSeconds;
+      read fVerifyTimeToleranceSeconds write SetVerifyTimeToleranceSeconds;
     /// the audience string values associated with this instance
     // - will be checked by Verify() method, and set in TJwtContent.audience
     property Audience: TRawUtf8DynArray
@@ -326,7 +331,9 @@ type
     property CacheTimeoutSeconds: integer
       read fCacheTimeoutSeconds write SetCacheTimeoutSeconds;
     /// which TJwtContent.result should be stored in in-memory cache
-    // - default is [jwtValid] but you may also include jwtInvalidSignature
+    // - default is [jwtValid, jwtNotBeforeFailed]
+    // - cached temporal failures are rechecked before signature verification
+    // - you may also include jwtInvalidSignature
     // if signature checking uses a lot of resources
     // - only used if CacheTimeoutSeconds>0
     property CacheResults: TJwtResults
@@ -1029,6 +1036,24 @@ begin
   SetCacheTimeoutSeconds(fCacheTimeoutSeconds);
 end;
 
+procedure TJwtAbstract.SetOptions(value: TJwtOptions);
+begin
+  if value = fOptions then
+    exit;
+  fOptions := value;
+  fCache.DeleteAll;
+end;
+
+procedure TJwtAbstract.SetVerifyTimeToleranceSeconds(value: integer);
+begin
+  if value < 0 then
+    value := 0; // normalize
+  if value = fVerifyTimeToleranceSeconds then
+    exit;
+  fVerifyTimeToleranceSeconds := value;
+  fCache.DeleteAll;
+end;
+
 procedure TJwtAbstract.Verify(const Token: RawUtf8; out Jwt: TJwtContent;
   ExcludedClaims: TJwtClaims);
 var
@@ -1043,21 +1068,36 @@ begin
   fromcache := false;
   if fCache <> nil then
   begin
-    fromcache := fCache.FindAndCopy(Token, Jwt); // may have jwtNotBeforeFailed
+    fromcache := fCache.FindAndCopy(Token, Jwt) and // may have jwtNotBeforeFailed
+                 (Jwt.cacheexcluded = ExcludedClaims);
     fCache.DeleteDeprecated;
   end;
-  if not fromcache then
-    Parse(Token, Jwt, @headpayload, @signature, ExcludedClaims);
-  if Jwt.result in [jwtValid, jwtNotBeforeFailed] then
-    if CheckAgainstActualTimestamp(Jwt) and
-       not fromcache then
-      // depending on the algorithm used
-      Jwt.result := CheckSignature(@headpayload, signature{%H-});
-  if not fromcache and
-     (self <> nil) and
-     (fCache <> nil) and
+  if fromcache then
+    case Jwt.result of
+      jwtValid:
+        begin
+          CheckAgainstActualTimestamp(Jwt);
+          exit;
+        end;
+      jwtNotBeforeFailed,
+      jwtExpired,
+      jwtInvalidIssuedAt:
+        if not CheckAgainstActualTimestamp(Jwt) then
+          exit;
+    else
+      exit;
+    end;
+  // a cached temporal rejection has not necessarily been authenticated
+  Parse(Token, Jwt, @headpayload, @signature, ExcludedClaims);
+  if (Jwt.result = jwtValid) and
+     CheckAgainstActualTimestamp(Jwt) then
+    Jwt.result := CheckSignature(@headpayload, signature{%H-});
+  if (fCache <> nil) and
      (Jwt.result in fCacheResults) then
-    fCache.Add(Token, Jwt);
+  begin
+    Jwt.cacheexcluded := ExcludedClaims;
+    fCache.AddOrUpdate(Token, Jwt);
+  end;
 end;
 
 function TJwtAbstract.Verify(const Token: RawUtf8): TJwtResult;
@@ -1079,37 +1119,51 @@ begin
   FastAssignNew(result);
 end;
 
+function TJwtAbstract.GetCurrentUnixTime: TUnixTime;
+begin
+  result := UnixTimeUtc;
+end;
+
 function TJwtAbstract.CheckAgainstActualTimestamp(var Jwt: TJwtContent): boolean;
 var
-  nowunix, unix, tolerance: cardinal;
+  nowunix, unix, tolerance: PtrUInt; // assume 64-bit only in 2038
 begin
   if [jrcExpirationTime, jrcNotBefore, jrcIssuedAt] * Jwt.claims <> [] then
   begin
     result := false;
     tolerance := fVerifyTimeToleranceSeconds;
-    nowunix := UnixTimeUtc; // validate against actual timestamp
-    // ToCardinal(..., {tolerant=}true) since RFC 7519 allows fractional dates
+    nowunix := GetCurrentUnixTime; // validate against actual timestamp
+    // tolerant GetCardinal() since RFC 7519 allows fractional dates
     if jrcExpirationTime in Jwt.claims then
-      if not ToCardinal(Jwt.reg[jrcExpirationTime], unix, 0, true) or
+    begin
+      unix := GetCardinal(pointer(Jwt.reg[jrcExpirationTime]));
+      if (unix < UNIXTIME_MINIMAL) or
          (nowunix > {%H-}unix + tolerance) then
       begin
         Jwt.result := jwtExpired;
         exit;
       end;
+    end;
     if jrcNotBefore in Jwt.claims then
-      if not ToCardinal(Jwt.reg[jrcNotBefore], unix, 0, true) or
+    begin
+      unix := GetCardinal(pointer(Jwt.reg[jrcNotBefore]));
+      if (unix < UNIXTIME_MINIMAL) or
          (nowunix + tolerance < unix) then
       begin
         Jwt.result := jwtNotBeforeFailed;
         exit;
       end;
+    end;
     if jrcIssuedAt in Jwt.claims then
-      if not ToCardinal(Jwt.reg[jrcIssuedAt], unix, 0, true) or
+    begin
+      unix := GetCardinal(pointer(Jwt.reg[jrcIssuedAt]));
+      if (unix < UNIXTIME_MINIMAL) or
          (nowunix + tolerance < unix)then
       begin
         Jwt.result := jwtInvalidIssuedAt;
         exit;
       end;
+    end;
   end;
   result := true;
   Jwt.result := jwtValid;

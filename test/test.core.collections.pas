@@ -30,6 +30,7 @@ uses
   mormot.core.data,
   mormot.core.collections,
   mormot.core.perf,
+  mormot.core.log,
   mormot.core.test;
 
 type
@@ -38,6 +39,9 @@ type
   protected
     procedure TestOne<T>(const li: IList<T>);
     procedure RunBenchmark(Sender: TObject);
+    procedure DoIListSlow(Sender: TObject);
+    procedure DoIListBulkDelete;
+    procedure DoIKeyValueBulkDelete;
   published
     procedure _IList;
     procedure _IKeyValue;
@@ -193,6 +197,48 @@ type
   end;
 
 procedure TTestCoreCollections._IList;
+begin
+  // background run of the main IList<> validation code
+  Run(DoIListSlow, self, 'IList', true, true, false);
+  // validate and benchmark all main types using a generic sub method
+  // call NewList<> here to circumvent FPC_64 internal error 2010021502 :(
+  // - error appears only if T is coming through TestOne<T> generic method
+  // - direct call of factory methods from here works fine (as in normal code),
+  // and ensures early specifialization is triggered even on FPC x86_64/aarch64
+  TestOne<byte>(Collections.NewList<byte>);
+  TestOne<word>(Collections.NewList<word>);
+  TestOne<integer>(Collections.NewList<integer>);
+  TestOne<cardinal>(Collections.NewList<cardinal>);
+  TestOne<Int64>(Collections.NewList<Int64>);
+  TestOne<QWord>(Collections.NewList<QWord>);
+  TestOne<Single>(Collections.NewList<single>);
+  TestOne<Double>(Collections.NewList<double>);
+  TestOne<TDateTime>(Collections.NewList<TDateTime>);
+  TestOne<RawUtf8>(Collections.NewList<RawUtf8>);
+  {$ifdef OSWINDOWS} // OleString on Windows only -> = UnicodeString on POSIX
+  // disabled since SPECIALIZE_WSTRING is not set
+  //TestOne<WideString>(Collections.NewList<WideString>);
+  // note: WideString (BSTR API) is way slower than UnicodeString or RawUtf8
+  {$endif OSWINDOWS}
+  {$ifdef HASVARUSTRING}
+  TestOne<UnicodeString>(Collections.NewList<UnicodeString>);
+  {$endif HASVARUSTRING}
+  TestOne<Variant>(Collections.NewList<Variant>);
+  {$ifdef TESTHASH128}
+  TestOne<THash128>({$ifdef SPECIALIZE_HASH}
+                    Collections.NewList<THash128>
+                    {$else}
+                    Collections.NewPlainList<THash128>
+                    {$endif SPECIALIZE_HASH});
+  TestOne<TGuid>({$ifdef SPECIALIZE_HASH}
+                 Collections.NewList<TGuid>
+                 {$else}
+                 Collections.NewPlainList<TGuid>
+                 {$endif SPECIALIZE_HASH});
+  {$endif TESTHASH128}
+end;
+
+procedure TTestCoreCollections.DoIListSlow(Sender: TObject);
 const
   MAX = 1000; // not too big since here we validate also brute force searches
 var
@@ -261,6 +307,42 @@ begin
   CheckEqual(li.ToJson, '[1,3,7]');
   Check(li.TryFromBinary(bin), 'bin');
   CheckEqual(li.ToJson, '[1,2,3,4,5]');
+  li := Collections.NewList<integer>([loCreateUniqueIndex]);
+  Check(li.TryFromJson('[1,3,7]'));
+  CheckEqual(li.IndexOf(3), 1);
+  CheckEqual(li.Add(3), 1);
+  CheckEqual(li.Count, 3);
+  Check(li.TryFromBinary(bin));
+  CheckEqual(li.IndexOf(2), 1);
+  CheckEqual(li.Add(2), 1);
+  CheckEqual(li.Count, 5);
+  CheckEqual(li.IndexOf(7), -1);
+  Check(li.TryFromJson('[]'));
+  CheckEqual(li.Count, 0);
+  CheckEqual(li.IndexOf(2), -1);
+  CheckEqual(li.Add(2), 0);
+  Check(not li.TryFromJson('[1,3,3,7]'));
+  CheckEqual(li.Count, 0);
+  CheckEqual(li.IndexOf(3), -1);
+  CheckEqual(li.Add(3), 0);
+  CheckEqual(li.Add(3), 0);
+  CheckEqual(li.Count, 1);
+  Check(li.TryFromBinary(bin));
+  CheckEqual(li.IndexOf(5), 4);
+  // serialize duplicates from a regular list
+  li := Collections.NewList<integer>;
+  Check(li.TryFromJson('[1,3,3,7]'));
+  CheckEqual(li.Count, 4);
+  bin := li.ToBinary;
+  li := Collections.NewList<integer>([loCreateUniqueIndex]);
+  CheckEqual(li.Add(42), 0);
+  Check(not li.TryFromBinary(bin));
+  CheckEqual(li.Count, 0);
+  CheckEqual(li.IndexOf(42), -1);
+  CheckEqual(li.IndexOf(3), -1);
+  CheckEqual(li.Add(3), 0);
+  CheckEqual(li.Add(3), 0);
+  CheckEqual(li.Count, 1);
   // manual IList<double> validation
   ld := Collections.NewList<double>;
   for d in ld do
@@ -414,42 +496,420 @@ begin
     Check(lr[i].TestName = 'n');
   for i := 0 to lr.Count - 1 do
     CheckEqual(StrToInt(lr[i].Error), i);
-  // validate and benchmark all main types using a generic sub method
-  // call NewList<> here to circumvent FPC_64 internal error 2010021502 :(
-  // - error appears only if T is coming through TestOne<T> generic method
-  // - direct call of factory methods from here works fine (as in normal code),
-  // and ensures early specifialization is triggered even on FPC x86_64/aarch64
-  TestOne<byte>(Collections.NewList<byte>);
-  TestOne<word>(Collections.NewList<word>);
-  TestOne<integer>(Collections.NewList<integer>);
-  TestOne<cardinal>(Collections.NewList<cardinal>);
-  TestOne<Int64>(Collections.NewList<Int64>);
-  TestOne<QWord>(Collections.NewList<QWord>);
-  TestOne<Single>(Collections.NewList<single>);
-  TestOne<Double>(Collections.NewList<double>);
-  TestOne<TDateTime>(Collections.NewList<TDateTime>);
-  TestOne<RawUtf8>(Collections.NewList<RawUtf8>);
-  {$ifdef OSWINDOWS} // OleString on Windows only -> = UnicodeString on POSIX
-  // disabled since SPECIALIZE_WSTRING is not set
-  //TestOne<WideString>(Collections.NewList<WideString>);
-  // note: WideString (BSTR API) is way slower than UnicodeString or RawUtf8
-  {$endif OSWINDOWS}
-  {$ifdef HASVARUSTRING}
-  TestOne<UnicodeString>(Collections.NewList<UnicodeString>);
-  {$endif HASVARUSTRING}
-  TestOne<Variant>(Collections.NewList<Variant>);
-  {$ifdef TESTHASH128}
-  TestOne<THash128>({$ifdef SPECIALIZE_HASH}
-                    Collections.NewList<THash128>
-                    {$else}
-                    Collections.NewPlainList<THash128>
-                    {$endif SPECIALIZE_HASH});
-  TestOne<TGuid>({$ifdef SPECIALIZE_HASH}
-                 Collections.NewList<TGuid>
-                 {$else}
-                 Collections.NewPlainList<TGuid>
-                 {$endif SPECIALIZE_HASH});
-  {$endif TESTHASH128}
+  DoIListBulkDelete;
+end;
+
+var
+  BulkDeleteDestroyed: integer;
+
+type
+  TBulkDeleteObject = class(TObject)
+  public
+    destructor Destroy; override;
+  end;
+
+destructor TBulkDeleteObject.Destroy;
+begin
+  inc(BulkDeleteDestroyed);
+  inherited Destroy;
+end;
+
+procedure TTestCoreCollections.DoIListBulkDelete;
+var
+  indexed, weak, raised, bak: boolean;
+  pass, n, i, j, expected: integer;
+  li: IList<integer>;
+  lu: IList<RawUtf8>;
+  lo: IList<TBulkDeleteObject>;
+  refs: array[0..39] of TBulkDeleteObject;
+  snapshot: TArray<RawUtf8>;
+  objects: TArray<TBulkDeleteObject>;
+  lr: IList<TSynTestFailed>;
+  r: TSynTestFailed;
+  a: TIntegerDynArray;
+  da: TDynArray;
+  dh: TDynArrayHashed;
+  timer: TPrecisionTimer;
+  indexes: array[0..99] of integer;
+  method: integer;
+begin
+  // exercise both hash widths (where supported), and plain lists
+  for indexed := false to true do
+    for pass := 0 to ord(indexed) do
+    begin
+      if pass = 0 then
+        n := 128
+      else
+        n := 70000;
+      if indexed then
+        li := Collections.NewList<integer>([loCreateUniqueIndex])
+      else
+        li := Collections.NewList<integer>;
+      li.Capacity := n;
+      for i := 0 to n - 1 do
+        li.Add(i);
+      li.Sort;
+      Check(li.Sorted);
+      CheckEqual(li.DeleteRange(-1, 1), 0);
+      CheckEqual(li.DeleteRange(0, -1), 0);
+      CheckEqual(li.DeleteRange(n - 1, 2), 0);
+      CheckEqual(li.DeleteRange(n, 0), 0);
+      CheckEqual(li.DeleteSeveral(nil, 1), 0);
+      CheckEqual(li.DeleteSeveral([]), 0);
+      CheckEqual(li.DeleteSeveral([0, 0]), 0);
+      CheckEqual(li.DeleteSeveral([2, 1]), 0);
+      CheckEqual(li.DeleteSeveral([-1, 2]), 0);
+      CheckEqual(li.DeleteSeveral([0, n]), 0);
+      CheckEqual(li.Count, n);
+      for i := 0 to n - 1 do
+        CheckEqual(li[i], i);
+      if indexed then
+      begin
+        bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+        raised := false;
+        try
+          li.Count := n + 1;
+        except
+          on EIList do
+            raised := true;
+        end;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+        Check(raised, 'indexed Count cannot grow');
+        CheckEqual(li.Count, n);
+      end;
+
+      // sparse scattered deletion (mapping), then head/middle/tail ranges
+      indexes[0] := 1;
+      indexes[1] := n - 2;
+      CheckEqual(li.DeleteSeveral(pointer(@indexes), 2), 2);
+      CheckEqual(li.IndexOf(1), -1);
+      CheckEqual(li.IndexOf(n - 2), -1);
+      CheckEqual(li.DeleteRange(0, 2), 2); // 0, 2
+      CheckEqual(li.DeleteRange(1, 2), 2); // 4, 5
+      CheckEqual(li.DeleteRange(li.Count - 1, 1), 1); // n-1
+      Check(li.Delete(0)); // 3, also indexed single deletion
+      Check(not li.Delete(-1));
+      CheckEqual(li.Count, n - 8);
+      Check(li.Sorted);
+      for i := 0 to li.Count - 1 do
+      begin
+        CheckEqual(li[i], i + 6);
+        if indexed or (n < 1000) then
+          CheckEqual(li.IndexOf(i + 6), i);
+      end;
+      // dense contiguous deletion (rehash), then dense scattered
+      CheckEqual(li.DeleteRange(2, li.Count - 5), n - 13);
+      CheckEqual(li.Count, 5);
+      CheckEqual(li[0], 6);
+      CheckEqual(li[1], 7);
+      CheckEqual(li[2], n - 5);
+      CheckEqual(li[4], n - 3);
+      CheckEqual(li.DeleteSeveral([1, 3]), 2);
+      CheckEqual(li.Count, 3);
+      CheckEqual(li[0], 6);
+      CheckEqual(li[1], n - 5);
+      CheckEqual(li[2], n - 3);
+      for i := 0 to li.Count - 1 do
+        CheckEqual(li.IndexOf(li[i]), i);
+      CheckEqual(li.IndexOf(7), -1);
+      CheckEqual(li.Add(7), 3);
+      if indexed then
+        CheckEqual(li.Add(7), 3);
+      CheckEqual(li.DeleteSeveral([0, 1, 2, 3]), 4);
+      CheckEqual(li.Count, 0);
+      CheckEqual(li.IndexOf(7), -1);
+      CheckEqual(li.Add(7), 0);
+      CheckEqual(li.DeleteRange(0, 1), 1);
+      CheckEqual(li.Count, 0);
+    end;
+
+  // shared managed array: both compaction paths preserve its snapshot
+  lu := Collections.NewList<RawUtf8>([loCreateUniqueIndex, loCaseInsensitive]);
+  for i := 0 to 99 do
+    lu.Add('key' + UInt32ToUtf8(i));
+  snapshot := lu.AsArray;
+  CheckEqual(lu.DeleteSeveral([1, 3]), 2);
+  CheckEqual(lu.DeleteRange(1, 2), 2); // keys 2 and 4
+  CheckEqual(lu.IndexOf('KEY2'), -1);
+  CheckEqual(lu.IndexOf('KEY5'), 1);
+  CheckEqual(lu.Add('KEY5'), 1);
+  CheckEqual(lu.Count, 96);
+  for i := 0 to high(snapshot) do
+    CheckEqual(snapshot[i], 'key' + UInt32ToUtf8(i));
+  CheckEqual(snapshot[99], 'key99');
+  snapshot := lu.AsArray; // share the new array for a range deletion
+  CheckEqual(lu.DeleteRange(0, 2), 2);
+  CheckEqual(lu.IndexOf('KEY6'), 0);
+  CheckEqual(snapshot[0], 'key0');
+  CheckEqual(snapshot[1], 'key5');
+  lu.Clear;
+  CheckEqual(snapshot[95], 'key99');
+  snapshot := nil;
+
+  // Count and Capacity truncation, including COW and indexed tail removal
+  for indexed := false to true do
+  begin
+    if indexed then
+      lu := Collections.NewList<RawUtf8>([loCreateUniqueIndex])
+    else
+      lu := Collections.NewList<RawUtf8>;
+    lu.Capacity := 64;
+    for i := 0 to 9 do
+      lu.Add(UInt32ToUtf8(i));
+    lu.Sort;
+    snapshot := lu.AsArray;
+    lu.Count := 9;
+    CheckEqual(lu.Count, 9);
+    Check(lu.Sorted);
+    CheckEqual(lu.IndexOf('9'), -1);
+    CheckEqual(snapshot[9], '9');
+    lu.Capacity := 8;
+    CheckEqual(lu.Count, 8);
+    CheckEqual(lu.Capacity, 8);
+    CheckEqual(lu.IndexOf('8'), -1);
+    CheckEqual(lu.IndexOf('7'), 7);
+    CheckEqual(snapshot[8], '8');
+    CheckEqual(lu.Add('8'), 8);
+    if not indexed then
+    begin
+      lu.Count := 8;
+      lu.Count := 9;
+      CheckEqual(lu[8], ''); // truncated managed tail has been finalized
+    end;
+    lu.Count := 0;
+    CheckEqual(lu.Count, 0);
+    CheckEqual(lu.Add('8'), 0);
+    snapshot := nil;
+  end;
+
+  // value-based bulk removal: one original match per requested value
+  li := Collections.NewList<integer>;
+  li.Add(1);
+  li.Add(2);
+  li.Add(1);
+  li.Add(3);
+  li.Add(1);
+  CheckEqual(li.RemoveSeveral([]), 0);
+  CheckEqual(li.RemoveSeveral([2, 1, 1, -1]), 2);
+  CheckEqual(li.Count, 3);
+  CheckEqual(li[0], 1);
+  CheckEqual(li[1], 3);
+  CheckEqual(li[2], 1);
+  CheckEqual(li.RemoveAll(1), 2);
+  CheckEqual(li.RemoveAll(1), 0);
+  CheckEqual(li.Count, 1);
+  CheckEqual(li[0], 3);
+  CheckEqual(li.RemoveSeveral([3]), 1);
+  CheckEqual(li.Count, 0);
+
+  // case-insensitive comparison and shared managed array
+  for indexed := false to true do
+  begin
+    if indexed then
+      lu := Collections.NewList<RawUtf8>([loCreateUniqueIndex, loCaseInsensitive])
+    else
+      lu := Collections.NewList<RawUtf8>([loCaseInsensitive]);
+    for i := 0 to 39 do
+      lu.Add('key' + UInt32ToUtf8(i));
+    snapshot := lu.AsArray;
+    CheckEqual(lu.RemoveSeveral(['KEY2', 'key0', 'key2', 'absent']), 2);
+    CheckEqual(lu.IndexOf('KEY2'), -1);
+    CheckEqual(lu.IndexOf('KEY3'), 1);
+    CheckEqual(lu.RemoveAll('KEY3'), 1);
+    CheckEqual(lu.RemoveAll('KEY3'), 0);
+    CheckEqual(lu.Add('KEY2'), 37);
+    CheckEqual(snapshot[0], 'key0');
+    CheckEqual(snapshot[2], 'key2');
+    CheckEqual(snapshot[39], 'key39');
+    snapshot := nil;
+  end;
+  // no explicit comparer: fall back to RTTI as IndexOf() does
+  lu := Collections.NewList<RawUtf8>;
+  lu.Add('one');
+  lu.Add('two');
+  lu.Add('one');
+  lu.Comparer := nil;
+  CheckEqual(lu.RemoveAll('one'), 2);
+  CheckEqual(lu.Count, 1);
+  CheckEqual(lu[0], 'two');
+
+  // managed record finalization
+  lr := Collections.NewPlainList<TSynTestFailed>;
+  for i := 0 to 4 do
+  begin
+    r.TestName := 'item';
+    r.Error := IntToStr(i);
+    lr.Add(r);
+  end;
+  CheckEqual(lr.DeleteRange(1, 2), 2);
+  Check(lr[1].Error = '3', 'lr1');
+  CheckEqual(lr.DeleteSeveral([0, 2]), 2);
+  Check(lr[0].Error = '3', 'lr0');
+  lr := nil;
+
+  // owned objects and weak references, including rejection of shared
+  // owned arrays BEFORE modifying the hash table
+  for weak := false to true do
+  begin
+    BulkDeleteDestroyed := 0;
+    if weak then
+      lo := Collections.NewList<TBulkDeleteObject>([loCreateUniqueIndex, loNoFinalize])
+    else
+      lo := Collections.NewList<TBulkDeleteObject>([loCreateUniqueIndex]);
+    for i := 0 to high(refs) do
+    begin
+      refs[i] := TBulkDeleteObject.Create;
+      lo.Add(refs[i]);
+    end;
+    if not weak then
+    begin
+      objects := lo.AsArray;
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        raised := false;
+        try
+          lo.DeleteRange(1, 1);
+        except
+          on EDynArray do
+            raised := true;
+        end;
+        Check(raised, 'shared owned array');
+        CheckEqual(lo.Count, length(refs));
+        CheckEqual(lo.IndexOf(refs[1]), 1);
+        raised := false;
+        try
+          lo.DeleteSeveral([1, 3]); // sparse mapped path must also fail safely
+        except
+          on EDynArray do
+            raised := true;
+        end;
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      end;
+      Check(raised, 'shared owned array, scattered deletion');
+      CheckEqual(lo.Count, length(refs));
+      CheckEqual(lo.IndexOf(refs[1]), 1);
+      CheckEqual(lo.IndexOf(refs[3]), 3);
+      objects := nil;
+    end;
+    CheckEqual(lo.DeleteRange(1, 2), 2);
+    CheckEqual(lo.Count, length(refs) - 2);
+    Check(lo[1] = refs[3]);
+    CheckEqual(lo.DeleteSeveral([0, 2]), 2);
+    Check(lo[0] = refs[3]);
+    CheckEqual(lo.IndexOf(refs[3]), 0);
+    CheckEqual(BulkDeleteDestroyed, 4 * ord(not weak));
+    CheckEqual(lo.RemoveSeveral([refs[5], refs[6], refs[5]]), 2);
+    CheckEqual(lo.RemoveAll(refs[7]), 1);
+    CheckEqual(BulkDeleteDestroyed, 7 * ord(not weak));
+    lo := nil;
+    if weak then
+      for i := 0 to high(refs) do
+        refs[i].Free;
+    CheckEqual(BulkDeleteDestroyed, length(refs));
+  end;
+
+  // direct core APIs, without an external count
+  SetLength(a, 40);
+  for i := 0 to high(a) do
+    a[i] := i;
+  dh.Init(TypeInfo(TIntegerDynArray), a);
+  dh.ForceReHash;
+  CheckEqual(dh.DeleteRange(2, 3, false), 3);
+  CheckEqual(dh.DeleteRange(37, 1, false), 0);
+  for i := 0 to 39 do
+  begin
+    expected := i;
+    if (i >= 2) and (i <= 4) then
+      expected := -1
+    else if i > 4 then
+      dec(expected, 3);
+    CheckEqual(dh.FindHashed(i), expected);
+  end;
+  CheckEqual(dh.DeleteRange(0, 30), 30); // explicit full rehash path
+  CheckEqual(length(a), 7);
+  for i := 33 to 39 do
+    CheckEqual(dh.FindHashed(i), i - 33);
+  a := nil;
+
+  // small measured comparison: physical deletion only; allocation/setup
+  // excluded, same contiguous range and post-deletion checks for each method
+  for i := 0 to high(indexes) do
+    indexes[i] := 5000 + i;
+  for method := 0 to 2 do
+  begin
+    SetLength(a, 10000);
+    for i := 0 to high(a) do
+      a[i] := i;
+    da.Init(TypeInfo(TIntegerDynArray), a);
+    timer.Start;
+    case method of
+      0:
+        for j := high(indexes) downto 0 do
+          da.Delete(indexes[j]);
+      1:
+        da.DeleteSeveral(pointer(@indexes), length(indexes));
+      2:
+        da.DeleteRange(indexes[0], length(indexes));
+    end;
+    NotifyTestSpeed('bulk delete method %', [method], length(indexes), 0,
+      @timer, {onlylog=}true);
+    CheckEqual(length(a), 9900);
+    for i := 0 to high(a) do
+      if i < 5000 then
+        CheckEqual(a[i], i)
+      else
+        CheckEqual(a[i], i + 100);
+    a := nil;
+  end;
+end;
+
+procedure TTestCoreCollections.DoIKeyValueBulkDelete;
+var
+  di: IKeyValue<integer, Int64>;
+  du: IKeyValue<RawUtf8, RawUtf8>;
+  i, j: integer;
+  v: RawUtf8;
+begin
+  di := Collections.NewKeyValue<integer, Int64>([kvoThreadSafe]);
+  for i := 0 to 99 do
+    di.Add(i, Int64(i) * 100);
+  CheckEqual(di.RemoveSeveral([]), 0);
+  CheckEqual(di.RemoveSeveral([99, 2, 0, 2, -1]), 3);
+  CheckEqual(di.Count, 97);
+  CheckEqual(di.RemoveSeveral([0, 2, 99]), 0);
+  di.ReadLock;
+  try
+    j := 0;
+    for i := 0 to 99 do
+      if (i <> 0) and (i <> 2) and (i <> 99) then
+      begin
+        CheckEqual(di.Key[j], i);
+        CheckEqual(di.Value[j], Int64(i) * 100);
+        inc(j);
+      end;
+  finally
+    di.ReadUnLock;
+  end;
+  Check(di.TryAdd(2, 123));
+  CheckEqual(di[2], 123);
+  CheckEqual(di.RemoveSeveral([2]), 1);
+  Check(not di.ContainsKey(2));
+
+  du := Collections.NewKeyValue<RawUtf8, RawUtf8>([kvoKeyCaseInsensitive]);
+  du.Add('Alpha', 'one');
+  du.Add('Beta', 'two');
+  du.Add('Gamma', 'three');
+  CheckEqual(du.RemoveSeveral(['BETA', 'alpha', 'beta', 'missing']), 2);
+  CheckEqual(du.Count, 1);
+  Check(du.TryGetValue('GAMMA', v));
+  CheckEqual(v, 'three');
+  CheckEqual(du.RemoveSeveral(['gamma']), 1);
+  CheckEqual(du.Count, 0);
+  Check(du.TryAdd('beta', 'again'));
+  CheckEqual(du['BETA'], 'again');
 end;
 
 procedure TTestCoreCollections._IKeyValue;
@@ -617,6 +1077,7 @@ begin
   Check(ui.TryGetValue('abc', i));
   CheckEqual(i, 10);
   CheckEqual(ui.Count, 2);
+  DoIKeyValueBulkDelete;
 end;
 
 

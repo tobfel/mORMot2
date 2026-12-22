@@ -2476,9 +2476,7 @@ end;
 
 function TSynNameValue.DeleteByValue(const aValue: RawUtf8; Limit: integer): integer;
 begin
-  result := PDynArray(@DynArray)^.FindAndDeleteAll(aValue, CompByValue, Limit);
-  if result > 0 then
-    DynArray.ForceReHash; // required after direct DynArray.Delete()
+  result := DynArray.FindAndDeleteAll(aValue, CompByValue, Limit);
 end;
 
 function TSynNameValue.Value(const aName: RawUtf8; const aDefaultValue: RawUtf8): RawUtf8;
@@ -3812,8 +3810,8 @@ begin
     end
     else if aText > txtend then
       break;
-    // Android64 may use tagged pointers with the top bit set (e.g. B400...).
-    // A valid retry address must not be tested as a signed PtrInt.
+    // Android64 may use tagged pointers with the top bit set (e.g. B400...):
+    // a valid retry address must not be tested as a signed PtrInt
     if (txtretry <> nil) and
        (txtretry <= txtend + 1) then
     begin
@@ -6957,6 +6955,7 @@ var
 begin
   s := sBegin;
   subdomains := 1;
+  c := #0;
   if P <> nil then
     repeat
       c := P^;
@@ -7038,6 +7037,7 @@ begin
       end;
     until false;
   result := (s = sSubDomain) and
+            (c = #0) and
             (subdomains >= 2);
 end;
 

@@ -122,11 +122,20 @@ type
     // - use ExportServerGlobalLibraryRequest/TRestClientLibraryRequest for communication
     // - without any SQLite3 engine linked
     procedure _TRestServerFullMemory;
+    /// exercise bulk DELETE batches and sequential fallback
+    procedure _BulkBatchDelete;
   end;
 
 implementation  
 
 type
+  TOrmBatchDelete = class(TOrm)
+  protected
+    fName: RawUtf8;
+  published
+    property Name: RawUtf8 read fName write fName stored AS_UNIQUE;
+  end;
+
   TOrmJson = class(TOrm)
   protected
     fJson: RawJson;
@@ -168,6 +177,133 @@ begin
   Check(U.Address = 'addr');
   Check(U.Port = '');
   Check(U.Root = '');
+end;
+
+procedure TTestOrmCore._BulkBatchDelete;
+var
+  Model: TOrmModel;
+  Server: TRestServerFullMemory;
+  Rec: TOrmBatchDelete;
+  Batch: TRestBatch;
+  IDs: TIDDynArray;
+  i: integer;
+  bak: boolean;
+begin
+  Model := TOrmModel.Create([TOrmBatchDelete]);
+  try
+    Server := TRestServerFullMemory.Create(Model);
+    try
+      Rec := TOrmBatchDelete.Create;
+      try
+        for i := 1 to 128 do
+        begin
+          Rec.Name := Int32ToUtf8(i);
+          CheckEqual(Server.Orm.Add(Rec, true), i);
+        end;
+        // two transaction chunks; reverse batch order; reuse a UNIQUE value
+        Batch := TRestBatch.Create(Server.Orm, TOrmBatchDelete, 23);
+        try
+          for i := 64 downto 25 do
+            Check(Batch.Delete(i) >= 0);
+          Rec.Name := '64';
+          Check(Batch.Add(Rec, true, false, ALL_FIELDS) >= 0);
+          CheckEqual(Server.Orm.BatchSend(Batch, IDs), HTTP_SUCCESS);
+          CheckEqual(length(IDs), 41);
+          for i := 0 to 39 do
+            CheckEqual(IDs[i], HTTP_SUCCESS);
+          CheckEqual(IDs[40], 129);
+        finally
+          Batch.Free;
+        end;
+        CheckEqual(Server.Orm.TableRowCount(TOrmBatchDelete), 89);
+        for i := 1 to 128 do
+          Check(Server.Orm.MemberExists(TOrmBatchDelete, i) =
+            ((i < 25) or (i > 64)));
+        Check(Server.Orm.Retrieve(129, Rec));
+        CheckEqual(Rec.Name, '64');
+        // repeated or absent IDs are not silently deduplicated
+        Batch := TRestBatch.Create(Server.Orm, TOrmBatchDelete, 100);
+        try
+          for i := 1 to 18 do
+            Check(Batch.Delete(i) >= 0);
+          Check(Batch.Delete(1) >= 0);
+          Check(Batch.Delete(9999) >= 0);
+          Check(Batch.Delete(19) >= 0);
+          CheckEqual(Server.Orm.BatchSend(Batch, IDs), HTTP_SUCCESS);
+          CheckEqual(length(IDs), 21);
+          for i := 0 to 17 do
+            CheckEqual(IDs[i], HTTP_SUCCESS);
+          CheckEqual(IDs[18], HTTP_NOTMODIFIED);
+          CheckEqual(IDs[19], HTTP_NOTMODIFIED);
+          CheckEqual(IDs[20], HTTP_SUCCESS);
+        finally
+          Batch.Free;
+        end;
+        CheckEqual(Server.Orm.TableRowCount(TOrmBatchDelete), 70);
+        // native rollback-on-error stops at the failure (no native undo log)
+        Batch := TRestBatch.Create(Server.Orm, TOrmBatchDelete, 100,
+          [boExtendedJson, boRollbackOnError]);
+        try
+          for i := 80 to 96 do
+            Check(Batch.Delete(i) >= 0);
+          Check(Batch.Delete(9999) >= 0);
+          Check(Batch.Delete(97) >= 0);
+          bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+          TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+          try
+            Check(Server.Orm.BatchSend(Batch, IDs) <> HTTP_SUCCESS);
+          finally
+            TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+          end;
+        finally
+          Batch.Free;
+        end;
+        for i := 80 to 96 do
+          Check(not Server.Orm.MemberExists(TOrmBatchDelete, i));
+        Check(Server.Orm.MemberExists(TOrmBatchDelete, 97));
+        CheckEqual(Server.Orm.TableRowCount(TOrmBatchDelete), 53);
+        // sparse, scattered deletions must use the shared index map
+        for i := 130 to 1130 do
+        begin
+          Rec.Name := Int32ToUtf8(i);
+          CheckEqual(Server.Orm.Add(Rec, true), i);
+        end;
+        Batch := TRestBatch.Create(Server.Orm, TOrmBatchDelete, 100);
+        try
+          for i := 0 to 31 do
+            Check(Batch.Delete(130 + i * 3) >= 0);
+          CheckEqual(Server.Orm.BatchSend(Batch, IDs), HTTP_SUCCESS);
+          CheckEqual(length(IDs), 32);
+          for i := 0 to 31 do
+            CheckEqual(IDs[i], HTTP_SUCCESS);
+        finally
+          Batch.Free;
+        end;
+        CheckEqual(Server.Orm.TableRowCount(TOrmBatchDelete), 1022);
+        for i := 130 to 1130 do
+          if (i <= 223) and
+             ((i - 130) mod 3 = 0) then
+            Check(not Server.Orm.MemberExists(TOrmBatchDelete, i))
+          else
+          begin
+            Check(Server.Orm.Retrieve(i, Rec));
+            CheckEqual(Rec.Name, Int32ToUtf8(i));
+          end;
+        // check every deleted UNIQUE key can be reused
+        for i := 0 to 31 do
+        begin
+          Rec.Name := Int32ToUtf8(130 + i * 3);
+          CheckEqual(Server.Orm.Add(Rec, true), 1131 + i);
+        end;
+      finally
+        Rec.Free;
+      end;
+    finally
+      Server.Free;
+    end;
+  finally
+    Model.Free;
+  end;
 end;
 
 procedure TTestOrmCore._TRestServerFullMemory;

@@ -64,10 +64,15 @@ type
   TRestOrmServerFullMemory = class(TRestOrmServer)
   protected
     fFileName: TFileName;
+    fFileSafe: TOSLightLock;
     fBinaryFile: boolean;
+    fSnapshotNeeded: boolean;
     fStaticDataCount: integer;
+    procedure SetFileName(const aFileName: TFileName);
+    procedure SetBinaryFile(aBinaryFile: boolean);
   public
     function GetStorage(aTable: TOrmClass): TRestStorageInMemory;
+    function CanBulkBatchDelete(TableModelIndex: integer): boolean; override;
     /// overridden methods which will call fStaticData[TableModelIndex] directly
     // without the TRestOrmServer overhead
     function EngineAdd(TableModelIndex: integer; const SentData: RawUtf8): TID; override;
@@ -134,20 +139,22 @@ type
     procedure LoadFromFile; virtual;
     /// load the content from the supplied resource
     procedure LoadFromStream(aStream: TStream); virtual;
-    /// write any modification into file
-    // - do nothing if file name was not assigned
+    /// write any modification into file using atomic snapshot replacement
+    // - do nothing if file name was not assigned, or nothing has changed
+    // - serialize concurrent flushes; changes made during a flush remain dirty
+    // - call outside any StorageLock-protected section (e.g. ORM callbacks)
     procedure UpdateToFile; virtual;
     /// clear all internal storage content
     procedure DropDatabase; virtual;
   published
     /// the file name used for data persistence
     property FileName: TFileName
-      read fFileName write fFileName;
+      read fFileName write SetFileName;
     /// set if the file content is to be compressed binary, or standard JSON
     // - it will use TRestStorageInMemory LoadFromJson/LoadFromBinary
     // SaveToJson/SaveToBinary methods for optimized storage
     property BinaryFile: boolean
-      read fBinaryFile write fBinaryFile;
+      read fBinaryFile write SetBinaryFile;
   end;
 
 
@@ -159,12 +166,10 @@ type
   // - this server will use TRestStorageInMemory instances to handle
   // the data in memory, and optionally persist the data on disk as JSON or
   // binary files
-  // - so it will not handle all SQL requests, just basic CRUD commands and
-  // most simple SELECT with a single where clause, on a single table
-  // - at least, it will compile as a TRestServer without complaining for
-  // pure abstract methods; it can be used to host some services if database
-  // and ORM needs are basic (e.g. if only authentication and CRUD are needed),
-  // without the need to link the SQLite3 engine
+  // - supports CRUD and single-table SELECT with AND/OR filters, ID ordering,
+  // LIMIT/OFFSET, COUNT(*) and unfiltered integer MAX() (see TRestStorageInMemory)
+  // - use it for ORM and services, including authentication, without linking
+  // SQLite3; use TRestServerDB for joins or more general SQL processing
   TRestServerFullMemory = class(TRestServer)
   protected
     function GetBinaryFile: boolean;
@@ -211,9 +216,8 @@ type
 // (could be either JSON or compressed Binary format on disk)
 // - you can define a particular external engine by using a custom class -
 // by default, it will create a TRestStorageInMemory instance
-// - this data handles basic REST commands, since no complete SQL interpreter
-// can be implemented by TRestStorage; to provide full SQL process,
-// you should better use a Virtual Table class, inheriting e.g. from
+// - supports CRUD and single-table SELECT as documented in TRestStorageInMemory;
+// for joins and more general SQL processing use a Virtual Table class, e.g.
 // TOrmVirtualTableAutoID associated with TOrmVirtualTableJson/Binary
 // via a Model.VirtualTableRegister() call before TRestServer.Create
 // - you can use this method to change the filename of an existing storage
@@ -260,6 +264,7 @@ constructor TRestOrmServerFullMemory.Create(aRest: TRest);
 var
   t: PtrInt;
 begin
+  fFileSafe.Init;
   inherited Create(aRest); // calls fRest.SetOrmInstance(self)
   // pre-allocate all TRestStorageInMemory instances
   fStaticDataCount := length(fModel.Tables);
@@ -300,8 +305,40 @@ end;
 
 destructor TRestOrmServerFullMemory.Destroy;
 begin
-  UpdateToFile;
-  inherited;
+  try
+    UpdateToFile;
+  finally
+    fFileSafe.Done;
+    inherited;
+  end;
+end;
+
+procedure TRestOrmServerFullMemory.SetFileName(const aFileName: TFileName);
+begin
+  fFileSafe.Lock;
+  try
+    if fFileName <> aFileName then
+    begin
+      fFileName := aFileName;
+      fSnapshotNeeded := true;
+    end;
+  finally
+    fFileSafe.UnLock;
+  end;
+end;
+
+procedure TRestOrmServerFullMemory.SetBinaryFile(aBinaryFile: boolean);
+begin
+  fFileSafe.Lock;
+  try
+    if fBinaryFile <> aBinaryFile then
+    begin
+      fBinaryFile := aBinaryFile;
+      fSnapshotNeeded := true;
+    end;
+  finally
+    fFileSafe.UnLock;
+  end;
 end;
 
 procedure TRestOrmServerFullMemory.DropDatabase;
@@ -402,57 +439,97 @@ var
   S: TStream;
   t: PtrInt;
   modified: boolean;
+  dirty: TBooleanDynArray;
+  store: TRestStorageInMemory;
+  tmp: TFileName;
   timer: TPrecisionTimer;
 begin
-  if (self = nil) or
-     (FileName = '') then
+  if self = nil then
     exit;
-  modified := false;
-  for t := 0 to fStaticDataCount - 1 do
-    if TRestStorageInMemory(fStaticData[t]).Modified then
-    begin
-      modified := true;
-      break;
-    end;
-  if not modified then
-    exit;
-  timer.Start;
-  S := TFileStreamEx.Create(fFileName, fmCreate);
+  fFileSafe.Lock;
   try
-    if fBinaryFile then
-    begin
-      // optimized binary content with SynLZ + variable-length record storage
-      WriteStringToStream(S, ToText(ClassType) + '00');
+    if fFileName = '' then
+      exit;
+    modified := fSnapshotNeeded;
+    if not modified then
       for t := 0 to fStaticDataCount - 1 do
-        with TRestStorageInMemory(fStaticData[t]) do
+        if TRestStorageInMemory(fStaticData[t]).Modified then
         begin
-          // each TOrmClass is stored as SynLZ-compressed binary
-          WriteStringToStream(S, StoredClassRecordProps.SqlTableName);
-          SaveToBinary(S);
+          modified := true;
+          break;
         end;
-    end
-    else
-    begin
-      // [{"AuthUser":[{....},{...}]},{"AuthGroup":[{...},{...}]}]
-      S.WriteBuffer(CHARS[0], 1);
-      for t := 0 to fStaticDataCount - 1 do
-        with TRestStorageInMemory(fStaticData[t]) do
+    if not modified then
+      exit;
+    timer.Start;
+    SetLength(dirty, fStaticDataCount);
+    tmp := fFileName + '.tmp';
+    try
+      S := TFileStreamEx.Create(tmp, fmCreate);
+      try
+        if fBinaryFile then
+          // optimized binary content with SynLZ + variable-length record storage
+          WriteStringToStream(S, ToText(ClassType) + '00')
+        else
+          // [{"AuthUser":[{....},{...}]},{"AuthGroup":[{...},{...}]}]
+          S.WriteBuffer(CHARS[0], 1);
+        for t := 0 to fStaticDataCount - 1 do
         begin
-          S.WriteBuffer(CHARS[1], 2);
-          with StoredClassRecordProps do
-            S.WriteBuffer(pointer(SqlTableName)^, length(SqlTableName));
-          S.WriteBuffer(CHARS[2], 2);
-          SaveToJson(S, true);
-          S.WriteBuffer(CHARS[5], 1);
-          if t < PtrInt(fStaticDataCount - 1) then
-            S.WriteBuffer(CHARS[4], 1);
+          store := TRestStorageInMemory(fStaticData[t]);
+          // consume before serialization: concurrent changes remain dirty
+          // a separate per-table persistence file needs its own dirty flag
+          store.StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'UpdateToFile' {$endif});
+          try
+            dirty[t] := store.Modified and (store.FileName = '');
+            if dirty[t] then
+              store.Modified := false;
+          finally
+            store.StorageUnLock;
+          end;
+          if fBinaryFile then
+          begin
+            WriteStringToStream(S, store.StoredClassRecordProps.SqlTableName);
+            store.SaveToBinary(S);
+          end
+          else
+          begin
+            S.WriteBuffer(CHARS[1], 2);
+            with store.StoredClassRecordProps do
+              S.WriteBuffer(pointer(SqlTableName)^, length(SqlTableName));
+            S.WriteBuffer(CHARS[2], 2);
+            store.SaveToJson(S, true);
+            S.WriteBuffer(CHARS[5], 1);
+            if t < PtrInt(fStaticDataCount - 1) then
+              S.WriteBuffer(CHARS[4], 1);
+          end;
         end;
-      S.WriteBuffer(CHARS[6], 1);
+        if not fBinaryFile then
+          S.WriteBuffer(CHARS[6], 1);
+      finally
+        S.Free;
+      end;
+      if not ReplaceFile(tmp, fFileName) then
+        ERestStorage.RaiseUtf8('%.UpdateToFile: cannot replace %', [self, fFileName]);
+      fSnapshotNeeded := false;
+    except
+      // preserve the previous snapshot and retry consumed changes next time
+      DeleteFile(tmp);
+      for t := 0 to length(dirty) - 1 do
+        if dirty[t] then
+          with TRestStorageInMemory(fStaticData[t]) do
+          begin
+            StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'UpdateToFile' {$endif});
+            try
+              Modified := true;
+            finally
+              StorageUnLock;
+            end;
+          end;
+      raise;
     end;
+    InternalLog('UpdateToFile % done in %', [fFileName, timer.Stop], sllDB);
   finally
-    S.Free;
+    fFileSafe.UnLock;
   end;
-  InternalLog('UpdateToFile % done in %', [fFileName, timer.Stop], sllDB);
 end;
 
 function TRestOrmServerFullMemory.EngineExecute(const aSql: RawUtf8): boolean;
@@ -491,6 +568,11 @@ function TRestOrmServerFullMemory.EngineUpdate(TableModelIndex: integer; ID: TID
   const SentData: RawUtf8): boolean;
 begin
   result := fStaticData[TableModelIndex].EngineUpdate(TableModelIndex, ID, SentData);
+end;
+
+function TRestOrmServerFullMemory.CanBulkBatchDelete(TableModelIndex: integer): boolean;
+begin
+  result := true;
 end;
 
 function TRestOrmServerFullMemory.EngineDelete(TableModelIndex: integer;

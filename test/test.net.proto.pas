@@ -39,6 +39,7 @@ uses
   mormot.crypt.core,
   mormot.crypt.secure,
   mormot.crypt.factory,
+  mormot.crypt.x509,
   mormot.net.tftp.client,
   mormot.net.tftp.server,
   {$ifdef OSPOSIX}
@@ -62,7 +63,6 @@ uses
   mormot.net.acme,
   {$ifdef OSWINDOWS}
   mormot.lib.sspi,
-  mormot.crypt.x509,
   {$endif OSWINDOWS}
   {$ifdef SCHANNEL_VERIFY}
   mormot.crypt.openssl,
@@ -405,7 +405,7 @@ type
     function GetRawTls: pointer;
     function GetRawCert(SignHashName: PRawUtf8): RawByteString;
     function GetRawLocal(SignHashName: PRawUtf8): RawByteString;
-    function VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
+    function VerifiedClientCertificate(Cert: PNetTlsClientCertificate): boolean;
     function Receive(Buffer: pointer; var Length: integer): TNetResult; virtual;
     function ReceivePending: integer;
     function Send(Buffer: pointer; var Length: integer): TNetResult; virtual;
@@ -476,11 +476,11 @@ begin
     SignHashName^ := '';
 end;
 
-function TFakeNetTls.VerifiedClientCertificate(Subject: PRawUtf8): RawByteString;
+function TFakeNetTls.VerifiedClientCertificate(Cert: PNetTlsClientCertificate): boolean;
 begin
-  result := '';
-  if Subject <> nil then
-    Subject^ := '';
+  if Cert <> nil then
+    Finalize(Cert^);
+  result := false;
 end;
 
 function TFakeNetTls.Receive(Buffer: pointer; var Length: integer): TNetResult;
@@ -754,7 +754,7 @@ begin
   TempDir := EnsureDirectoryExists(MakeString([Executable.ProgramFilePath, 'temp']));
   // only these expected errors originate in server-owned worker threads:
   // register before scheduling the tests, remove after all workers are joined
-  TSynLog.Family.ExceptionIgnore.Add(EHttpSocket);
+  TSynLog.Family.ExceptionIgnore.AddSeveral([EHttpSocket, ENetSock, ESizeOverflow]);
   {$ifdef USE_OPENSSL}
   TSynLog.Family.ExceptionIgnore.Add(EOpenSslNetTls);
   {$endif USE_OPENSSL}
@@ -765,7 +765,7 @@ begin
   {$ifdef USE_OPENSSL}
   TSynLog.Family.ExceptionIgnore.Remove(EOpenSslNetTls);
   {$endif USE_OPENSSL}
-  TSynLog.Family.ExceptionIgnore.Remove(EHttpSocket);
+  TSynLog.Family.ExceptionIgnore.RemoveSeveral([EHttpSocket, ENetSock, ESizeOverflow]);
   inherited CleanUp;
 end;
 
@@ -2323,7 +2323,7 @@ type
 procedure TAcmeHttpTestServer.RejectPublish(Client: TAcmeLetsEncryptClient;
   const Credential: TNetTlsCredential);
 begin
-  EAcmeLetsEncrypt.RaiseU('Test publication failure');
+  raise ESynLogSilent.Create('Test publication failure');
 end;
 
 constructor TAcmeHttpTestClient.CreateFixture;
@@ -2441,7 +2441,7 @@ var
   saved, pem1, pem2, key1, key2: RawByteString;
   tls: TNetTlsContext;
   old, current: INetTls;
-  rejected, hasTls: boolean;
+  rejected, hasTls, bak: boolean;
 
   procedure Stage(const Pem, Key: RawByteString);
   begin
@@ -2535,11 +2535,17 @@ begin
     // Corrupt accounts must fail without deleting the original or the domain.
     Check(FileFromString('corrupt-account', accountFile));
     rejected := false;
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
     try
-      acme.LoadFromKeyStoreFolder;
-    except
-      on E: EAcmeLetsEncrypt do
-        rejected := true;
+      try
+        acme.LoadFromKeyStoreFolder;
+      except
+        on E: EAcmeLetsEncrypt do
+          rejected := true;
+      end;
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
     end;
     Check(rejected, 'an unreadable ACME account was silently replaced');
     Check(StringFromFile(accountFile) = 'corrupt-account');
@@ -2570,10 +2576,16 @@ begin
     // A wrong key must fail preparation without changing either deployed file.
     Stage(pem2, key1);
     rejected := false;
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
     try
-      client.InstallCertificate(tmpCert, tmpKey);
-    except
-      rejected := true;
+      try
+        client.InstallCertificate(tmpCert, tmpKey);
+      except
+        rejected := true;
+      end;
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
     end;
     Check(rejected, 'ACME accepted a mismatched private key');
     Check(StringFromFile(certFile) = pem1);
@@ -2586,7 +2598,7 @@ begin
       try
         client.InstallCertificate(tmpCert, tmpKey);
       except
-        on E: EAcmeLetsEncrypt do
+        on E: ESynLogSilent do
           rejected := true;
       end;
     finally
@@ -2695,7 +2707,6 @@ var
   end;
 
 begin
-  TSynLog.Family.ExceptionIgnore.Add(ENetSock); // expected after TCP RST
   if fOwner.MultiThread then
     rounds := 4
   else
@@ -3112,13 +3123,11 @@ begin
       {$endif USE_WINIOCP}
       first := 0;
       if mode = 2 then
-        // no-track: test initial queued/processing requests, not idle subscribers
+        // test initial queued/processing requests without idle subscribers
         first := 4;
       srv := THttpAsyncServer.Create('8898', nil, nil, 'shutdown', threads);
       try
         shutdownsrv := srv;
-        if mode = 2 then
-          srv.Async.Options := srv.Async.Options + [acoNoConnectionTrack];
         srv.OnRequest := DoShutdownRequest;
         srv.WaitStarted(10);
         // HTTP/1.0 responses completed without needing asynchronous writes
@@ -3135,7 +3144,7 @@ begin
         end;
         CheckEqual(shutdownrequests, 16, 'fast requests');
         {$ifndef USE_WINIOCP}
-        if mode = 1 then
+        if threads = 2 then
           CheckEqual(srv.Async.ConnectionHigh, 0, 'fast requests not registered');
         {$endif USE_WINIOCP}
         for i := first to high(client) do
@@ -3214,7 +3223,9 @@ begin
         // explicitly exercise repeated Shutdown as well as the destructor
         srv.Shutdown; // stop HTTP keep-alive before terminating its workers
         srv.Async.Shutdown;
+        CheckEqual(srv.Async.ConnectionCount, 0);
         srv.Async.Shutdown;
+        CheckEqual(srv.Async.ConnectionCount, 0);
         FreeAndNil(srv);
         for i := first to high(client) do
           CheckUtf8(ClosedByServer(client[i].Sock), 'closed % mode=% round=%',
@@ -12788,7 +12799,6 @@ var
   hosthead, cmd: RawUtf8;
   chunked: boolean;
 begin
-  TSynLog.Family.ExceptionIgnore.Add(ENetSock);
   srv := THttpAsyncServer.Create('8887', nil, nil, 'longline', 2);
   try
     srv.OnRequest := DoExpectRequest; // never reached
@@ -14348,6 +14358,9 @@ begin
     Append(Headers, 'X-Route: injected')
   else
     Append(Headers, 'X-Edited: yes');
+  if (Status <> 0) and
+     (Url = '/remote-ip/remote-ip') then
+    AppendLine(Headers, ['x-Remote-IP: 192.0.2.6'], #13#10);
 end;
 
 procedure TAsyncHttpProxyTest.ReplaceInputHeaders(Ctxt: THttpServerRequest;
@@ -14378,6 +14391,8 @@ function TAsyncHttpProxyTest.LocalEcho(Ctxt: THttpServerRequestAbstract;
 begin
   Ctxt.OutContent := Ctxt.InContent;
   Ctxt.OutContentType := BINARY_CONTENT_TYPE;
+  if Ctxt.Url = '/local-remote-ip/x' then
+    Ctxt.AddOutHeader(['X_Remote-IP: 192.0.2.9'#13#10'X-Remote-IP: 192.0.2.10']);
   result := HTTP_SUCCESS;
 end;
 
@@ -14470,6 +14485,10 @@ begin
     // validate a large binary upload without sending it back over both sockets
     Ctxt.OutContent := FormatUtf8('%:%', [length(Ctxt.InContent),
       crc32cHash(Ctxt.InContent)]);
+  if Ctxt.Url = '/base/remote-ip' then
+    Ctxt.AddOutHeader(['X-Remote-IP: 192.0.2.1'#13#10'x-remote-ip: 192.0.2.2'#13#10 +
+      'X_Remote_IP: 192.0.2.3'#13#10'X-Remote_IP: 192.0.2.4'#13#10 +
+      'X-Remote-IP-Note: kept'#13#10'X_Remote-IP: 192.0.2.5']);
   if Ctxt.Url = '/base/range' then
   begin
     // Let the origin HTTP engine apply Range to the full representation.
@@ -14554,11 +14573,31 @@ var
     result.WaitStarted;
   end;
 
+  procedure CheckRemoteIPHeader(const Headers, Expected: RawUtf8);
+  var
+    value: RawUtf8;
+    len: PtrInt;
+  begin
+    if Expected = '' then
+      Check(FindNameValue(pointer(Headers), 'X-REMOTE-IP:') = nil, 'no response IP')
+    else
+    begin
+      Check(GetHeader(Headers, 'X-REMOTE-IP', value));
+      CheckEqual(value, Expected, 'resolved response IP');
+      Check(FindNameValuePointerUnique(pointer(Headers), 'X-REMOTE-IP:', len) <> nil,
+        'exactly one response IP');
+    end;
+    Check(FindNameValue(pointer(Headers), 'X_REMOTE_IP:') = nil, 'no underscore alias');
+    Check(FindNameValue(pointer(Headers), 'X_REMOTE-IP:') = nil, 'no mixed alias');
+    Check(FindNameValue(pointer(Headers), 'X-REMOTE_IP:') = nil, 'no mixed alias');
+  end;
+
   procedure CheckPeerAddressCache;
   var
     addr: TNetAddr;
     conn: THttpAsyncServerConnection;
     ip6: TNetIP6;
+    ip: RawUtf8;
     peer: TIpAddr;
   begin
     addr.Clear;
@@ -14567,7 +14606,8 @@ var
     try
       peer := conn.Peer;
       Check(peer.Family = nfIP4);
-      CheckEqual(conn.PeerIP, '127.0.0.1');
+      conn.GetPeerIP(ip);
+      CheckEqual(ip, '127.0.0.1');
       CheckEqual(peer.Ip4, cLocalhost32);
       FillChar(ip6, SizeOf(ip6), 0);
       PByteArray(@ip6)^[15] := 1;
@@ -14575,13 +14615,15 @@ var
       conn.Recycle(addr);
       peer := conn.Peer;
       Check(peer.Family = nfIP6);
-      CheckEqual(conn.PeerIP, '::1');
+      conn.GetPeerIP(ip);
+      CheckEqual(ip, '::1');
       Check(IsEqual(peer.Ip6.b, ip6.b), 'cached IPv6 peer bytes');
       Check(addr.SetIP4Port(ToIP4('192.0.2.1'), 12345) = nrOk);
       conn.Recycle(addr);
       peer := conn.Peer;
       Check(peer.Family = nfIP4);
-      CheckEqual(conn.PeerIP, '192.0.2.1');
+      conn.GetPeerIP(ip);
+      CheckEqual(ip, '192.0.2.1');
       CheckEqual(peer.Ip4, ToIP4('192.0.2.1'));
     finally
       conn.Free;
@@ -14610,6 +14652,7 @@ var
       CheckEqual(c.HeaderGetValue('X-ORIGIN-X-REAL-IP'), Ip);
       CheckEqual(c.HeaderGetValue('X-ORIGIN-X-FORWARDED-FOR'), Chain);
       CheckEqual(c.HeaderGetValue('X-TEST-REMOTE'), Ip);
+      CheckRemoteIPHeader(c.Headers, Ip);
       CheckEqual(c.HeaderGetValue('X-TEST-PEER'), LOOPBACK);
       CheckEqual(c.HeaderGetValue('X-ORIGIN-X-FORWARDED-PROTO'), 'http');
       CheckEqual(c.HeaderGetValue('X-LEAKED-IDENTITY'), '');
@@ -14635,13 +14678,19 @@ var
       begin
         AllowedIPs := LOOPBACK;
         ResponseHeaders := _Json(POLICY);
+        SetOptions([hpoSendRemoteIPResponseHeader]);
       end;
       with cfg.AddAsyncProxy(target, '/alternate') do
       begin
         AllowedIPs := LOOPBACK;
         ResponseHeaders := _Json(POLICY);
+        SetOptions([hpoSendRemoteIPResponseHeader]);
       end;
-      cfg.AddAsyncProxy(target, '/denied').AllowedIPs := '198.51.100.42';
+      with cfg.AddAsyncProxy(target, '/denied') do
+      begin
+        AllowedIPs := '198.51.100.42';
+        SetOptions([hpoSendRemoteIPResponseHeader]);
+      end;
       with cfg.AddAsyncProxy(target, '/tls-auth') do
       begin
         Authentication := _Json('{"mode":"basic","realm":"tls",' +
@@ -14702,6 +14751,7 @@ var
       end;
       CheckEqual(c.Get('/denied/get', 5000, XFF + '198.51.100.42'), HTTP_FORBIDDEN,
         'AllowedIPs still checks TCP peer');
+      CheckRemoteIPHeader(c.Headers, '');
       CheckEqual(c.Get('/tls-auth/get', 5000, XFF + '198.51.100.42'#13#10 +
         'X-Forwarded-Proto: https'#13#10'Authorization: Basic cmVhZGVyOnNlY3JldA=='),
         HTTP_FORBIDDEN, 'forwarded scheme cannot authorize cleartext Basic');
@@ -15539,6 +15589,40 @@ var
     end;
   end;
 
+  procedure CheckRejectedRange;
+  var
+    c: THttpSocket;
+    request, status: RawUtf8;
+    i: integer;
+  begin
+    for i := 0 to 2 do
+    begin
+      c := THttpSocket.Open('127.0.0.1', proxy.Server.Async.Server.Port, nlTcp, 5000);
+      if not Check(c <> nil) then
+        exit;
+      try
+        c.CreateSockIn;
+        if i = 0 then
+          request := 'GET /wire-restricted/range HTTP/1.1'#13#10'Host: localhost'#13#10
+        else
+          request := 'POST /wire-restricted/range HTTP/1.1'#13#10'Host: localhost'#13#10 +
+            'Expect: 100-continue'#13#10;
+        if i = 1 then
+          Append(request, 'Content-Length: 4'#13#10)
+        else if i = 2 then
+          Append(request, 'Transfer-Encoding: chunked'#13#10);
+        c.SndLow(request + 'Range: bytes=1-3'#13#10#13#10);
+        c.SockRecvLn(status);
+        Check(PosEx(' 501 ', status) > 0, 'Range rejected before body or 100 Continue');
+        if Check(c.GetHeader(true)) then
+          CheckRemoteIPHeader(c.Http.Headers, '');
+        Check(not (neRead in listener.Sock.WaitFor(50, [neRead])), 'no upstream dial');
+      finally
+        c.Free;
+      end;
+    end;
+  end;
+
   procedure CheckWebSocket(Mode: integer; aTls: PNetTlsContext = nil;
     Affinity: boolean = false; HeaderCallbacks: boolean = false);
   const
@@ -15594,7 +15678,9 @@ var
       if not Check(c <> nil) then
         exit;
       c.CreateSockIn;
-      if Affinity then
+      if Mode = 6 then
+        request := 'GET /wire-restricted/ws' + UPGRADE
+      else if Affinity then
         request := 'GET /wire-affinity/ws' + UPGRADE
       else if HeaderCallbacks then
       begin
@@ -15604,11 +15690,18 @@ var
       end
       else
         request := 'GET /wire-buffered/ws' + UPGRADE;
-      if Mode = 5 then
+      if Mode in [5, 6] then
       begin
         c.SndLow(request + #13#10);
         c.SockRecvLn(status);
-        Check(PosEx(' 403 ', status) > 0, 'upgrade denied by route callback');
+        if Mode = 5 then
+          Check(PosEx(' 403 ', status) > 0, 'upgrade denied by route callback')
+        else
+        begin
+          Check(PosEx(' 400 ', status) > 0, 'upgrade denied by DisableWebSocket');
+          if Check(c.GetHeader(true)) then
+            CheckRemoteIPHeader(c.Http.Headers, '');
+        end;
         Check(not (neRead in listener.Sock.WaitFor(0, [neRead])), 'no upstream dial');
         exit;
       end;
@@ -15657,7 +15750,11 @@ var
       CheckEqual(length(req), n + 3, 'no frame sent before upstream 101');
       case Mode of
         0:
-          reply := Join([SWITCH + ACCEPT + #13#10, SERVERFRAME]);
+          reply := Join([SWITCH + ACCEPT +
+            'X-Remote-IP: 192.0.2.1'#13#10'x-remote-ip: 192.0.2.2'#13#10 +
+            'X_Remote_IP: 192.0.2.3'#13#10'X-Remote_IP: 192.0.2.4'#13#10 +
+            'X-Remote-IP-Note: kept'#13#10'X_Remote-IP: 192.0.2.5'#13#10#13#10,
+            SERVERFRAME]);
         1:
           reply := 'HTTP/1.1 403 Forbidden'#13#10'Content-Length: 0'#13#10#13#10;
         2:
@@ -15684,6 +15781,8 @@ var
       Check(hfConnectionUpgrade in c.Http.HeaderFlags);
       CheckEqual(c.Http.HeaderGetValue('SEC-WEBSOCKET-ACCEPT'),
         's3pPLMBiTxaQ9kYGzzhZRbK+xOo=');
+      CheckRemoteIPHeader(c.Http.Headers, '127.0.0.1');
+      CheckEqual(c.Http.HeaderGetValue('X-REMOTE-IP-NOTE'), 'kept');
       CheckEqual(c.SockInRead(length(SERVERFRAME)), SERVERFRAME, 'upstream buffered frame');
       SetLength(part, length(CLIENTFRAME));
       if not Check(peer.RecvAll(5000, pointer(part), length(part)) = nrOk) then
@@ -15818,10 +15917,25 @@ begin
     end;
     with settings.AddAsyncProxy(uri, 'api') do
     begin
-      RewriteHost := true; // explicit nginx-like origin authority
+      SetOptions([hpoRewriteHost]); // explicit nginx-like origin authority
       OnDownstreamResponseHeaders := env.EditHeaders;
     end;
+    with settings.AddAsyncProxy(uri, 'remote-ip') do
+    begin
+      SetOptions([hpoSendRemoteIPResponseHeader]);
+      OnDownstreamResponseHeaders := env.EditHeaders;
+    end;
+    with settings.AddAsyncProxy(uri, 'remote-ip-buffered') do
+    begin
+      SetOptions([hpoSendRemoteIPResponseHeader]);
+      OnUpstreamRequest := env.ForwardStream; // force buffering for this test
+    end;
     settings.AddEvent(env.LocalEcho, 'local-echo').Methods := [urmPost];
+    with settings.AddEvent(env.LocalEcho, 'local-remote-ip') do
+    begin
+      Methods := [urmPost];
+      SetOptions([hpoSendRemoteIPResponseHeader]);
+    end;
     with settings.AddAsyncProxy(uri, 'limit-buffered') do
       MaxRequestBytes := 4;
     with settings.AddAsyncProxy(uri, 'limit-large') do
@@ -15834,14 +15948,14 @@ begin
       MaxRequestBytes := 16 shl 20;
       OnUpstreamRequest := env.ForwardStream;
       RequestCallbacksHeadersOnly := true;
-      ConnectionAffinity := true;
+      SetOptions([hpoConnectionAffinity]);
     end;
     with settings.AddAsyncProxy(uri, 'limit-streamed-independent') do
     begin
       MaxRequestBytes := 16 shl 20;
       OnUpstreamRequest := env.ForwardStream;
       RequestCallbacksHeadersOnly := true;
-      ConnectionAffinity := false;
+      UnsetOptions([hpoConnectionAffinity]);
     end;
     with settings.AddAsyncProxy(uri) do
     begin
@@ -15869,9 +15983,10 @@ begin
     begin
       Path := '/auth-buffered/*';
       StripPrefix := '/auth-buffered';
+      SetOptions([hpoSendRemoteIPResponseHeader]);
       Authentication := _Json('{"mode":"basic","realm":"buffered",' +
         '"users":{"reader":"secret"}}');
-      AllowInsecureBasic := true;
+      SetOptions([hpoAllowInsecureBasic]);
       RequestHeaders := _Json('{"X-Policy-URI":"$remote_user|$auth_scheme|' +
         '$http_authorization|$http_x_remote_user"}');
       ResponseHeaders := _Json('{"X-Auth-Test":"$remote_user|$auth_scheme"}');
@@ -15880,6 +15995,7 @@ begin
     begin
       Path := '/negotiate-buffered/*';
       StripPrefix := '/negotiate-buffered';
+      SetOptions([hpoSendRemoteIPResponseHeader]);
       Authentication := _Json('{"mode":"negotiate-test"}');
       RequestHeaders := _Json('{"X-Policy-URI":"$remote_user|$auth_scheme|' +
         '$http_authorization|$http_x_remote_user"}');
@@ -15892,7 +16008,7 @@ begin
       StripPrefix := '/negotiate-alternative';
       Authentication := _Json('[{"mode":"negotiate-test"},' +
         '{"mode":"basic","realm":"alternative","users":{"reader":"secret"}}]');
-      AllowInsecureBasic := true;
+      SetOptions([hpoAllowInsecureBasic]);
       RequestHeaders := _Json('{"X-Policy-URI":"$remote_user|$auth_scheme|' +
         '$http_authorization|$http_x_remote_user"}');
       ResponseHeaders := _Json('{"X-Auth-Test":"$remote_user|$auth_scheme"}');
@@ -15910,17 +16026,28 @@ begin
     listener := TCrtSocket.Bind('127.0.0.1:0');
     if not Check(listener <> nil, 'buffered origin listener') then
       exit;
-    settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-buffered');
     settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port,
-      'wire-affinity').ConnectionAffinity := true;
+      'wire-buffered').SetOptions([hpoSendRemoteIPResponseHeader]);
+    with settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-affinity') do
+    begin
+      SetOptions([hpoConnectionAffinity, hpoSendRemoteIPResponseHeader]);
+    end;
+    with settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-restricted') do
+    begin
+      SetOptions([hpoDisableWebSocket, hpoRejectRange, hpoSendRemoteIPResponseHeader]);
+    end;
     with settings.AddAsyncProxy('http://127.0.0.1:' + listener.Port, 'wire-callbacks') do
     begin
+      SetOptions([hpoSendRemoteIPResponseHeader]);
       RequestCallbacksHeadersOnly := true;
       OnAuthorize := env.AuthorizeStream;
       OnUpstreamRequest := env.ForwardStream;
     end;
     with settings.AddAsyncProxy('http://127.0.0.1:' + env.RefusedPort, 'down-buffered') do
+    begin
       ResponseHeaders := _Json('{"X-Policy-Error":"$request_uri","Server":null}');
+      SetOptions([hpoSendRemoteIPResponseHeader]);
+    end;
     proxy := THttpProxyServer.Create(settings);
     proxy.Start;
     CheckEqual(proxy.Server.Async.Sockets.ReadMaxBytes, 64 shl 10);
@@ -15929,17 +16056,21 @@ begin
     if not Check(client <> nil, 'routed proxy client') then
       exit;
     CheckEqual(client.Get('/auth-buffered/get', 5000), HTTP_UNAUTHORIZED);
+    CheckRemoteIPHeader(client.Headers, '');
     CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Basic realm="buffered"');
     CheckEqual(client.Get('/auth-buffered/get', 5000,
       'Authorization: Basic cmVhZGVyOnNlY3JldA=='#13#10'X-Remote-User: forged'),
       HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'), 'reader|Basic||');
     CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'reader|Basic');
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
     CheckEqual(client.Get('/negotiate-buffered/get', 5000), HTTP_UNAUTHORIZED);
+    CheckRemoteIPHeader(client.Headers, '');
     CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Negotiate');
     CheckEqual(client.Get('/negotiate-buffered/get', 5000,
       'Authorization: Negotiate ZmFrZQ=='#13#10'X-Remote-User: forged'), HTTP_SUCCESS);
     CheckEqual(client.HeaderGetValue('WWW-AUTHENTICATE'), 'Negotiate ZmluYWw=');
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
     CheckEqual(client.HeaderGetValue('X-ORIGIN-POLICY-URI'),
       'machine$@EXAMPLE.COM|Negotiate||');
     CheckEqual(client.HeaderGetValue('X-AUTH-TEST'), 'machine$@EXAMPLE.COM|Negotiate');
@@ -16027,8 +16158,32 @@ begin
     CheckEqual(client.HeaderGetValue('X-ORIGIN-REQUEST'),
       'HEAD /base/head?q=six', 'routed HEAD method/path');
     CheckEqual(proxy.Server.Async.Accepted, 1, 'one frontend keep-alive connection');
+    CheckEqual(client.Get('/remote-ip/remote-ip', 5000,
+      'X-Remote-IP: 192.0.2.7'#13#10'X-Forwarded-For: 192.0.2.8'), HTTP_SUCCESS);
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
+    CheckEqual(client.HeaderGetValue('X-EDITED'), 'yes', 'other callback headers kept');
+    CheckEqual(client.HeaderGetValue('X-REMOTE-IP-NOTE'), 'kept');
+    CheckEqual(client.Post('/remote-ip/remote-ip', 'streamed', BINARY_CONTENT_TYPE, 5000),
+      HTTP_SUCCESS);
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
+    CheckEqual(client.Content, 'streamed');
+    CheckEqual(client.Post('/remote-ip-buffered/remote-ip', 'buffered',
+      BINARY_CONTENT_TYPE, 5000), HTTP_SUCCESS);
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
+    CheckEqual(client.Content, 'buffered');
+    CheckEqual(client.Post('/local-remote-ip/x', 'local', BINARY_CONTENT_TYPE, 5000),
+      HTTP_SUCCESS);
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
+    CheckEqual(client.Get('/api/get', 5000), HTTP_SUCCESS);
+    CheckRemoteIPHeader(client.Headers, ''); // no leak to route with default false
+    CheckEqual(client.Get('/api/remote-ip', 5000), HTTP_SUCCESS);
+    CheckEqual(client.HeaderGetValue('X-REMOTE-IP'), '192.0.2.1',
+      'default false preserves origin field');
+    CheckEqual(client.HeaderGetValue('X-REMOTE-IP-NOTE'), 'kept');
+    CheckEqual(proxy.Server.Async.Accepted, 1, 'same frontend socket across policies');
     CheckEqual(client.Get('/down-buffered/failure', 5000), HTTP_BADGATEWAY);
     CheckEqual(client.HeaderGetValue('X-POLICY-ERROR'), '/down-buffered/failure');
+    CheckRemoteIPHeader(client.Headers, '127.0.0.1');
     CheckHeaderPolicies('/policy-buffered');
     CheckRequestLimits;
     CheckPeerAddressCache;
@@ -16073,6 +16228,8 @@ begin
     CheckWebSocket(3);
     CheckWebSocket(4);
     CheckWebSocket(5, nil, false, true); // denied before dialing the origin
+    CheckWebSocket(6); // native per-route upgrade policy
+    CheckRejectedRange; // native per-route range policy; no 100 Continue
     CheckWebSocket(0, nil, true);
     CheckRejectedStream;
     CheckPipeline;
@@ -16174,8 +16331,15 @@ begin
     Ctxt.AddOutHeader(['X-Origin-Proto: ', value]);
   if GetHeader(Ctxt.InHeaders, 'X-SSL-CLIENT-DN', value) then
     Ctxt.AddOutHeader(['X-Origin-Dn: ', value]);
+  if GetHeader(Ctxt.InHeaders, 'X-SSL-AUTHENTICATED', value) then
+    Ctxt.AddOutHeader(['X-Origin-Verify: ', value]);
+  if GetHeader(Ctxt.InHeaders, 'SSL-CLIENT-I-DN', value) then
+    Ctxt.AddOutHeader(['X-Origin-Issuer: ', value]);
+  if GetHeader(Ctxt.InHeaders, 'SSL-CLIENT-SERIAL', value) then
+    Ctxt.AddOutHeader(['X-Origin-Serial: ', value]);
   if GetHeader(Ctxt.InHeaders, 'SSL_CLIENT_S_DN', value) or
      GetHeader(Ctxt.InHeaders, 'X_SSL-AUTHENTICATED', value) or
+     GetHeader(Ctxt.InHeaders, 'SSL_CLIENT_SERIAL', value) or
      GetHeader(Ctxt.InHeaders, 'X-REMOTE-IP', value) or
      GetHeader(Ctxt.InHeaders, 'CLIENT-CERT', value) then
     Ctxt.OutContent := 'untrusted identity reached the backend'
@@ -16189,20 +16353,18 @@ end;
 procedure THttpProxyAclTest.ForwardIdentity(Ctxt: THttpServerRequest;
   var Headers: RawUtf8);
 var
-  cert: RawByteString;
+  cert: TNetTlsClientCertificate;
   tls: INetTls;
-  subject: RawUtf8;
 begin
   tls := THttpAsyncServerConnection(Ctxt.Connection).Secure;
   if tls <> nil then
     LocalCertificate := tls.GetRawLocal(@LocalCertHash);
-  subject := 'stale';
-  cert := THttpAsyncServerConnection(Ctxt.Connection).VerifiedClientCertificate(@subject);
-  if cert = '' then
+  if not THttpAsyncServerConnection(Ctxt.Connection).VerifiedClientCertificate(@cert) then
     exit;
   if Headers <> '' then
     Append(Headers, #13#10);
-  Append(Headers, ['X-Ssl-Client-Sha1: ', Sha1(cert), #13#10'X-Ssl-Client-Dn: ', subject]);
+  Append(Headers, ['X-Ssl-Client-Sha1: ', Sha1(cert.Der),
+             #13#10'X-Ssl-Client-Dn: ', cert.Subject]);
 end;
 
 procedure TNetworkProtocols.DoHttpProxyAcl(Sender: TObject);
@@ -16211,7 +16373,14 @@ const
            'X-Ssl-Client-Sha1: forged'#13#10'X_SSL-AUTHENTICATED: SUCCESS'#13#10 +
            'X-Ssl-Client-Dn: forged'#13#10 +
            'SSL_CLIENT_S_DN: forged'#13#10'X-Remote-IP: forged'#13#10 +
-           'Client-Cert: :Zm9yZ2Vk:';
+           'X-Ssl-Authenticated: SUCCESS'#13#10'SSL-Client-I-Dn: forged'#13#10 +
+           'SSL_Client_Serial: forged'#13#10'Client-Cert: :Zm9yZ2Vk:';
+  SERIAL_BE: array[0..3] of byte = (0, $12, $AB, $CD);
+  SERIAL_LE: array[0..3] of byte = ($CD, $AB, $12, 0);
+  TLS_POLICY = '{"X-Ssl-Authenticated":"$ssl_client_verify",' +
+    '"X-Ssl-Client-Dn":"${ssl_client_s_dn}",' +
+    '"X-Ssl-Client-Sha1":"$ssl_client_fingerprint",' +
+    '"SSL-Client-I-Dn":"$ssl_client_i_dn","SSL-Client-Serial":"$ssl_client_serial"}';
 var
   env: THttpProxyAclTest;
   settings: THttpProxyServerSettings;
@@ -16224,6 +16393,7 @@ var
   {$ifdef USE_OPENSSL}
   algo: TCryptCertAlgo;
   ca, serverCert, clientCert, otherCA, untrusted: ICryptCert;
+  parsedCert: TX509;
   tls: TNetTlsContext;
   caFile, serverFile, serverKey, clientKey: TFileName;
   code: integer;
@@ -16249,6 +16419,14 @@ begin
   proxy := nil;
   c := nil;
   raw := nil;
+  CheckEqual(XNameAsRfc2253(HexToBin('3010310E300C06035504030C05416C696365')),
+    'CN=Alice');
+  CheckEqual(XNameAsRfc2253(HexToBin('3010310E300C06035504030C05416C69636500')), '');
+  CheckEqual(XNameAsRfc2253(HexToBin('300B3109300706035504030C00')), 'CN=');
+  CheckEqual(AsnSerialToHex(@SERIAL_BE, SizeOf(SERIAL_BE)), '12ABCD');
+  CheckEqual(AsnSerialToHex(@SERIAL_LE, SizeOf(SERIAL_LE), true), '12ABCD');
+  CheckEqual(AsnSerialToHex(@SERIAL_BE, 1), '00');
+  CheckEqual(AsnSerialToHex(nil, 0), '');
   folder := EnsureDirectoryExists(TempDir + 'proxy-acl' + PathDelim);
   fileName := folder + 'package.txt';
   try
@@ -16271,13 +16449,18 @@ begin
       OnAuthorize := env.Reject;
     with settings.AddAsyncProxy(target, '/public') do
       OnUpstreamRequest := env.ForwardIdentity;
+    with settings.AddAsyncProxy(target, '/tls-template') do
+      RequestHeaders := _Json(TLS_POLICY);
     with settings.AddAsyncProxy(target, '/protected') do
     begin
-      RequireClientCertificate := true;
+      SetOptions([hpoRequireClientCertificate, hpoSendRemoteIPResponseHeader]);
       OnUpstreamRequest := env.ForwardIdentity;
     end;
     Check(FileFromString('protected package', fileName));
-    settings.AddFolder(folder, '/files').RequireClientCertificate := true;
+    with settings.AddFolder(folder, '/files') do
+    begin
+      SetOptions([hpoRequireClientCertificate, hpoSendRemoteIPResponseHeader]);
+    end;
     settings.AddAsyncProxy(target); // public fallback must not receive /files POST
     proxy := THttpProxyServer.Create(settings);
     proxy.Start;
@@ -16307,9 +16490,17 @@ begin
     CheckEqual(c.Content, 'anonymous', 'client identity aliases are stripped');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-IP'), '192.0.2.1',
       'honor explicitly configured RemoteIPHeader');
+    CheckEqual(c.Get('/tls-template/test', 5000, FORGED), HTTP_SUCCESS);
+    CheckEqual(c.Content, 'anonymous', 'cleartext has no TLS identity');
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-VERIFY:') = nil);
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-DN:') = nil);
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-ISSUER:') = nil);
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-SERIAL:') = nil);
     CheckEqual(c.Get('/blocked/test', 5000), HTTP_FORBIDDEN, 'callback ACL');
     CheckEqual(c.Get('/protected/test', 5000, FORGED), HTTP_UNAUTHORIZED);
+    CheckEqual(c.HeaderGetValue('X-REMOTE-IP'), '', 'no response IP on certificate denial');
     CheckEqual(c.Get('/files/package.txt', 5000, FORGED), HTTP_UNAUTHORIZED);
+    CheckEqual(c.HeaderGetValue('X-REMOTE-IP'), '', 'no response IP on local certificate denial');
     CheckEqual(c.Post('/files/package.txt', 'x', TEXT_CONTENT_TYPE, 5000),
       HTTP_NOTALLOWED, 'protected route reserves unlisted methods');
     {$ifdef USE_OPENSSL}
@@ -16349,6 +16540,12 @@ begin
     CheckEqual(c.HeaderGetValue('X-ORIGIN-DN'), '');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-IP'), '127.0.0.1');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-PROTO'), 'https');
+    CheckEqual(c.Get('/tls-template/test', 5000, FORGED), HTTP_SUCCESS);
+    CheckEqual(c.Content, 'anonymous', 'no fingerprint on anonymous TLS');
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-VERIFY'), 'NONE');
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-DN:') = nil);
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-ISSUER:') = nil);
+    Check(FindNameValue(pointer(c.Headers), 'X-ORIGIN-SERIAL:') = nil);
     CheckEqual(c.Get('/protected/socket.io', 5000,
       'Connection: Upgrade'#13#10'Upgrade: websocket'#13#10 + FORGED),
       HTTP_UNAUTHORIZED, 'anonymous WebSocket upgrade is denied');
@@ -16360,6 +16557,7 @@ begin
     CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)),
        'exact certificate identity on protected route');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-DN'), 'CN=proxy ACL agent');
+    CheckEqual(c.HeaderGetValue('X-REMOTE-IP'), '127.0.0.1', 'verified TLS response IP');
     Check(env.LocalCertificate = serverCert.Save(cccCertOnly, '', ccfBinary),
       'local server certificate must not be the authenticated client leaf');
     CheckEqual(env.LocalCertHash, 'SHA256');
@@ -16371,14 +16569,33 @@ begin
     CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)),
       'exact certificate identity on buffered route');
     CheckEqual(c.HeaderGetValue('X-ORIGIN-DN'), 'CN=proxy ACL agent');
+    CheckEqual(c.Get('/tls-template/test', 5000, FORGED), HTTP_SUCCESS);
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-VERIFY'), 'SUCCESS');
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-DN'), 'CN=proxy ACL agent');
+    CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)));
+    parsedCert := TX509.Create;
+    try
+      Check(parsedCert.LoadFromDer(clientCert.Save(cccCertOnly, '', ccfBinary)));
+      CheckEqual(c.HeaderGetValue('X-ORIGIN-ISSUER'), 'CN=proxy ACL CA');
+      CheckEqual(c.HeaderGetValue('X-ORIGIN-SERIAL'),
+        AsnSerialToHex(pointer(parsedCert.Signed.SerialNumber),
+          length(parsedCert.Signed.SerialNumber)));
+    finally
+      parsedCert.Free;
+    end;
+    CheckEqual(c.Post('/tls-template/test', 'streamed', BINARY_CONTENT_TYPE, 5000),
+      HTTP_SUCCESS);
+    CheckEqual(c.HeaderGetValue('X-ORIGIN-VERIFY'), 'SUCCESS');
+    CheckEqual(c.Content, Sha1(clientCert.Save(cccCertOnly, '', ccfBinary)));
     CheckEqual(c.Get('/files/package.txt', 5000), HTTP_SUCCESS);
     CheckEqual(c.Content, 'protected package');
+    CheckEqual(c.HeaderGetValue('X-REMOTE-IP'), '127.0.0.1', 'local TLS response IP');
     FreeAndNil(c);
     code := 0;
     try
       c := OpenTls(untrusted);
       if c <> nil then
-        code := c.Get('/public/test', 5000);
+        code := c.Get('/tls-template/test', 5000);
     except
       on Exception do
         code := 0; // the TLS alert can be read after the TLS 1.3 handshake
@@ -17534,8 +17751,7 @@ var
   mps: THttpMultiPartStream;
   mpssize: Int64;
 begin
-  TSynLog.Family.ExceptionIgnore.AddSeveral([
-    EWriteError, ESizeOverflow, ENetSock]);
+  TSynLog.Family.ExceptionIgnore.Add(EWriteError);
   try
     body8mb := RandomWinAnsi(8 shl 20); // 8MB of data, way above any socket buf
     CheckEqual(length(body8mb), 8 shl 20);
@@ -17964,8 +18180,7 @@ begin
       Check(DeleteFile(keepfile), 'keep deleted');
     end;
   finally
-    TSynLog.Family.ExceptionIgnore.RemoveSeveral([
-      EWriteError, ESizeOverflow, ENetSock]);
+    TSynLog.Family.ExceptionIgnore.Remove(EWriteError);
   end;
 end;
 
@@ -18028,16 +18243,25 @@ type
   TTestProxyUrlSettings = class(THttpProxyUrlSettings)
   protected
     fCustomValue: integer;
+    fCustomJson: RawJson;
+    fCustomFlag: boolean;
   published
     property CustomValue: integer
       read fCustomValue write fCustomValue;
+    property CustomJson: RawJson
+      read fCustomJson write fCustomJson;
+    property CustomFlag: boolean
+      read fCustomFlag write fCustomFlag;
   end;
 
   TTestProxySettings = class(THttpProxyServerSettings)
   protected
     function CreateUrlSettings: THttpProxyUrlSettings; override;
+    function NormalizeUrlSettings(const Json: RawUtf8): RawUtf8; override;
   public
-    Created: integer;
+    Created, Normalized: integer;
+    DefaultOptions: THttpProxyUrlOptions;
+    MalformedNormalization: boolean;
     constructor Create; override;
     function ShowLocation(Ctxt: THttpServerRequestAbstract; const Uri: TUriMatchName;
       Met: TUriRouterMethod; Route: THttpProxyUrl): cardinal;
@@ -18082,6 +18306,17 @@ function TTestProxySettings.CreateUrlSettings: THttpProxyUrlSettings;
 begin
   inc(Created);
   result := inherited CreateUrlSettings;
+  result.SetOptions(DefaultOptions);
+end;
+
+function TTestProxySettings.NormalizeUrlSettings(const Json: RawUtf8): RawUtf8;
+begin
+  inc(Normalized);
+  // test a local alias without changing process-wide RTTI names
+  result := StringReplaceAll(inherited NormalizeUrlSettings(Json),
+    '"TestAlias":', '"CustomValue":');
+  if MalformedNormalization then
+    result := result + ']'; // a valid-looking route followed by an invalid suffix
 end;
 
 function TTestProxySettings.ShowLocation(Ctxt: THttpServerRequestAbstract;
@@ -18380,7 +18615,7 @@ var
       result.Path := Path;
       result.Methods := [urmGet, urmHead, urmPost];
       result.Authentication := JsonToVariant(Authentication);
-      result.AllowInsecureBasic := true;
+      result.SetOptions([hpoAllowInsecureBasic]);
       result.ResponseHeaders := _Json('{"X-Test-User":"$remote_user",' +
         '"X-Test-Scheme":"$auth_scheme","X-Test-Cred":"$http_authorization",' +
         '"X-Test-Identity":"$http_x_remote_user"}');
@@ -18480,12 +18715,12 @@ var
         '"users":{"reader":"other"}}');
       route := Add('/tls-only', '{"mode":"basic","realm":"tls",' +
         '"users":{"reader":"secret"}}');
-      route.AllowInsecureBasic := false;
+      route.UnsetOptions([hpoAllowInsecureBasic]);
       Add('/custom', '{"mode":"basic-test-db","realm":"custom"}');
       route := Add('/denied', '{"mode":"basic-test-db","realm":"denied"}');
       route.AllowedIPs := '192.0.2.1';
       route := Add('/cert', '{"mode":"basic-test-db","realm":"cert"}');
-      route.RequireClientCertificate := true;
+      route.SetOptions([hpoRequireClientCertificate]);
       // JSON serialization handles platform-dependent file names.
       filejson := VariantSaveJson(_Obj(['mode', 'digest', 'realm', 'one',
         'file-name', StringToUtf8(cred1), 'algo', 'sha256']));
@@ -18581,9 +18816,220 @@ var
     end;
   end;
 
+  procedure NewProxyFile(const Content: RawUtf8; var Name: TFileName;
+    const Ext: TFileName = 'json');
+  begin
+    if Name <> '' then
+      DeleteFile(Name);
+    // on Windows 11, accessing the same file in a loop fails sometimes with
+    // ERROR_SHARING_VIOLATION - ensure transient genuine file for each test
+    Name := TemporaryFileName(TempDir, 'proxy', Ext);
+    Check(FileFromString(Content, Name), Name);
+  end;
+
+  procedure CheckRouteNormalization;
+  var
+    parsed: TTestProxySettings;
+    legacy: TTestProxyUrlSettings;
+    name: TFileName;
+    bak: boolean;
+  begin
+    parsed := TTestProxySettings.Create;
+    try
+      NewProxyFile('{Path: "/normalized", Source: "' + ORIGIN +
+        '", TestAlias: 42, CustomJson: {nested: {value: 7}}}', name);
+      CheckEqual(parsed.AddFromFile(name), 1);
+      CheckEqual(parsed.AddFromFiles(TempDir, ExtractFileName(name)), 1);
+      CheckEqual(parsed.Normalized, 2, 'one normalization per route');
+      if Check(length(parsed.Url) = 2) then
+      begin
+        CheckEqual(TTestProxyUrlSettings(parsed.Url[0]).CustomValue, 42);
+        CheckEqual(TTestProxyUrlSettings(parsed.Url[1]).CustomValue, 42);
+        // RawJson must retain the old JsonFileToObject() representation.
+        legacy := TTestProxyUrlSettings.Create;
+        try
+          Check(JsonFileToObject(name, legacy, nil, JSONPARSER_TOLERANTOPTIONS));
+          CheckEqual(RawUtf8(legacy.CustomJson), '{nested:{value:7}}');
+          CheckEqual(RawUtf8(TTestProxyUrlSettings(parsed.Url[1]).CustomJson),
+            RawUtf8(legacy.CustomJson), 'legacy RawJson format');
+        finally
+          legacy.Free;
+        end;
+      end;
+      parsed.MalformedNormalization := true;
+      CheckEqual(parsed.AddFromFiles(TempDir, ExtractFileName(name)), 0,
+        'invalid normalized suffix');
+      CheckEqual(length(parsed.Url), 2, 'no partial route');
+      parsed.MalformedNormalization := false;
+      // Directory loading must still accept pathless routes and unknown fields.
+      NewProxyFile('{"Source":"' + ORIGIN +
+        '","TestAlias":43,"UnknownProperty":true}', name);
+      CheckEqual(parsed.AddFromFiles(TempDir, ExtractFileName(name)), 1);
+      if Check(length(parsed.Url) = 3) then
+      begin
+        CheckEqual(parsed.Url[2].Path, '');
+        CheckEqual(TTestProxyUrlSettings(parsed.Url[2]).CustomValue, 43);
+      end;
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        try
+          parsed.AddFromFile(name);
+          Check(false, 'strict loading must reject the tolerant route');
+        except
+          on E: EHttpProxyServer do
+            Check(PosEx('entry 1', StringToUtf8(E.Message)) > 0);
+        end;
+        // Opt-in preprocessing must also work in the directory loader.
+        parsed.EnableConfigPreprocessing(nil);
+        NewProxyFile('$$'#10'v=44'#10'$$'#10'{Source:"' + ORIGIN +
+          '",TestAlias:$(v)}', name);
+        CheckEqual(parsed.AddFromFiles(TempDir, ExtractFileName(name)), 1);
+        if Check(length(parsed.Url) = 4) then
+          CheckEqual(TTestProxyUrlSettings(parsed.Url[3]).CustomValue, 44);
+        NewProxyFile('{Source:$(missing)}', name);
+        CheckEqual(parsed.AddFromFiles(TempDir, ExtractFileName(name)), 0);
+        CheckEqual(length(parsed.Url), 4, 'keep previously loaded routes');
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      end;
+    finally
+      parsed.Free;
+      DeleteFile(name);
+    end;
+  end;
+
+  procedure CheckRouteOptions(NewCase: TSetCase);
+  const
+    DEFAULTS: THttpProxyUrlOptions = [hpoRequireClientCertificate, hpoConnectionAffinity];
+  var
+    parsed: TTestProxySettings;
+    route: THttpProxyUrlSettings;
+    proxy, cert, cache, rew, prefix, arrayvalue, custom, customflag, raw: RawUtf8;
+    bak: boolean;
+
+    function NewFile(const Extra: RawUtf8): TFileName;
+    var
+      content: RawUtf8;
+    begin
+      Join([prefix, Extra, '}'], content);
+      result := '';
+      NewProxyFile(content, result, 'tmp');
+      CheckEqual(StringFromFile(result), content, Extra);
+    end;
+
+    procedure Add(const Extra: RawUtf8; const Expected: THttpProxyUrlOptions);
+    var
+      name: TFileName;
+    begin
+      name := NewFile(Extra);
+      try
+        CheckEqual(parsed.AddFromFile(name), 1);
+      except
+        on E: EHttpProxyServer do
+          EHttpProxyServer.RaiseUtf8('Case % - %: %',
+            [ord(NewCase), Extra, E.Message]);
+      end;
+      route := parsed.Url[high(parsed.Url)];
+      Check(route.Options = Expected, 'route option overlay');
+      DeleteFile(name);
+    end;
+
+    procedure Invalid(const Extra: RawUtf8);
+    var
+      count: integer;
+      name: TFileName;
+    begin
+      count := length(parsed.Url);
+      name := NewFile(Extra);
+      try
+        parsed.AddFromFile(name);
+        CheckUtf8(false, 'invalid route options % should raise', [Extra]);
+      except
+        on E: EHttpProxyServer do
+          Check(Pos('entry 1', E.Message) > 0, 'file entry context');
+      end;
+      CheckEqual(length(parsed.Url), count, 'invalid options never add routes');
+      DeleteFile(name);
+    end;
+
+  begin
+    parsed := TTestProxySettings.Create;
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    try
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      Rtti.ByClass[TTestProxyUrlSettings].Props.NameChangeCase(NewCase, true, true);
+      case NewCase of
+        scKebabCase:
+          begin
+            proxy := 'reverse-proxy';
+            cert := 'require-client-certificate';
+            cache := 'no-xcache';
+            rew := 'rewrite-host';
+            arrayvalue := 'reverse-proxy';
+            custom := 'custom-json';
+            customflag := 'custom-flag';
+          end;
+        scLowerCaseFirst:
+          begin
+            proxy := 'reverseProxy';
+            cert := 'requireClientCertificate';
+            cache := 'noXCache';
+            rew := 'rewriteHost';
+            arrayvalue := 'reverseProxy';
+            custom := 'customJson';
+            customflag := 'customFlag';
+          end;
+      else
+        begin
+          proxy := 'ReverseProxy';
+          cert := 'RequireClientCertificate';
+          cache := 'NoXCache';
+          rew := 'RewriteHost';
+          arrayvalue := 'hpoReverseProxy';
+          custom := 'CustomJson';
+          customflag := 'CustomFlag';
+        end;
+      end;
+      prefix := '{"path":"/options","source":"' + ORIGIN + '"';
+      parsed.DefaultOptions := DEFAULTS; // model TWaptRouteSettings constructor
+      Add(',"options":["' + arrayvalue + '"]', DEFAULTS + [hpoReverseProxy]);
+      Add(',"' + proxy + '":true', DEFAULTS + [hpoReverseProxy]);
+      Add(',"options":[]', DEFAULTS);
+      Add(',"disabled":true', DEFAULTS + [hpoDisabled]);
+      // a JSON alias must not round-trip unrelated descendant values via variant
+      Add(',"' + custom + '":{"precise":1.234567890123456789}', DEFAULTS);
+      raw := RawUtf8(TTestProxyUrlSettings(route).CustomJson);
+      Add(',"' + proxy + '":true,"' + custom +
+        '":{"precise":1.234567890123456789},"' + customflag + '":true',
+        DEFAULTS + [hpoReverseProxy]);
+      CheckEqual(RawUtf8(TTestProxyUrlSettings(route).CustomJson), raw, 'preserve RawJson');
+      Check(TTestProxyUrlSettings(route).CustomFlag, 'preserve descendant boolean');
+      Add(',"' + cert + '":false,"options":["' + arrayvalue + '"],"' +
+        cache + '":true', [hpoConnectionAffinity, hpoReverseProxy, hpoNoXCache]);
+      Add(',"options":["' + arrayvalue + '"],"' + proxy + '":false,"' +
+        rew + '":true', DEFAULTS + [hpoRewriteHost]);
+      Add(',"' + proxy + '":false,"' + rew + '":true,"options":["' +
+        arrayvalue + '"]', DEFAULTS + [hpoRewriteHost]);
+      Check(route.SetOptions([hpoNoSubFolder]) = route);
+      Check(route.UnsetOptions([hpoRewriteHost]) = route);
+      Check(route.Options = DEFAULTS + [hpoNoSubFolder]);
+      Invalid(',"' + cert + '":"false"');
+      Invalid(',"' + cert + '":null');
+      Invalid(',"' + cert + '":0');
+      Invalid(',"' + cert + '":false,"hpoRequireClientCertificate":true');
+      Invalid(',"requestCallbacksHeadersOnly":true');
+      Invalid(',"unknown-option":true');
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      Rtti.ByClass[TTestProxyUrlSettings].Props.NameChangeCase(scNoTrim, true, true);
+      parsed.Free;
+    end;
+  end;
+
   procedure CheckRouteFile(KebabCase: boolean);
   const
-    BAD_POLICY: array[0..21] of RawUtf8 = (
+    BAD_POLICY: array[0..31] of RawUtf8 = (
       '{"X_Forwarded_For":"spoof"}', '{"Content-Length":null}',
       '{"Sec-WebSocket-Key":"bad"}', '{"X-A":["ok",1]}',
       '{"X-A":"$unknown"}', '{"X-A":"a\r\nX-B: bad"}',
@@ -18592,7 +19038,17 @@ var
       '{"+X-A":null}', '{"?X-A":[]}', '{"++X-A":"bad"}',
       '{"+X_Forwarded_For":"bad"}', '{"?Content-Encoding":"bad"}',
       '{"X-A":"${request_uri"}', '{"X-A":"$http_"}', '{"X-A":"$"}',
-      '{"X-A":"${request_uri!}"}', '{"X-A":"$9"}', '{"X-A":"\u007f"}');
+      '{"X-A":"${request_uri!}"}', '{"X-A":"$9"}', '{"X-A":"\u007f"}',
+      '{"X-Ssl-Authenticated":"SUCCESS"}',
+      '{"X-Ssl-Authenticated":"$http_x_ssl_authenticated"}',
+      '{"X-Ssl-Authenticated":"$ssl_client_s_dn"}',
+      '{"X_SSL-Authenticated":"$ssl_client_verify"}',
+      '{"+X-Ssl-Authenticated":"$ssl_client_verify"}',
+      '{"?X-Ssl-Authenticated":"$ssl_client_verify"}',
+      '{"X-Ssl-Authenticated":["$ssl_client_verify","$ssl_client_verify"]}',
+      '{"X-Ssl-Authenticated:bad":"$ssl_client_verify"}',
+      '{"X-Ssl-Authenticated-Extra":"$ssl_client_verify"}',
+      '{"X-Unrecognized":"$ssl_client_unknown"}');
   var
     parsed: TTestProxySettings;
     route: THttpProxyUrlSettings;
@@ -18601,7 +19057,6 @@ var
     j: integer;
     bak: boolean;
   begin
-    name := TempDir + 'proxy-routes.json';
     parsed := nil;
     try
       // Opt in for this test only: the native proxy must not change shared RTTI.
@@ -18615,13 +19070,14 @@ var
           'native method RTTI');
       end;
       parsed := TTestProxySettings.Create;
-      Check(FileFromString('{"path":"/single","source":"' + ORIGIN + '"}', name));
+      NewProxyFile('{"path":"/single","source":"' + ORIGIN + '"}', name);
       CheckEqual(parsed.AddFromFile(name), 1, 'single route object');
       route := parsed.Url[0];
       if KebabCase then
         json := '[{"path":"/async/*","source":"' + ORIGIN +
           '","reverse-proxy":true,"custom-value":42,"strip-prefix":"/async",' +
           '"max-request-bytes":4294967296,' +
+          '"disable-web-socket":true,"reject-range":true,"send-remote-ip-response-header":true,' +
           '"methods":["get","post"],"options":["no-folder-html-index","publish-sha-256"],' +
           '"mem-cache":{"max-size-kb":64,"timeout-sec":30}},' +
           '{"path":"/other","source":"' + ORIGIN + '"}]'
@@ -18629,21 +19085,27 @@ var
         json := '[{"Path":"/async/*","Source":"' + ORIGIN +
           '","ReverseProxy":true,"CustomValue":42,"StripPrefix":"/async",' +
           '"MaxRequestBytes":4294967296,' +
+          '"DisableWebSocket":true,"RejectRange":true,"SendRemoteIPResponseHeader":true,' +
           '"Methods":["urmGet","urmPost"],"Options":["hpoNoFolderHtmlIndex","hpoPublishSha256"],' +
           '"MemCache":{"MaxSizeKB":64,"TimeoutSec":30}},' +
           '{"Path":"/other","Source":"' + ORIGIN + '"}]';
-      Check(FileFromString(json, name));
+      NewProxyFile(json, name);
       CheckEqual(parsed.AddFromFile(name), 2, 'route array');
       if Check(length(parsed.Url) = 3) then
       begin
-        Check(parsed.Url[1].ReverseProxy, 'native JSON reverse proxy flag');
+        Check(hpoReverseProxy in parsed.Url[1].Options, 'native JSON reverse proxy flag');
+        Check([hpoDisableWebSocket, hpoRejectRange, hpoSendRemoteIPResponseHeader] <=
+          parsed.Url[1].Options, 'native JSON boolean policies');
+        Check(parsed.Url[2].Options = [], 'backward-compatible defaults');
         CheckEqual(parsed.Url[1].MaxRequestBytes, Int64(1) shl 32);
         CheckEqual(parsed.Url[2].MaxRequestBytes, 0);
         Check(parsed.Url[1].Methods = [urmGet, urmPost], 'HTTP method names');
-        Check(parsed.Url[1].Options = [hpoNoFolderHtmlIndex, hpoPublishSha256],
+        Check(parsed.Url[1].Options = [hpoNoFolderHtmlIndex, hpoPublishSha256,
+          hpoReverseProxy, hpoDisableWebSocket, hpoRejectRange, hpoSendRemoteIPResponseHeader],
           'option names');
         if KebabCase then
-          Check(PosEx('"options":["no-folder-html-index","publish-sha-256"]',
+          Check(PosEx('"options":["no-folder-html-index","publish-sha-256","reverse-proxy",' +
+            '"disable-web-socket","reject-range","send-remote-ip-response-header"]',
             ObjectToJson(parsed.Url[1])) > 0, 'kebab-case set serialization');
         CheckEqual(parsed.Url[1].StripPrefix, '/async');
         CheckEqual(parsed.Url[1].MemCache.MaxSizeKB, 64, 'nested property name');
@@ -18652,8 +19114,8 @@ var
           CheckEqual(TTestProxyUrlSettings(parsed.Url[1]).CustomValue, 42,
             'route subclass loaded through factory');
       end;
-      Check(FileFromString('[{"path":"/rollback","source":"' + ORIGIN +
-        '"},{"path":"/invalid","unknown-setting":1}]', name));
+      NewProxyFile('[{"path":"/rollback","source":"' + ORIGIN +
+        '"},{"path":"/invalid","unknown-setting":1}]', name);
       bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
       TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
@@ -18669,8 +19131,8 @@ var
       end;
       CheckEqual(length(parsed.Url), 3, 'rollback only routes from failed file');
       Check(parsed.Url[0] = route, 'keep previously loaded route');
-      Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
-        '","methods":["gett"]}', name));
+      NewProxyFile('{"path":"/invalid","source":"' + ORIGIN +
+        '","methods":["gett"]}', name);
       bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
       TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
@@ -18684,8 +19146,8 @@ var
       finally
         TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
       end;
-      Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
-        '","options":["no-folder-index"]}', name));
+      NewProxyFile('{"path":"/invalid","source":"' + ORIGIN +
+        '","options":["no-folder-index"]}', name);
       bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
       TSynLog.Family.ExceptionIgnoreCurrentThread := true;
       try
@@ -18702,9 +19164,7 @@ var
       CheckEqual(length(parsed.Url), 3, 'bad sets never create routes');
       if KebabCase then
       begin
-        DeleteFile(name);
-        name := TempDir + 'proxy-routes.hjson';
-        Check(FileFromString('# human-edited route file'#10'['#10'{'#10 +
+        NewProxyFile('# human-edited route file'#10'['#10'{'#10 +
           'path: /hjson/*'#10'source: ' + ORIGIN + #10 +
           'reverse-proxy: true'#10'rewrite-host: true'#10 +
           'methods: [get, post]'#10 +
@@ -18713,15 +19173,14 @@ var
           'X-Policy-Copy: $http_user_agent'#10'}'#10 +
           'response-headers: {'#10'+Set-Cookie: ["a=1", "b=2"]'#10 +
           '?X-Policy-Default: yes'#10'Server: null'#10'}'#10 +
-          '}'#10']', name));
+          '}'#10']', name, 'hjson');
         CheckEqual(parsed.AddFromFile(name), 1, 'HJson route with comments');
         if Check(length(parsed.Url) = 4) then
         begin
           CheckEqual(parsed.Url[3].Path, '/hjson/*');
           CheckEqual(parsed.Url[3].Source, ORIGIN);
-          Check(parsed.Url[3].ReverseProxy and parsed.Url[3].RewriteHost);
           Check(parsed.Url[3].Methods = [urmGet, urmPost]);
-          Check(parsed.Url[3].Options = [hpoNoFolderHtmlIndex]);
+          Check(parsed.Url[3].Options = [hpoNoFolderHtmlIndex, hpoReverseProxy, hpoRewriteHost]);
           Check(PosEx('"X-Policy-URI":"$request_uri"', ObjectToJson(parsed.Url[3])) > 0);
           Check(PosEx('"+Set-Cookie":["a=1","b=2"]', ObjectToJson(parsed.Url[3])) > 0);
           Check(PosEx('"?X-Policy-Default":"yes"', ObjectToJson(parsed.Url[3])) > 0);
@@ -18729,14 +19188,14 @@ var
         end;
         for j := 0 to high(BAD_POLICY) do
         begin
-          Check(FileFromString('{"path":"/invalid","source":"' + ORIGIN +
-            '","reverse-proxy":true,"request-headers":' + BAD_POLICY[j] + '}', name));
+          NewProxyFile('{"path":"/invalid","source":"' + ORIGIN +
+            '","reverse-proxy":true,"request-headers":' + BAD_POLICY[j] + '}', name, 'hjson');
           bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
           TSynLog.Family.ExceptionIgnoreCurrentThread := true;
           try
             try
               parsed.AddFromFile(name);
-              Check(false, 'invalid header policy should raise');
+              CheckUtf8(false, 'invalid header policy % should raise', [BAD_POLICY[j]]);
             except
               on E: EHttpProxyServer do
                 Check(PosEx('entry 1', StringToUtf8(E.Message)) > 0);
@@ -18746,10 +19205,27 @@ var
           end;
           CheckEqual(length(parsed.Url), 4, 'invalid header policy leaves routes unchanged');
         end;
-        Check(FileFromString('['#10'{'#10'path: "/rollback"'#10 +
+        NewProxyFile('{"path":"/invalid","source":"' + ORIGIN +
+          '","reverse-proxy":true,"response-headers":' +
+          '{"X-Ssl-Authenticated":"$ssl_client_verify"}}', name, 'hjson');
+        bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+        try
+          try
+            parsed.AddFromFile(name);
+            Check(false, 'TLS identity response header must remain reserved');
+          except
+            on E: EHttpProxyServer do
+              Check(PosEx('entry 1', StringToUtf8(E.Message)) > 0);
+          end;
+        finally
+          TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+        end;
+        CheckEqual(length(parsed.Url), 4, 'invalid TLS response policy rolled back');
+        NewProxyFile('['#10'{'#10'path: "/rollback"'#10 +
           'source: "' + ORIGIN + '"'#10'}'#10'{'#10 +
           'path: "/invalid"'#10'source: "' + ORIGIN + '"'#10 +
-          'options: ["no-folder-index"]'#10'}'#10']', name));
+          'options: ["no-folder-index"]'#10'}'#10']', name, 'hjson');
         bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
         TSynLog.Family.ExceptionIgnoreCurrentThread := true;
         try
@@ -18765,7 +19241,7 @@ var
         end;
         CheckEqual(length(parsed.Url), 4, 'HJson route rollback');
         // A failed normalization must not load a valid-looking partial prefix.
-        Check(FileFromString('{path: /invalid'#10'source: ' + ORIGIN + #10'}]', name));
+        NewProxyFile('{path: /invalid'#10'source: ' + ORIGIN + #10'}]', name, 'hjson');
         bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
         TSynLog.Family.ExceptionIgnoreCurrentThread := true;
         try
@@ -18782,8 +19258,8 @@ var
       end;
       if KebabCase then
       begin
-        Check(FileFromString('{path: /redirect'#10'host: EXAMPLE.test'#10 +
-          'redirect: "https://fixed.example$request_uri"'#10'return-status: 308'#10'}', name));
+        NewProxyFile('{path: /redirect'#10'host: EXAMPLE.test'#10 +
+          'redirect: "https://fixed.example$request_uri"'#10'return-status: 308'#10'}', name, 'hjson');
         CheckEqual(parsed.AddFromFile(name), 1, 'source-less HJson redirect');
         route := parsed.Url[high(parsed.Url)];
         CheckEqual(route.Host, 'EXAMPLE.test');
@@ -18798,7 +19274,7 @@ var
             3: json := '{"path":"/invalid","redirect":"/a","source":"http://localhost"}';
             4: json := '{"path":"/invalid","redirect":"/a","response-headers":{"Location":"/b"}}';
           end;
-          Check(FileFromString(json, name));
+          NewProxyFile(json, name, 'hjson');
           bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
           TSynLog.Family.ExceptionIgnoreCurrentThread := true;
           try
@@ -18873,11 +19349,13 @@ begin
     settings.Server.ServerName := 'proxyfactory';
     settings.DiskCache.Path := cache;
     url := settings.AddFolder(root, 'static');
-    url.Options := [hpoPublishMd5, hpoPublishSha256];
+    // hpoRejectRange does not change local-file range handling
+    url.Options := [hpoSendRemoteIPResponseHeader, hpoRejectRange,
+                    hpoPublishMd5, hpoPublishSha256];
     url.RejectCsv := '*.secret';
     url := settings.AddFolder(root, 'flat');
     url.Options := [hpoNoSubFolder, hpoNoFolderHtmlIndex];
-    settings.AddProxy(ORIGIN, 'remote');
+    settings.AddProxy(ORIGIN, 'remote').SetOptions([hpoSendRemoteIPResponseHeader]);
     settings.AddProxy('http://127.0.0.1:8882/files', 'noslash');
     url := settings.AddProxy(ORIGIN, 'slow');
     if fOwner.MultiThread then
@@ -18892,7 +19370,7 @@ begin
     url.Methods := [urmGet, urmPost];
     // #837: all URL helpers should call the virtual factory
     url := settings.AddFastCgi('fcgi://127.0.0.1:1/var/www', 'unused');
-    url.Disabled := true; // no FastCGI application needed here
+    url.SetOptions([hpoDisabled]); // no FastCGI application needed here
     fn := TempDir + 'proxyfactory.json';
     try
       if not CheckFailed(FileFromString(JsonEncode(['Path', '/json/*',
@@ -18910,9 +19388,13 @@ begin
     if not CheckFailed(url is TTestProxyUrlSettings) then
       CheckEqual(TTestProxyUrlSettings(url).CustomValue, 42);
     CheckEqual(url.HttpKeepAlive, 30); // inherited default
+    CheckRouteNormalization;
     CheckRouteFile(false); // native RTTI defaults
     CheckRouteFile(true);  // application-selected kebab-case
     CheckRouteFile(false); // verify restoration of native names
+    CheckRouteOptions(scNoTrim);
+    CheckRouteOptions(scLowerCaseFirst);
+    CheckRouteOptions(scKebabCase);
     CheckLocations;
     CheckRouteAuthentication;
     proxy := TTestProxyServer.Create(settings);
@@ -18933,6 +19415,7 @@ begin
     CheckEqual(clt.Content, HELLO, 'static');
     Expect('GET', '/static/hello.txt', HTTP_SUCCESS);
     CheckEqual(clt.Content, HELLO, 'static again');
+    CheckEqual(clt.HeaderGetValue('X-REMOTE-IP'), '127.0.0.1');
     validator := clt.HeaderGetValue('ETAG');
     if validator <> '' then
       validator := 'If-None-Match: ' + validator
@@ -18993,6 +19476,7 @@ begin
     // local folder: hpoNoSubFolder and hpoNoFolderHtmlIndex
     Expect('GET', '/flat/hello.txt', HTTP_SUCCESS);
     CheckEqual(clt.Content, HELLO, 'flat');
+    CheckEqual(clt.HeaderGetValue('X-REMOTE-IP'), '', 'no route IP leak');
     Expect('GET', '/flat/sub/inner.txt', HTTP_FORBIDDEN);
     Expect('GET', '/flat/', HTTP_NOTFOUND);
     // remote URI: a small resource is retrieved once, then served from cache
@@ -19003,6 +19487,7 @@ begin
     CheckEqual(proxyget, gets + 1, 'remote small get');
     Expect('GET', '/remote/small.txt', HTTP_SUCCESS);
     CheckEqual(clt.Content, proxysmall, 'remote small again');
+    CheckEqual(clt.HeaderGetValue('X-REMOTE-IP'), '127.0.0.1');
     CheckEqual(proxyget, gets + 1, 'remote small cached');
     Expect('HEAD', '/remote/small.txt', HTTP_SUCCESS);
     CheckEqual(clt.Content, '', 'remote head has no body');
@@ -19103,6 +19588,7 @@ begin
     Check(PosEx('hello.txt', clt.Content) > 0, 'static index with no slash');
     Expect('GET', '/static/local.bin', HTTP_PARTIALCONTENT, 'Range: bytes=10-109');
     Check(EqualBuf(clt.Content, copy(local, 11, 100)), 'static range');
+    CheckEqual(clt.HeaderGetValue('X-REMOTE-IP'), '127.0.0.1');
     // remote URI: range and conditional requests on a cached resource
     Expect('GET', '/remote/big.bin', HTTP_PARTIALCONTENT, 'Range: bytes=10-109');
     Check(EqualBuf(clt.Content, copy(proxybig, 11, 100)), 'remote range');
@@ -21036,7 +21522,7 @@ type
   TSChannelTestFlags = set of (
    stfExpected, stfCallbacks, stfRejectEach, stfDisableTls13, stfOneWayTls,
    stfOpenSslServer, stfEachInvalid, stfHugeContent, stfKeyUpdate,
-   stfSchannelClient, stfPemServer, stfPemEncrypted);
+   stfSchannelClient, stfPemServer, stfPemEncrypted, stfRequireTls13);
 
   TRunCase = class
   public
@@ -21105,8 +21591,9 @@ end;
 function TRunCase.DoHugeRequest(Ctxt: THttpServerRequestAbstract): cardinal;
 var
   tls: INetTls;
-  cert: RawByteString;
-  hash, subject: RawUtf8;
+  identity: TNetTlsClientCertificate;
+  hash, serial: RawUtf8;
+  verified: boolean;
   digest: THash512Rec;
   deadline: Int64;
 begin
@@ -21117,23 +21604,38 @@ begin
     Test.Check(tls.GetAcceptState(@deadline) = tasReady,
       'TLS accepted before HTTP dispatch');
     Test.CheckEqual(deadline, 0, 'TLS accept deadline cleared');
-    cert := tls.GetRawLocal(@hash);
-    fLocalCertMatches := (cert = Server.Save(cccCertOnly, '', ccfBinary)) and
-      (HashForChannelBinding(cert, hash, digest) = 32);
+    identity.Der := tls.GetRawLocal(@hash);
+    fLocalCertMatches :=
+      (identity.Der = Server.Save(cccCertOnly, '', ccfBinary)) and
+      (HashForChannelBinding(identity.Der, hash, digest) = 32);
     // Exercise both server providers, including the TLS 1.3 key-update case.
-    subject := 'stale';
-    cert := tls.VerifiedClientCertificate(@subject);
+    identity.Der := 'stale';
+    identity.Subject := 'stale';
+    identity.Issuer := 'stale';
+    identity.Serial := 'stale';
+    verified := tls.VerifiedClientCertificate(@identity);
     if (Client = nil) or (stfOneWayTls in Flags) or (stfEachInvalid in Flags) then
     begin
-      Test.Check(cert = '', 'no verified client DER');
-      Test.CheckEqual(subject, '', 'no verified client DN');
+      Test.Check(not verified, 'no verified client');
+      Test.Check(identity.Der = '', 'no verified client DER');
+      Test.CheckEqual(identity.Subject, '', 'no verified client subject');
+      Test.CheckEqual(identity.Issuer, '', 'no verified client issuer');
+      Test.CheckEqual(identity.Serial, '', 'no verified client serial');
     end
     else if stfExpected in Flags then
     begin
-      Test.Check(cert = Client.Save(cccCertOnly, '', ccfBinary), 'verified client DER');
-      Test.CheckEqual(subject, XNameAsRfc2253(Client.GetSubject('DER')),
-        'cached verified client DN');
-      Test.Check(subject <> '', 'verified client subject was not formatted');
+      Test.Check(verified, 'verified client');
+      Test.Check(identity.Der = Client.Save(cccCertOnly, '', ccfBinary), 'verified client DER');
+      Test.CheckEqual(identity.Subject, XNameAsRfc2253(Client.GetSubject('DER')),
+        'cached verified client subject DN');
+      Test.CheckEqual(identity.Issuer, XNameAsRfc2253(Client.GetIssuer('DER')),
+        'cached verified client issuer DN');
+      serial := HumanHexToBin(Client.GetSerial);
+      Test.CheckEqual(identity.Serial, AsnSerialToHex(pointer(serial), length(serial)),
+        'cached verified client serial');
+      Test.Check(identity.Subject <> '', 'verified client subject was not formatted');
+      Test.Check(identity.Issuer <> '', 'verified client issuer was not formatted');
+      Test.Check(identity.Serial <> '', 'verified client serial was not formatted');
     end;
   end;
   if Ctxt.Url <> '/huge' then
@@ -21213,6 +21715,9 @@ begin
       secure := NewOpenSslNetTls;
     end;
     secure.AfterConnection(socket, tls, 'localhost');
+    if stfRequireTls13 in Flags then
+      Test.CheckUtf8(PosEx('TLSv1.3', tls.CipherName) <> 0,
+        'expected TLS 1.3, negotiated %', [tls.CipherName]);
     if Intermediate <> nil then
     begin
       // Inspect the actual TLS Certificate message: the OpenSSL client did
@@ -21225,7 +21730,7 @@ begin
       for pos := 0 to high(chain) do
         if chain[pos]^.ToBinary = Intermediate.Save(cccCertOnly, '', ccfBinary) then
           found := true;
-      Test.Check(found, 'PEM intermediate missing from TLS peer chain');
+      Test.Check(found, 'intermediate missing from TLS peer chain');
     end;
     if stfHugeContent in Flags then
       request := Make([
@@ -21364,6 +21869,7 @@ var
   raw: PCCERT_CONTEXT;
   connected: boolean;
   log: ISynLog;
+  chain: Pstack_st_X509;
 begin
   TSynLog.EnterLocal(log, 'Execute %', [Port], self);
   cafile := '';
@@ -21372,9 +21878,29 @@ begin
   InitNetTlsContext(tls);
   if not (stfOpenSslServer in Flags) and not (stfPemServer in Flags) then
   begin
-    tls.CertificateBin := Server.Save(
-      cccCertWithPrivateKey, '3des=mtls-test', ccfBinary);
     tls.PrivatePassword := 'mtls-test';
+    if Intermediate = nil then
+      tls.CertificateBin := Server.Save(
+        cccCertWithPrivateKey, '3des=mtls-test', ccfBinary)
+    else
+    begin
+      // include the issuer in the PFX, preserving the legacy Windows format
+      chain := NewOpenSslStack;
+      if chain = nil then
+        raise ESynException.Create('unable to allocate PFX certificate stack');
+      try
+        if chain^.Add(Intermediate.Handle) <> 1 then
+          raise ESynException.Create('unable to add PFX intermediate');
+        tls.CertificateBin := PX509(Server.Handle)^.ToPkcs12(
+          PEVP_PKEY(Server.PrivateKeyHandle), tls.PrivatePassword, chain,
+          NID_pbe_WithSHA1And3_Key_TripleDES_CBC,
+          NID_pbe_WithSHA1And3_Key_TripleDES_CBC, 0, 1, EVP_sha1);
+        if tls.CertificateBin = '' then
+          raise ESynException.Create('unable to build PFX certificate chain');
+      finally
+        chain^.Free; // certificates are owned by the ICryptCert instances
+      end;
+    end;
   end
   else
   begin
@@ -21527,7 +22053,7 @@ var
   previous: TNewNetTls;
   algo: TCryptCertAlgo;
   store: TWinCertStore;
-  ca, unknownca, intermediate, chained: ICryptCert;
+  ca, unknownca, intermediate, chained, intermediate13, chained13: ICryptCert;
   server, valid, unknown, expired, wrongusage: ICryptCert;
   {$endif SCHANNEL_VERIFY}
 begin
@@ -21611,8 +22137,42 @@ begin
       [stfExpected, stfPemServer, stfPemEncrypted, stfDisableTls13]);
     RunCase('19023', sttFile, server, ca, unknown,
       [stfPemServer, stfDisableTls13]);
+    // issue #964: wire chain from the private store, with the legacy API
     RunCase('19024', sttFile, chained, ca, valid,
       [stfExpected, stfPemServer, stfDisableTls13], intermediate);
+    if SChannelEnableTls13 and
+       (wsTls13 in WindowsSpecs) and
+       (OpenSslVersion >= $10101000) then
+    begin
+      // use a fresh chain to avoid sharing any issuer cache with 19024
+      intermediate13 := algo.Generate([cuCA, cuKeyCertSign],
+        'mORMot PEM TLS 1.3 intermediate', ca);
+      Check(intermediate13 <> nil, 'intermediate13');
+      chained13 := algo.Generate([cuTlsServer], 'localhost', intermediate13);
+      Check(chained13 <> nil, 'chained13');
+      RunCase('19025', sttFile, chained13, ca, valid,
+        [stfExpected, stfPemServer, stfRequireTls13], intermediate13);
+    end;
+    // issue #964: PFX import uses its own memory store too (fresh issuers)
+    intermediate := algo.Generate([cuCA, cuKeyCertSign],
+      'mORMot PFX TLS 1.2 intermediate', ca);
+    Check(intermediate <> nil, 'PFX intermediate');
+    chained := algo.Generate([cuTlsServer], 'localhost', intermediate);
+    Check(chained <> nil, 'PFX server');
+    RunCase('19026', sttFile, chained, ca, valid,
+      [stfExpected, stfDisableTls13], intermediate);
+    if SChannelEnableTls13 and
+       (wsTls13 in WindowsSpecs) and
+       (OpenSslVersion >= $10101000) then
+    begin
+      intermediate13 := algo.Generate([cuCA, cuKeyCertSign],
+        'mORMot PFX TLS 1.3 intermediate', ca);
+      Check(intermediate13 <> nil, 'PFX intermediate13');
+      chained13 := algo.Generate([cuTlsServer], 'localhost', intermediate13);
+      Check(chained13 <> nil, 'PFX server13');
+      RunCase('19027', sttFile, chained13, ca, valid,
+        [stfExpected, stfRequireTls13], intermediate13);
+    end;
     // validate many TLS records (huge POST) over TLS 1.2
     RunCase('19003', sttFile, server, ca, valid,
       [stfExpected, stfHugeContent, stfDisableTls13]);

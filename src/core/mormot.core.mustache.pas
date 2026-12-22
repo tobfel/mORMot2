@@ -163,8 +163,8 @@ type
     function GetVariantFromContext(const ValueName: RawUtf8): variant;
     procedure PopContext;
     // inherited class should override those methods used by RenderContext()
-    function GotoNextListItem: boolean;
-      virtual; abstract;
+    procedure RenderList(Template: TSynMustache; TagStart, TagEnd: PtrInt); virtual;
+    function GotoNextListItem: boolean; virtual; abstract;
     function GetVarDataFromContext(ValueSpace: integer; const ValueName: RawUtf8;
       var Value: TVarData): TSynMustacheSectionType; virtual; abstract;
     procedure AppendValue(ValueSpace: integer; const ValueName: RawUtf8;
@@ -269,6 +269,8 @@ type
     end;
     fOnGetGlobalData: TOnGetGlobalData;
     procedure PushContext(Value: pointer; Rtti: TRttiCustom);
+    function TryRenderList(Template: TSynMustache; TagStart, TagEnd: PtrInt): boolean;
+    procedure RenderList(Template: TSynMustache; TagStart, TagEnd: PtrInt); override;
     function GotoNextListItem: boolean; override;
     function GetDataFromContext(const ValueName: RawUtf8;
       out rc: TRttiCustom; out d: pointer): boolean;
@@ -683,6 +685,13 @@ begin
   inherited Destroy;
   if fOwnWriter then
     fWriter.Free;
+end;
+
+procedure TSynMustacheContext.RenderList(Template: TSynMustache;
+  TagStart, TagEnd: PtrInt);
+begin
+  while GotoNextListItem do
+    Template.RenderContext(self, TagStart, TagEnd);
 end;
 
 procedure TSynMustacheContext.PopContext;
@@ -1133,6 +1142,95 @@ begin
         else
           result := true;
       end;
+end;
+
+procedure TSynMustacheContextData.RenderList(Template: TSynMustache;
+  TagStart, TagEnd: PtrInt);
+begin
+  if (PClass(self)^ <> TSynMustacheContextData) or // respect inherited overrides
+     (TagStart > TagEnd) or
+     not TryRenderList(Template, TagStart, TagEnd) then
+    inherited RenderList(Template, TagStart, TagEnd);
+end;
+
+function TSynMustacheContextData.TryRenderList(Template: TSynMustache;
+  TagStart, TagEnd: PtrInt): boolean;
+var
+  path, name: PUtf8Char;
+  i, len, count: PtrInt;
+  item: TRttiCustom;
+  first, t: PSynMustacheTag;
+  p: PRttiCustomProp;
+  row: PAnsiChar;
+  fields: array[0..31] of PRttiCustomProp; // larger sections use RenderContext
+begin
+  result := false;
+  count := TagEnd - TagStart + 1;
+  with fContext[fContextCount - 1] do
+  begin
+    if (fPathDelim <> '.') or
+       (count > length(fields)) or
+       (Info.Kind <> rkDynArray) then
+      exit;
+    item := Info.ArrayRtti;
+    if (item = nil) or
+       not (rcfHasOffsetGetProperties in item.Flags) or
+       (item.Props.CountNonVoid = 0) then
+      exit;
+    first := @Template.fTags[TagStart];
+    t := first;
+    for i := 0 to count - 1 do  // resolve direct fields once, before any writing
+    begin
+      p := nil;
+      case t^.Kind of
+        mtText:
+          ;
+        mtVariable,
+        mtVariableUnescape,
+        mtVariableUnescapeAmp:
+          begin
+            path := pointer(t^.Value);
+            if (path = nil) or
+               (path^ in ['-', '.']) then
+              exit;
+            len := GetNextItemTrimedBuffer(path, fPathDelim, name);
+            if (path <> nil) or
+               (len > 254) then // ValueByPath uses a ShortString
+              exit;
+            p := item.Props.Find(name, len);
+            if (p = nil) or
+               (p^.Value = nil) then
+              exit;
+          end;
+      else
+        exit;
+      end;
+      fields[i] := p;
+      inc(t);
+    end;
+    while GotoNextListItem do
+    begin
+      row := Info.ValueIterate(Data, ListCurrent, Temp.Data, item);
+      if row = nil then
+      begin
+        // nil class instance: search outer contexts
+        Template.RenderContext(self, TagStart, TagEnd);
+        continue;
+      end;
+      t := first;
+      for i := 0 to count - 1 do
+      begin
+        p := fields[i];
+        if p = nil then
+          fWriter.AddNoJsonEscape(t^.TextStart, t^.TextLen)
+        else
+          p^.Value.ValueWriteText(row + p^.OffsetGet, fWriter,
+            (t^.Kind = mtVariable) xor fEscapeInvert);
+        inc(t);
+      end;
+    end;
+  end;
+  result := true;
 end;
 
 function TSynMustacheContextData.GetDataFromContext(const ValueName: RawUtf8;
@@ -1866,8 +1964,7 @@ begin
             end;
           msList:
             begin
-              while Context.GotoNextListItem do
-                RenderContext(Context, TagStart + 1, t^.SectionOppositeIndex - 1);
+              Context.RenderList(self, TagStart + 1, t^.SectionOppositeIndex - 1);
               TagStart := t^.SectionOppositeIndex;
               // ignore whole section since we just rendered it as a list
               continue;
@@ -2568,7 +2665,7 @@ begin
      not VarIsStr(a^.Values[1]) then
     exit;
   VariantToTempUtf8(a^.Values[1], k);
-  v := a^.GetPVariantByPathP(k.Text);
+  v := o^.GetPVariantByPathP(k.Text);
   TempUtf8Done(k);
   if v = nil then
     Result := a^.Values[2] // return default

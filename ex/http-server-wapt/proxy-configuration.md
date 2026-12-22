@@ -625,6 +625,34 @@ flags. Use the listener's `log` object to configure access logging when
 enabled. On a virtual-host listener, add an explicit route for
 `/favicon.ico`. The built-in global favicon route is skipped.
 
+**IP banning and blacklists.** Add `ban-40x-ip` to `server.options` to
+temporarily ban IPv4 peers on HTTP errors (400 or above 401, excluding
+internal status codes). The following optional listener settings control
+banning across all virtual hosts:
+
+| Server setting | Role |
+| --- | --- |
+| `ban-40x-seconds` | Temporary ban duration in seconds, default 4, rounded to a power of two. |
+| `ban-40x-max-per-second` | Maximum temporary bans remembered per second, default 1024. Set to 0 to disable temporary bans. |
+| `black-list-uri` | HTTP(S) URI of a text IPv4/CIDR blacklist, empty by default. Independent of `ban-40x-ip`. |
+| `black-list-uri-reload-min` | Blacklist refresh interval in minutes, default 1440 (daily). Set to 0 for a single load. |
+
+For example, merge these fields into the existing `server` block:
+
+```hjson
+server: {
+  options: [enable-logging, ban-40x-ip]
+  ban-40x-seconds: 4
+  ban-40x-max-per-second: 1024
+  black-list-uri: "https://example.org/ipv4-blacklist.txt"
+  black-list-uri-reload-min: 1440
+}
+```
+
+Banning applies to the TCP peer, not the address resolved from
+`X-Forwarded-For`. Take care when enabling it behind a shared ingress
+proxy or NAT. These settings currently support IPv4 only.
+
 | Host setting | Role |
 | --- | --- |
 | `names` | Required nonempty array of exact DNS names. Names must be unique across the listener, ignoring case. Include them in the certificate SANs. |
@@ -721,6 +749,35 @@ The files rotate daily and can be collected by a log agent.
 
 ### Route fields and handlers
 
+Native route flags can be specified in the `options` array, as individual
+boolean fields, or both. For example, these two reverse routes have the
+same options:
+
+```hjson
+{ path: "/api/*"
+  source: "http://127.0.0.1:8080"
+  options: [reverse-proxy, rewrite-host]
+  require-client-certificate: false
+}
+```
+
+```hjson
+{ path: "/api/*"
+  source: "http://127.0.0.1:8080"
+  reverse-proxy: true
+  rewrite-host: true
+  require-client-certificate: false
+}
+```
+
+The array enables options in addition to the WAPT route defaults. An explicit
+boolean overrides both the array and the defaults, regardless of field order.
+For example, an empty array does not disable client-certificate verification;
+use `require-client-certificate: false` for a public route. Both
+`require-client-certificate` and `connection-affinity` default to true in WAPT
+(connection affinity is disabled for non-reverse routes). The native set names
+use the usual application-selected kebab-case RTTI naming.
+
 | Route field | Default or behavior |
 | --- | --- |
 | `path`, `strip-prefix` | `path` is required. `strip-prefix` is optional and defaults to retaining the full route path. |
@@ -730,9 +787,11 @@ The files rotate daily and can be collected by a log agent.
 | `source` | Local folder, a single file with `serve-file`, an HTTP(S) resource, CGI, or FastCGI. Required for source-based handlers. |
 | `serve-file` | Default `false`. With a fixed filename in `source`, serves that file on GET/HEAD. |
 | `reverse-proxy`, `rewrite-host`, `forward-ssl-auth` | All default `false`. Enable WAPT forwarding, override outbound Host, and export verified WAPT TLS identity, respectively. |
-| `websocket`, `allow-range` | Default `false` on WAPT reverse routes. Set `websocket: true` for WebSocket upgrades and `allow-range: true` to forward Range requests to the origin. Disallowed upgrades receive `400`. Disallowed Range requests receive `501`. |
+| `websocket`, `allow-range` | Default `false` on WAPT reverse routes. Set `websocket: true` or `allow-range: true` to enable the respective native behavior. |
+| `disable-web-socket`, `reject-range` | Native reverse-proxy opt-outs (both default `false` in the base settings class); the WAPT switches above also map to them. Disallowed upgrades receive `400` and disallowed Range requests receive `501`, before dialing the origin or accepting a body. An invalid request can be rejected earlier by the HTTP parser. Local file/cache Range handling is unaffected. |
+| `send-remote-ip-response-header` | Default `false`. On admitted requests, the proxy emits its resolved frontend address as `X-Remote-IP` on native responses, including 101 and gateway failures. Forwarded addresses are resolved according to the existing trusted-proxy/explicit remote-IP header settings. Origin/callback copies of the field and all hyphen/underscore aliases are removed on this route. No header is generated for an unmatched request, parser failure, ACL/authentication denial or route policy rejection. |
 | `max-request-bytes` | Default `0`. Sets a route body limit in bytes. Zero or negative removes the route-specific limit. Greater limits cannot override a lower native limit. |
-| `connection-affinity` | Default `false`. Opt in to one dedicated HTTP/1.1 origin socket per frontend connection for connection-bound authentication (e.g. NTLM). Never share it with another client. |
+| `connection-affinity` | Default `true` for WAPT reverse routes (`false` in the native base settings). Opt out explicitly with `false`. Dedicates an HTTP/1.1 origin socket per frontend connection for connection-bound authentication (e.g. NTLM). Never share it with another client. |
 | `return-status`, `redirect` | Terminal handlers use no `source`. Use a status from 400 to 599 for a local error, or use `redirect` with an optional 301, 302, 303, 307, or 308 status. Redirect defaults to 302. ACLs and methods still apply. |
 | `request-headers`, `response-headers` | Optional header policy objects. See below. |
 
@@ -817,7 +876,13 @@ A plain key replaces all existing values. A string array sets several
 values. `null` removes the field. Prefix a key with `+` to append or
 `?` to set it only if absent. For example, `+Set-Cookie` can add a
 separate cookie field. Framing, connection, TLS identity, forwarding,
-and authentication challenge headers belong to the proxy. The response
+and authentication challenge headers belong to the proxy, with the verified TLS
+request mappings described below as the only identity-name exception. Use
+`send-remote-ip-response-header: true` instead of trying to set the reserved
+`X-Remote-IP` identity header through response-header templates. When enabled,
+the proxy removes every upstream spelling of that header (including underscore
+aliases) and emits its own resolved address, also on WebSocket upgrades.
+When disabled, upstream response headers are not filtered for this purpose. The response
 `Server` field supports replacement and removal. Rewrite outbound Host
 with `rewrite-host`.
 
@@ -828,6 +893,34 @@ with `rewrite-host`.
 | `$remote_addr`, `$realip_remote_addr` | Resolved client address and actual TCP peer. |
 | `$remote_user`, `$auth_scheme` | Identity and scheme from successful frontend HTTP authentication. |
 | `$http_<field>` | Request field with underscores treated as hyphens, e.g. `$http_user_agent`. Missing or stripped values expand to empty. |
+| `$ssl_client_verify` | `SUCCESS` for a verified frontend TLS client certificate, `NONE` on TLS without one; unavailable on cleartext. |
+| `$ssl_client_s_dn` | Verified client certificate subject DN in RFC 2253 format (UTF-8). |
+| `$ssl_client_i_dn` | Verified client certificate issuer DN in RFC 2253 format (UTF-8). |
+| `$ssl_client_fingerprint` | Lowercase hexadecimal SHA-1 fingerprint of the verified DER client certificate. |
+| `$ssl_client_serial` | Uppercase hexadecimal serial number of the verified client certificate, without separators. |
+
+For example, the WAPT identity headers can be populated without a Pascal callback:
+
+```hjson
+request-headers: {
+  X-Ssl-Authenticated: "$ssl_client_verify"
+  X-Ssl-Client-Dn: "$ssl_client_s_dn"
+  X-Ssl-Client-Sha1: "$ssl_client_fingerprint"
+  SSL-Client-I-Dn: "$ssl_client_i_dn"
+  SSL-Client-Serial: "$ssl_client_serial"
+}
+```
+
+A field whose entire value is an unavailable TLS variable is omitted, rather
+than sent empty. Other missing variables still expand to empty as before.
+Incoming TLS identity assertions are stripped before applying the policy.
+The reserved request names above, and `SSL-Client-Verify`, `SSL-Client-S-Dn`,
+`SSL-Client-Fingerprint` (also with an `X-` prefix), may only be removed or
+replaced by their corresponding single verified TLS variable. Underscore
+aliases, arbitrary literals, other variables, append/default operations and
+multiple values remain forbidden. TLS identity names remain reserved in
+response policies. No certificate identity is sent unless explicitly configured.
+
 
 Single variables can be written as `$name`. Use `${name}` to mark a
 boundary within a quoted string and `$$` for a literal dollar sign.

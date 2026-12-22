@@ -919,6 +919,25 @@ type
     end;
   end;
 
+  TMustacheObject = class(TPersistent)
+  private
+    fName: RawUtf8;
+  published
+    property Name: RawUtf8
+      read fName write fName;
+  end;
+  TMustacheObjectChild = class(TMustacheObject);
+  TMustacheObjectArray = array of TMustacheObject;
+
+  TMustacheObjectGetter = class(TMustacheObject)
+  private
+    function GetComputed: RawUtf8;
+  published
+    property Computed: RawUtf8
+      read GetComputed;
+  end;
+  TMustacheObjectGetterArray = array of TMustacheObjectGetter;
+
 const
   __TMustacheTest = 'desc,template,expected RawUtf8 data,partials variant';
   __TMustacheTests = 'tests TArray<TMustacheTest>';
@@ -944,6 +963,11 @@ const
       '"Alias":"mebr","Connected":true,"Resto":0}]}';
   RES_LOR = '- Gamegie Samsagace (false)<BR>'#13#10'- Touque Peregrin (false)<BR>'#13#10;
 
+function TMustacheObjectGetter.GetComputed: RawUtf8;
+begin
+  result := Name;
+end;
+
 procedure TTestCoreProcess.MustacheRenderer;
 var
   mustacheJson: RawByteString;
@@ -954,6 +978,8 @@ var
   helpers: TSynMustacheHelpers;
   colors: TMustacheColors;
   lor: TMustacheLOR;
+  objects: TMustacheObjectArray;
+  getters: TMustacheObjectGetterArray;
   guid: TGuid;
   spec, i: integer;
 begin
@@ -1131,6 +1157,16 @@ begin
   html := mustache.RenderJson('{tval:5}', nil, TSynMustache.HelpersGetStandardList);
   CheckEqual(html, '1+3=5 - is it 4?');
   mustache := TSynMustache.Parse(
+    '{{get customer,"name","Guest"}}/{{get customer,"address.city","?"}}/' +
+    '{{get customer,"rebate",5}}');
+  html := mustache.RenderJson(
+    '{customer:{name:"Ravi",address:{city:"Pune"},rebate:0}}',
+    nil, TSynMustache.HelpersGetStandardList);
+  CheckEqual(html, 'Ravi/Pune/0');
+  html := mustache.RenderJson('{customer:{id:27}}',
+    nil, TSynMustache.HelpersGetStandardList);
+  CheckEqual(html, 'Guest/?/5');
+  mustache := TSynMustache.Parse(
     '{{newguid}}');
   html := mustache.RenderJson('{}', nil, TSynMustache.HelpersGetStandardList);
   check((html <> '') and
@@ -1179,6 +1215,57 @@ begin
   checkEqual(html, RES_LOR, 'RenderJson2Empty');
   html := mustache.RenderData(lor, TypeInfo(TMustacheLOR));
   checkEqual(html, RES_LOR, 'RenderData2Empty');
+
+  // direct record fields, escaping and fallback to the enclosing context
+  colors.items[0].name := '<red>';
+  mustache := TSynMustache.Parse(
+    '{{#items}}{{Name}}/{{{name}}}/{{&name}};{{/items}}');
+  CheckEqual(mustache.RenderData(colors, TypeInfo(TMustacheColors)),
+    '&lt;red&gt;/<red>/<red>;green/green/green;blue/blue/blue;');
+  CheckEqual(mustache.RenderData(colors, TypeInfo(TMustacheColors),
+    nil, nil, nil, nil, {EscapeInvert=}true),
+    '<red>/&lt;red&gt;/&lt;red&gt;;green/green/green;blue/blue/blue;');
+  mustache := TSynMustache.Parse(
+    '{{#items}}{{url}}{{header}}{{missing}};{{/items}}');
+  CheckEqual(mustache.RenderData(colors, TypeInfo(TMustacheColors)),
+    '#RedColors;#GreenColors;#BlueColors;');
+
+  // direct class properties, including inherited properties and nil items
+  Rtti.RegisterObjArray(TypeInfo(TMustacheObjectArray), TMustacheObject);
+  Check(rcfHasOffsetGetProperties in Rtti.RegisterClass(TMustacheObject).Flags);
+  SetLength(objects, 3);
+  try
+    objects[0] := TMustacheObject.Create;
+    objects[0].Name := '<red>';
+    objects[2] := TMustacheObjectChild.Create;
+    objects[2].Name := 'blue';
+    mustache := TSynMustache.Parse('{{#.}}{{Name}}/{{{Name}}};{{/.}}');
+    CheckEqual(mustache.RenderData(objects, TypeInfo(TMustacheObjectArray)),
+      '&lt;red&gt;/<red>;/;blue/blue;');
+    CheckEqual(mustache.RenderData(objects, TypeInfo(TMustacheObjectArray),
+      nil, nil, nil, nil, {EscapeInvert=}true),
+      '<red>/&lt;red&gt;;/;blue/blue;');
+    mustache := TSynMustache.Parse('{{#.}}{{Name}}{{missing}};{{/.}}');
+    CheckEqual(mustache.RenderData(objects, TypeInfo(TMustacheObjectArray)),
+      '&lt;red&gt;;;blue;');
+  finally
+    ObjArrayClear(objects);
+  end;
+
+  // a getter makes the RTTI ineligible for direct rendering
+  Rtti.RegisterObjArray(TypeInfo(TMustacheObjectGetterArray), TMustacheObjectGetter);
+  Check(not (rcfHasOffsetGetProperties in
+    Rtti.RegisterClass(TMustacheObjectGetter).Flags));
+  SetLength(getters, 1);
+  try
+    getters[0] := TMustacheObjectGetter.Create;
+    getters[0].Name := 'green';
+    mustache := TSynMustache.Parse('{{#.}}{{Name}};{{/.}}');
+    CheckEqual(mustache.RenderData(getters, TypeInfo(TMustacheObjectGetterArray)),
+      'green;');
+  finally
+    ObjArrayClear(getters);
+  end;
 
   // run official {{mustache}} regression tests suite
   TRttiJson.RegisterFromText(TypeInfo(TMustacheTest), __TMustacheTest,
@@ -2362,6 +2449,13 @@ const
   SIMPLEENUM2TXT: array[TSimpleEnum] of RawUtf8 = (
     'un', 'd\eux');
 
+type
+  TDirectJsonRecord = packed record
+    I: integer;
+    S: SpiUtf8;
+  end;
+  TDirectJsonRecords = array of TDirectJsonRecord;
+
 procedure TTestCoreProcess.EncodeDecodeJSON;
 var
   J, J2, K, U, U2, y: RawUtf8;
@@ -2392,6 +2486,97 @@ var
   DA: TDynArray;
   F: TFV;
   TLNow: TTimeLog;
+
+  procedure TestDirectProperties;
+  var
+    rec: TDirectJsonRecords;
+    rc: TRttiCustom;
+    obj: TMustacheObjectArray;
+    getters: TMustacheObjectGetterArray;
+    json: RawUtf8;
+    i: integer;
+    spi: TRttiCustom;
+    pt: TRttiParserType;
+  begin
+    // validate type registration from name
+    spi := Rtti.RegisterType(TypeInfo(SpiUtf8));
+    Check(rcfSpi in spi.Flags);
+    Check(spi <> PT_RTTI[ptRawUtf8], 'not spi');
+    Check(Rtti.RegisterTypeFromName('SpiUtf8', @pt) = spi, 'spi');
+    Check(pt = ptRawUtf8);
+    Check(Rtti.RegisterTypeFromName('mormot.core.base.spiutf8') = spi);
+    Check(Rtti.RegisterTypeFromName('RawUtf8') = PT_RTTI[ptRawUtf8]);
+    rc := Rtti.RegisterTypeFromName('RawBlob');
+    Check(rc = Rtti.RegisterType(TypeInfo(RawBlob)));
+    Check(rcfIsRawBlob in rc.Cache.Flags);
+    CheckEqual(rc.Cache.CodePage, CP_RAWBYTESTRING);     // = type RawByteString
+    CheckEqual(rc.Info^.AnsiStringCodePage, CP_RAWBLOB); // internal usage
+    rc := Rtti.RegisterTypeFromName('RawByteString');
+    Check(not (rcfIsRawBlob in rc.Cache.Flags));
+    Check(rc.Cache.CodePage = CP_RAWBYTESTRING);
+    Check(Rtti.RegisterTypeFromName('TFileName') = PT_RTTI[ptString], 'TFileName');
+    // validate TDirectJsonRecord serialization
+    Rtti.RegisterFromText(TypeInfo(TDirectJsonRecord), 'I integer S SpiUtf8');
+    rc := Rtti.RegisterFromText(TypeInfo(TDirectJsonRecords), 'I integer S SpiUtf8');
+    Check(rcfHasOffsetGetProperties in rc.Flags);
+    Check(rc.Props.Find('S')^.Value = spi);
+    SetLength(rec, 2);
+    Check(IsRecordDefaultOrVoid(@rec[0], TypeInfo(TDirectJsonRecord)));
+    rec[0].I := 1;
+    rec[0].S := 'alpha';
+    rec[1].I := 2;
+    rec[1].S := 'beta';
+    Check(not IsRecordDefaultOrVoid(@rec[0], TypeInfo(TDirectJsonRecord)));
+    SaveJson(rec, TypeInfo(TDirectJsonRecords), [twoNonExpandedArrays], json);
+    CheckEqual(json,
+      '{"fieldCount":2,"rowCount":2,"values":["I","S",1,"alpha",2,"beta"]}');
+    // SPI masking must still use the generic path
+    SaveJson(rec, TypeInfo(TDirectJsonRecords), [twoNonExpandedArrays], json,
+      [woHideSensitivePersonalInformation]);
+    CheckEqual(json,
+      '{"fieldCount":2,"rowCount":2,"values":["I","S",1,"***",2,"***"]}');
+    SaveJson(rec, TypeInfo(TDirectJsonRecords), [], json,
+      [woHideSensitivePersonalInformation]);
+    CheckEqual(json, '[{"I":1,"S":"***"},{"I":2,"S":"***"}]');
+    // hidden property names also require the generic path
+    rc.Props.NameChange('S', '');
+    try
+      SaveJson(rec, TypeInfo(TDirectJsonRecords), [twoNonExpandedArrays], json);
+      CheckEqual(json, '{"fieldCount":1,"rowCount":2,"values":["I",1,2]}');
+    finally
+      rc.Props.NameChanges([], []);
+    end;
+    Rtti.RegisterObjArray(TypeInfo(TMustacheObjectArray), TMustacheObject);
+    SetLength(obj, 2);
+    try
+      for i := 0 to high(obj) do
+        obj[i] := TMustacheObject.Create;
+      Check(IsObjectDefaultOrVoid(obj[0]));
+      obj[0].Name := 'one';
+      obj[1].Name := 'two';
+      Check(not IsObjectDefaultOrVoid(obj[0]));
+      SaveJson(obj, TypeInfo(TMustacheObjectArray), [twoNonExpandedArrays], json);
+      CheckEqual(json, '{"fieldCount":1,"rowCount":2,"values":["Name","one","two"]}');
+    finally
+      ObjArrayClear(obj);
+    end;
+    Rtti.RegisterObjArray(TypeInfo(TMustacheObjectGetterArray), TMustacheObjectGetter);
+    SetLength(getters, 2);
+    try
+      for i := 0 to high(getters) do
+        getters[i] := TMustacheObjectGetter.Create;
+      Check(IsObjectDefaultOrVoid(getters[0]));
+      getters[0].Name := 'one';
+      getters[1].Name := 'two';
+      Check(not IsObjectDefaultOrVoid(getters[0]));
+      SaveJson(getters, TypeInfo(TMustacheObjectGetterArray), [twoNonExpandedArrays],
+        json);
+      CheckEqual(json, '{"fieldCount":2,"rowCount":2,"values":' +
+        '["Name","Computed","one","one","two","two"]}');
+    finally
+      ObjArrayClear(getters);
+    end;
+  end;
 
   procedure JsonConstants;
   var
@@ -3682,6 +3867,7 @@ var
 
 begin
   JsonConstants;
+  TestDirectProperties;
   TestSimpleEnum;
   TestJopProcess;
   TestJsonArrayAsCsv('', '');
@@ -5907,6 +6093,8 @@ begin
   l := DocList('[1,2, 3,"4",5,"6", 1.0594631]');
   Check(l <> nil);
   CheckEqual(l.Len, 7);
+  Check(l.Capacity >= l.Len);
+  CheckEqual(l.Capacity, l.Value^.Capacity);
   Check(l[0] = 1);
   CheckSame(l[6], 1.0594631);
   CheckEqual(l.Json, '[1,2,3,"4",5,"6",1.0594631]');
@@ -5949,6 +6137,22 @@ begin
   CheckEqual(l.Copy(1, 2).Json, '[2]');
   CheckEqual(l.Copy(1, 3).Json, '[2,3]');
   Check(l.Copy(1, -2).ToString = '[2,3,"4"]');
+  l3 := DocList('[0,1,2,3,4,5]');
+  CheckEqual(l3.DeleteRange(1, 3), 3);
+  CheckEqual(l3.Json, '[0,4,5]');
+  CheckEqual(l3.DeleteRange(1, MaxInt), 0);
+  CheckEqual(l3.Json, '[0,4,5]');
+  l3 := DocList('[0,1,2,3,4,5]');
+  CheckEqual(l3.DeleteSeveral([1, 3, 5]), 3);
+  CheckEqual(l3.Json, '[0,2,4]');
+  CheckEqual(l3.DeleteSeveral([]), 0);
+  CheckEqual(l3.DeleteSeveral([1, 1]), 0);
+  CheckEqual(l3.Json, '[0,2,4]');
+  l3 := DocList('[1,2,1,"ONE","one",1]');
+  CheckEqual(l3.RemoveAll(1), 3);
+  CheckEqual(l3.Json, '[2,"ONE","one"]');
+  CheckEqual(l3.RemoveAll('one', true), 2);
+  CheckEqual(l3.Json, '[2]');
   {$ifdef HASIMPLICITOPERATOR}
   // validate IDocList enumerators
   for f in DocList('[{"a":0,"b":20},{"a":2,"b":22}]').D[0] do
@@ -5964,6 +6168,20 @@ begin
     end
     else
       Check(false, 'f.ab');
+  d := DocDict('{a:1,b:2}');
+  Check(d.Capacity >= d.Len);
+  n := 0;
+  for f in d.Items do
+  begin
+    if f.Key.Equals('a') then
+      CheckEqual(f.Value, 1)
+    else if f.Key.Equals('b') then
+      CheckEqual(f.Value, 2)
+    else
+      Check(false, 'd.items');
+    inc(n);
+  end;
+  CheckEqual(n, 2);
   n := 0;
   for v in l do
   begin
@@ -6775,6 +6993,10 @@ begin
     CheckSame(ds.Fields[4].AsFloat, 7.1256789);
     Check(ds.Locate('id', 6, []));
     CheckEqual(ds.Fields[0].AsInteger, 6);
+    Check(ds.Locate('id;name', VarArrayOf([3, 'c']), []));
+    CheckEqual(ds.RecNo, 3);
+    Check(not ds.Locate('id;name', VarArrayOf([3, 'f']), []));
+    CheckEqual(ds.RecNo, 3);
   finally
     ds.Free;
   end;
@@ -7701,7 +7923,197 @@ begin
   CheckDepth('{"a":"' + deep + '","b":2}', MAX_DEPTH, EMBEDDED);
 end;
 
+type
+  TDocFlag = (dfFirstFlag, dfSecondFlag, dfThirdFlag);
+  TDocFlags = set of TDocFlag;
+  TDocWideFlag = (
+    df00, df01, df02, df03, df04, df05, df06, df07,
+    df08, df09, df10, df11, df12, df13, df14, df15,
+    df16, df17, df18, df19, df20, df21, df22, df23,
+    df24, df25, df26, df27, df28, df29, df30, df31,
+    df32, df33, df34, df35, df36, df37, df38, df39,
+    df40, df41, df42, df43, df44, df45, df46, df47,
+    df48, df49, df50, df51, df52, df53, df54, df55,
+    df56, df57, df58, df59, df60, df61, df62, df63);
+  TDocWideFlags = set of TDocWideFlag;
+
 procedure TTestCoreProcess._TDocVariant;
+
+  procedure CheckBulkDelete;
+  var
+    doc, copydoc: TDocVariantData;
+    ndx: array[0..2] of integer;
+    i: PtrInt;
+    json: RawUtf8;
+  begin
+    try
+      Check(doc.InitJson('["head",null,{"a":"b"},[1,2],"tail",null]', JSON_FAST));
+      doc.Capacity := 32;
+      copydoc := doc;
+      json := doc.ToJson;
+      ndx[0] := 1;
+      ndx[1] := 1;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 0); // duplicate
+      ndx[0] := 3;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 0); // unsorted
+      ndx[0] := -1;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 0);
+      ndx[0] := 1;
+      ndx[1] := doc.Count;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 0);
+      CheckEqual(doc.DeleteSeveral(nil, 0), 0);
+      CheckEqual(doc.DeleteRange(1, MaxInt), 0);
+      CheckEqual(doc.ToJson, json);
+      ndx[0] := 0;
+      ndx[1] := 2;
+      ndx[2] := 5;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 3), 3);
+      CheckEqual(doc.ToJson, '[null,[1,2],"tail"]');
+      CheckEqual(doc.Capacity, 32);
+      CheckEqual(copydoc.ToJson, json);
+      for i := doc.Count to doc.Capacity - 1 do
+        Check(VarIsEmpty(doc.Values[i]));
+      CheckEqual(doc.DeleteRange(1, 2), 2); // tail range
+      CheckEqual(doc.ToJson, '[null]');
+      CheckEqual(doc.DeleteRange(0, 1), 1);
+      CheckEqual(doc.ToJson, '[]');
+      CheckEqual(doc.Capacity, 0);
+      doc.AddItem(42);
+      CheckEqual(doc.ToJson, '[42]');
+      doc.Clear;
+      Check(doc.InitJson('[0,1,2,3,4]', JSON_FAST));
+      ndx[0] := 1;
+      ndx[1] := 2;
+      CheckEqual(doc.DeleteSeveral(pointer(@ndx[0]), 2), 2);
+      CheckEqual(doc.ToJson, '[0,3,4]');
+      copydoc.Clear;
+      copydoc := doc;
+      CheckEqual(doc.DeleteRange(0, 3), 3);
+      CheckEqual(doc.Capacity, 0);
+      CheckEqual(copydoc.ToJson, '[0,3,4]');
+      doc.Clear;
+      copydoc.Clear;
+      Check(doc.InitJson('{"dropA":"x","keep":{"x":1},"DROPb":[2],"tail":3}',
+        JSON_FAST));
+      doc.Capacity := 32;
+      copydoc := doc;
+      json := doc.ToJson;
+      CheckEqual(doc.DeleteByStartName('missing', 0), 0);
+      CheckEqual(doc.DeleteByStartName('drop', 0), 2);
+      CheckEqual(doc.ToJson, '{"keep":{"x":1},"tail":3}');
+      CheckEqual(doc.Capacity, 32);
+      CheckEqual(copydoc.ToJson, json);
+      for i := doc.Count to doc.Capacity - 1 do
+      begin
+        CheckEqual(doc.Names[i], '');
+        Check(VarIsEmpty(doc.Values[i]));
+      end;
+      CheckEqual(doc.DeleteRange(0, 2), 2);
+      CheckEqual(doc.ToJson, '{}');
+      CheckEqual(doc.Capacity, 0);
+      doc.AddValue('new', 42);
+      CheckEqual(doc.ToJson, '{"new":42}');
+      doc.Clear;
+      Check(doc.InitJson('[1,2,1,3,1]', JSON_FAST));
+      CheckEqual(doc.DeleteByValue(1), 3);
+      CheckEqual(doc.ToJson, '[2,3]');
+      CheckEqual(doc.DeleteByValue(1), 0);
+      doc.Clear;
+      Check(doc.InitJson('["a","B","A","b"]', JSON_FAST));
+      CheckEqual(doc.DeleteByValue('a', false), 1);
+      CheckEqual(doc.ToJson, '["B","A","b"]');
+      CheckEqual(doc.DeleteByValue('b', true), 2);
+      CheckEqual(doc.ToJson, '["A"]');
+      doc.Clear;
+      Check(doc.InitJson('[null,1,null,2,null]', JSON_FAST));
+      CheckEqual(doc.DeleteByValue(Null), 3);
+      CheckEqual(doc.ToJson, '[1,2]');
+      CheckEqual(doc.DeleteByValue(Null), 0);
+      doc.Clear;
+      Check(doc.InitJson('{"a":null,"b":1,"c":null}', JSON_FAST));
+      CheckEqual(doc.DeleteByValue(Null), 2);
+      CheckEqual(doc.ToJson, '{"b":1}');
+      doc.Clear;
+      Check(doc.InitJson('[null,null]', JSON_FAST));
+      CheckEqual(doc.DeleteByValue(Null), 2);
+      CheckEqual(doc.Capacity, 0);
+    finally
+      doc.Clear;
+      copydoc.Clear;
+    end;
+  end;
+
+  procedure CheckSetFromBooleans;
+  var
+    doc: TDocVariantData;
+    inf: PRttiInfo;
+    r: TRttiCustom;
+    enabled, disabled: TDocFlags;
+    wideenabled, widedisabled: TDocWideFlags;
+    json: RawUtf8;
+    bak: boolean;
+
+    procedure ExpectInvalid(const Input: RawUtf8);
+    begin
+      doc.Clear;
+      Check(doc.InitJson(Input, JSON_FAST));
+      json := doc.ToJson;
+      try
+        doc.GetSetFromBooleans(inf, enabled, disabled, true);
+        CheckUtf8(false, 'invalid boolean aliases %', [Input]);
+      except
+        on E: EDocVariant do
+          CheckEqual(doc.ToJson, json, 'validation before deletion');
+      end;
+    end;
+
+  begin
+    inf := TypeInfo(TDocFlags);
+    r := Rtti[inf];
+    Check(r = Rtti.RegisterType(inf), 'Rtti[]');
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    try
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      Check(doc.InitJson('{"dfFirstFlag":true,"other":12,"SecondFlag":false}', JSON_FAST));
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled), 2);
+      Check(enabled = [dfFirstFlag]);
+      Check(disabled = [dfSecondFlag]);
+      CheckEqual(doc.Count, 3);
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled, true), 2);
+      CheckEqual(doc.ToJson, '{"other":12}');
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled, true), 0);
+      Check((enabled = []) and (disabled = []));
+      doc.Clear;
+      r.EnumSetNameChangeCase(scLowerCaseFirst);
+      Check(doc.InitJson('{"firstFlag":false,"thirdFlag":true}', JSON_FAST));
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled, true), 2);
+      Check(enabled = [dfThirdFlag]);
+      Check(disabled = [dfFirstFlag]);
+      CheckEqual(doc.ToJson, '{}');
+      doc.Clear;
+      r.EnumSetNameChangeCase(scKebabCase);
+      Check(doc.InitJson('{"first-flag":true,"second-flag":false}', JSON_FAST));
+      CheckEqual(doc.GetSetFromBooleans(inf, enabled, disabled, true), 2);
+      Check(enabled = [dfFirstFlag]);
+      Check(disabled = [dfSecondFlag]);
+      ExpectInvalid('{"first-flag":true,"second-flag":"false"}');
+      ExpectInvalid('{"first-flag":true,"second-flag":0}');
+      ExpectInvalid('{"first-flag":true,"second-flag":null}');
+      ExpectInvalid('{"first-flag":true,"dfFirstFlag":false}');
+      ExpectInvalid('{"first-flag":true,"first-flag":false}');
+      doc.Clear;
+      Check(doc.InitJson('{"df00":false,"df63":true}', JSON_FAST));
+      CheckEqual(doc.GetSetFromBooleans(TypeInfo(TDocWideFlags),
+        wideenabled, widedisabled, true), 2);
+      Check(wideenabled = [df63]);
+      Check(widedisabled = [df00]);
+      CheckEqual(doc.ToJson, '{}');
+    finally
+      r.EnumSetNameChangeCase(scNoTrim);
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      doc.Clear;
+    end;
+  end;
 
   procedure CheckDoc(var Doc: TDocVariantData; ExpectedYear: integer = 1972);
   var
@@ -8147,6 +8559,8 @@ var
   lRefreshed: boolean;
   uu: TRawUtf8DynArray;
 begin
+  CheckSetFromBooleans;
+  CheckBulkDelete;
   Check(GetBoolean('true'));
   Check(GetBoolean('TRue'));
   Check(GetBoolean('yes'));
@@ -11461,7 +11875,7 @@ const
     end;
 
   begin
-    fn := WorkDir + 'test-settings-load.' + Ext;
+    fn := TemporaryFileName(WorkDir, 'test-settings-load', Ext);
     a := TSettingsFileTest.Create;
     try
       a.Port := 80;
@@ -15140,7 +15554,7 @@ var
       i := NameToIndex('REP1\twO.exe');
       Check(i = 4, 'unzip8');
       Check(UnZip(i) = Data, 'unzip6');
-      tmpFN := WorkDir + 'mormot2zipformat.tmp';
+      tmpFN := TemporaryFileName(WorkDir, 'mormot2zipformat');
       Check(UnZip('REP1\one.exe', tmpFN, true), 'unzipa');
       //Check(StringFromFile(tmpFN) = Data, 'unzipb');
       Check(SameFileContent(DataFile, tmpFN), 'unzipb');
@@ -15351,7 +15765,6 @@ var
     end;
 
   begin
-    fn := WorkDir + 'datadescriptor-consistency.zip';
     for mode := 0 to 11 do
     begin
       hassig := mode and 1 <> 0;
@@ -15487,6 +15900,8 @@ var
         p := W(p, 0, 2);
         archiveSize := p - PAnsiChar(@tmp);
         Verify(TZipRead.Create(@tmp, archiveSize), bad = 0, false);
+        fn := TemporaryFileName(WorkDir,
+          'datadescriptor-consistency', 'zip');
         Check(FileFromBuffer(@tmp, archiveSize, fn));
         try
           Verify(TZipRead.Create(fn, 0, 0, archiveSize - cdoffs),
@@ -15561,11 +15976,10 @@ begin
   for zip64 := false to true do
   begin
     mem := 1 shl 20 * m; // test with and without TZipRead.fSource
-    FN := WorkDir + 'write';
     if zip64 then
-      FN := FN + '64.zip'
+      FN := TemporaryFileName(WorkDir, 'write64', 'zip')
     else
-      FN := FN + '.zip';
+      FN := TemporaryFileName(WorkDir, 'write', 'zip');
     Prepare(TZipWrite.Create(FN));
     test(TZipRead.Create(FN, 0, 0, mem), 4);
     S := TRawByteStringStream.Create;
@@ -15616,11 +16030,10 @@ begin
     end;
     test(TZipRead.Create(FN2, 0, 0, mem), 5);
     DeleteFile(FN2);
-    FN2 := WorkDir + 'json';
     if zip64 then
-      FN2 := FN2 + '64.zip'
+      FN2 := TemporaryFileName(WorkDir, 'json64', 'zip')
     else
-      FN2 := FN2 + '.zip';
+      FN2 := TemporaryFileName(WorkDir, 'json', 'zip');
     json := nil;
     deleted := nil;
     with TZipWrite.Create(FN2) do
@@ -15937,7 +16350,10 @@ var
     finally
       S.Free;
     end;
-    FileFromString(zip, zipfn);
+    if zipfn <> '' then
+      DeleteFile(zipfn);
+    zipfn := TemporaryFileName(WorkDir, 'zipcrypt', 'zip');
+    Check(FileFromString(zip, zipfn));
     CheckRead(TZipRead.Create(pointer(zip), length(zip)), enc);
     if enc = zeAes256Gcm then
     begin
@@ -16004,6 +16420,8 @@ var
     if enc = zeAes256Gcm then
     begin
       // Exercise CryptAuthenticate() against a file-backed invalid GCM tag.
+      DeleteFile(zipfn);
+      zipfn := TemporaryFileName(WorkDir, 'zipcrypt', 'zip');
       Check(FileFromString(zip, zipfn), 'AE-3 corrupted file');
       z := TZipRead.Create(zipfn, 0, 0, 1024);
       try
@@ -16035,7 +16453,7 @@ var
     expected: integer;
     crc: cardinal;
   begin
-    fn := WorkDir + 'zip-ae-test-input.bin';
+    fn := TemporaryFileName(WorkDir, 'zip-ae-test-input', 'bin');
     s := TRawByteStringStream.Create;
     try
       w := TZipWrite.Create(s);
@@ -16399,7 +16817,7 @@ var
     finally
       source.Free;
     end;
-    filename := WorkDir + 'ae3-compact.zip';
+    filename := TemporaryFileName(WorkDir, 'ae3-compact', 'zip');
     Check(FileFromString(input, filename), 'AES compact fixture');
     try
       writer := TZipWrite.CreateFromIgnore(filename, ['discard.txt']);
@@ -16447,7 +16865,6 @@ var
   end;
 
 begin
-  zipfn := MakeString([WorkDir, 'zipcrypt', PtrInt(Sender), '.zip']);
   TSynLog.Family.ExceptionIgnoreCurrentThread := true;
   try
     case PtrInt(Sender) of // naive-but-efficient-parallelizing-of-the-poor (TM)
@@ -16544,7 +16961,7 @@ begin
   finally
     TSynLog.Family.ExceptionIgnoreCurrentThread := false;
   end;
-  if FileExists(zipfn) then
+  if (zipfn <> '') and FileExists(zipfn) then
     Check(DeleteFile(zipfn));
 end;
 

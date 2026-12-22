@@ -680,8 +680,8 @@ type
     fHasher: TDynArrayHasher;
     fOwner: TRestStorageInMemory;
     fPropInfo: TOrmPropInfo;
-    fCaseInsensitive: boolean;
     fLastFindHashCode: cardinal;
+    fCaseInsensitive: boolean;
   public
     /// initialize a hash for a record array field
     // - aField maps the "stored AS_UNIQUE" published property
@@ -709,10 +709,18 @@ type
   // - must be registered individualy in a TRestOrmServer to access data from a
   // common client, by using the TRestOrmServer.OrmMapInMemory method:
   // it allows an unique access for both SQLite3 and Static databases
-  // - handle basic REST commands, no full SQL interpreter is implemented: only
-  // valid SQL command is "SELECT Field1,Field2 FROM Table WHERE ID=120;", i.e
-  // a one Table SELECT with one optional "WHERE fieldname operator value"
-  // statement, with = < <= <> != >= > operators, and IS / IS NULL / ID IN (...)
+  // - handle REST CRUD and single-table SELECT projections, optionally with
+  // WHERE field/value comparisons (= < <= <> != >= >) joined by AND/OR
+  // (AND has precedence), IS NULL/IS NOT NULL on non-ID fields (IsValueVoid),
+  // ORDER BY ID [ASC|DESC], and LIMIT/OFFSET on matching rows
+  // - a standalone ID IN (...) condition is supported without ORDER BY
+  // - COUNT(*) supports unfiltered or comparison-filtered queries (including
+  // compound conditions); MAX() supports integer fields and ID in unfiltered,
+  // non-empty tables (the maximum ID is cached)
+  // - ID and unique equality conditions can use hash indexes, and ranges can
+  // use binary search on sorted IDs; OR expressions use a single traversal
+  // - no full SQL interpreter: no joins, GROUP BY, nested Boolean expressions,
+  // NOT clauses, LIKE or other general SQL functions
   // - if used within a TOrmVirtualTableJson, you'll be able to handle any kind of
   // SQL statement (even joined SELECT or such) with this memory-stored database
   // via the SQLite3 virtual tables engine
@@ -720,10 +728,9 @@ type
   // default, if BinaryFile parameter is left to false; a proprietary compressed
   // binary format can be used instead) if a file name is supplied at creating
   // the TRestStorageInMemory instance
-  // - our TRestStorageInMemory database engine is very optimized and is a lot
-  // faster than SQLite3 for such queries - but its values remain in RAM,
-  // therefore it is not meant to deal with more than 100,000 rows or if ACID
-  // commit on disk is required
+  // - our TRestStorageInMemory database engine is optimized for such queries,
+  // but all records and indexes remain in RAM; available memory and workload
+  // determine the practical size, and there is no ACID commit on disk
   // - another benefit is that you can access the TOrm array directly in memory
   // so you can apply very fast search or process on Value[] in native code
   TRestStorageInMemory = class(TRestStorageTOrm)
@@ -743,7 +750,7 @@ type
     fTrackChangesFieldBitsOffset: PtrUInt;
     fTrackChangesPersistence: IRestOrm;
     fTrackChangesDeleted: TInt64DynArray; // TIDDynArray
-    fTrackChangesDeletedCount: integer;
+    fTrackChangesDeletedCount: integer;   // not PtrInt
     fCommitShouldNotUpdateFile: boolean;
     function UniqueFieldsUpdateOK(aRec: TOrm; aUpdateIndex: integer;
       aFields: PFieldBits): boolean;
@@ -754,10 +761,17 @@ type
       {$ifdef HASINLINE}inline;{$endif}
     procedure InternalTrackChangeUpdated(aRec: TOrm; const Fields: TFieldBits);
       {$ifdef HASINLINE}inline;{$endif}
+    function CopyForUpdate(aRec: TOrm): TOrm;
     procedure SetFileName(const aFileName: TFileName);
     procedure ComputeStateAfterLoad(loadstart: Int64; binary: boolean);
     procedure SetBinaryFile(aBinary: boolean);
     procedure GetJsonValuesEvent(aDest: pointer; aRec: TOrm; aIndex: integer);
+    // locked, sorted unique indexes, no per-row notifications
+    procedure DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt);
+    function IDToIndexSorted(ID: TID; Strict: boolean): PtrInt;
+    function FindWhereComplex(Stmt: TSelectStatement;
+      const OnFind: TOnFindWhereEqual; Dest: pointer; out Found: PtrInt): boolean;
+    procedure SearchFieldIDEvent(aDest: pointer; aRec: TOrm; aIndex: integer);
     /// used to create the JSON content from a SELECT parsed command
     // - WhereField index follows FindWhereEqual / TSelectStatement.WhereField
     // - returns the number of data row added (excluding field names)
@@ -766,7 +780,8 @@ type
       Stmt: TSelectStatement): PtrInt;
   public
     /// TRestOrmServer.Uri use it for Static.EngineList to by-pass virtual table
-    // - overridden method to handle basic queries as handled by EngineList()
+    // - recognizes a conservative subset of EngineList() queries for direct
+    // virtual table access; other queries are handled by SQLite3
     function AdaptSqlForEngineList(var SQL: RawUtf8): boolean; override;
     /// overridden methods for direct in-memory database engine thread-safe process
     function EngineRetrieve(TableModelIndex: integer; ID: TID): RawUtf8; override;
@@ -780,6 +795,11 @@ type
       BlobField: PRttiProp; const BlobData: RawBlob): boolean; override;
     function EngineDeleteWhere(TableModelIndex: integer; const SqlWhere: RawUtf8;
       const IDs: TIDDynArray): boolean; override;
+    /// try to delete a run of distinct, authorized batch IDs in one pass
+    // - caller must ensure no server-level per-row side effects are required
+    // - records are finalized in physical array order, not request order
+    // - false means no mutation: caller should execute the original sequence
+    function TryBatchDelete(IDs: PInt64Array; DeleteCount: PtrInt): boolean;
     function EngineExecute(const aSql: RawUtf8): boolean; override;
   public
     /// initialize the table storage data, reading it from a file if necessary
@@ -989,16 +1009,16 @@ type
       FoundLimit, FoundOffset: integer;
       CaseInsensitive: boolean = true): PtrInt; overload;
     /// comparison lookup of the WhereValue in a field, specified by name
-    // - this method won't use any index but brute force using the comparison
-    // function over each stored item to implement < <= <> > >= search
+    // - uses a fast range lookup for > >= on sorted IDs, otherwise brute force
+    // comparison over each stored item to implement < <= <> > >= search
     // - warning: this method should be protected via StorageLock/StorageUnlock
     function FindWhere(WhereField: integer; const WhereValue: RawUtf8;
       WhereOp: TSelectStatementOperator; const OnFind: TOnFindWhereEqual;
       Dest: pointer; FoundLimit, FoundOffset: integer;
       CaseInsensitive: boolean = true): PtrInt; overload;
     /// comparison lookup of the WhereValue in a field, specified by name
-    // - this method won't use any index but brute force using the comparison
-    // function over each stored item to implement < <= <> > >= search
+    // - uses a fast range lookup for > >= on sorted IDs, otherwise brute force
+    // comparison over each stored item to implement < <= <> > >= search
     // - warning: this method should be protected via StorageLock/StorageUnlock
     function FindWhere(const WhereFieldName, WhereValue: RawUtf8;
       WhereOp: TSelectStatementOperator; const OnFind: TOnFindWhereEqual;
@@ -1940,8 +1960,7 @@ begin
     FormatUtf8('%=?', [FieldName, FieldValue]), TInt64DynArray(ResultID));
 end;
 
-function TRestStorage.GetFieldIndex(
-  const FieldName: RawUtf8; out Index: integer): boolean;
+function TRestStorage.GetFieldIndex(const FieldName: RawUtf8; out Index: integer): boolean;
 begin
   result := true;
   if IsRowID(pointer(FieldName)) then
@@ -2337,6 +2356,17 @@ begin
   {$ifend}
 end;
 
+function TRestStorageInMemory.CopyForUpdate(aRec: TOrm): TOrm;
+var
+  off: PtrUInt;
+begin
+  result := aRec.CreateCopy;
+  // pending changes are stored outside the published ORM fields
+  off := fTrackChangesFieldBitsOffset;
+  if off <> 0 then
+    PFieldBits(PAnsiChar(result) + off)^ := PFieldBits(PAnsiChar(aRec) + off)^;
+end;
+
 function TRestStorageInMemory.IDToIndex(ID: TID): PtrInt;
 begin
   if self <> nil then
@@ -2346,6 +2376,32 @@ begin
   end
   else
     result := -1;
+end;
+
+function TRestStorageInMemory.IDToIndexSorted(ID: TID; Strict: boolean): PtrInt;
+var
+  lo, hi, mid: PtrInt;
+begin
+  // first search for the exact ID using the main O(1) hash index
+  result := IDToIndex(ID);
+  if result >= 0 then
+  begin
+    if Strict then
+      inc(result);
+    exit;
+  end;
+  // not existing ID: O(log(n)) binary search for the insertion position
+  lo := 0;
+  hi := fCount;
+  while lo < hi do
+  begin
+    mid := (lo + hi) shr 1;
+    if fValue[mid].IDValue < ID then
+      lo := mid + 1
+    else
+      hi := mid;
+  end;
+  result := lo;
 end;
 
 function TRestStorageInMemory.AddOne(Rec: TOrm; ForceID: boolean;
@@ -2507,6 +2563,9 @@ begin
   {$endif CPUX86}
 end;
 
+const
+  TRACK_DELETED_SCAN_MAX = 64; // trigger eventual O(log(n)) algo
+
 function TRestStorageInMemory.DeleteOne(aIndex: integer): boolean;
 var
   f: PtrInt;
@@ -2519,8 +2578,6 @@ begin
   begin
     rec := fValue[aIndex];
     id := rec.IDValue;
-    if id = fMaxID then
-      fMaxID := 0; // recompute
     if fOwner <> nil then
       // notify BEFORE deletion
       fOwner.InternalUpdateEvent(oeDelete, fStoredClassProps.TableIndex,
@@ -2531,16 +2588,70 @@ begin
           [self, aIndex, fUnique[f].PropInfo.Name]);
     if fValues.FindHashedAndDelete(rec) <> aIndex then
       ERestStorage.RaiseUtf8('%.DeleteOne(%) failed', [self, aIndex]);
-    if fMaxID = 0 then
-      fMaxID := FindMaxID(pointer(fValue), fCount);
+    if fCount = 0 then
+    begin
+      fMaxID := 0;
+      fUnSortedID := false;
+    end
+    else if id = fMaxID then
+      if not fUnSortedID then
+        fMaxID := fValue[fCount - 1].IDValue
+      else
+        fMaxID := FindMaxID(pointer(fValue), fCount);
     if (fTrackChangesFieldBitsOffset <> 0) and
-       not Int64ScanExists(pointer(fTrackChangesDeleted), fTrackChangesDeletedCount, id) then
+       ((fTrackChangesDeletedCount >= TRACK_DELETED_SCAN_MAX) or
+        not Int64ScanExists(pointer(fTrackChangesDeleted), fTrackChangesDeletedCount, id)) then
       AddInt64(fTrackChangesDeleted, fTrackChangesDeletedCount, id);
       // note: any previous Add/Update are deleted with rec since TrackChanges
       // is part of it - no need to manually clean them
     fModified := true;
     result := true;
   end;
+end;
+
+procedure TRestStorageInMemory.DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt);
+var
+  map: TIntegerDynArray;
+  i, f: PtrInt;
+  rehash, maxDeleted: boolean;
+begin
+  // fast mapped-oriented bulk deletion
+  maxDeleted := false;
+  if fUnSortedID then
+    for i := 0 to DeleteCount - 1 do
+      if fValue[Indexes[i]].IDValue = fMaxID then
+      begin
+        maxDeleted := true;
+        break;
+      end;
+  // heuristic: rebuild for dense deletions (> 10% of rows)
+  rehash := Int64(DeleteCount) * 10 > fCount;
+  if not rehash then
+  begin
+    // share one mapping for all hashers (nil for a contiguous range)
+    fValues.DynArray^.BuildDeleteMap(Indexes, DeleteCount, map);
+    for f := 0 to length(fUnique) - 1 do
+      fUnique[f].Hasher.HashDeleteSeveral(Indexes, DeleteCount, pointer(map));
+    fValues.Hasher.HashDeleteSeveral(Indexes, DeleteCount, pointer(map));
+  end;
+  // all hashers have finished accessing the original items
+  fValues.DynArray^.DeleteSeveral(Indexes, DeleteCount);
+  if rehash then
+  begin
+    fValues.ForceReHash;
+    for f := 0 to length(fUnique) - 1 do
+      fUnique[f].Hasher.ForceReHash;
+  end;
+  if fCount = 0 then
+  begin
+    fMaxID := 0;
+    fUnSortedID := false;
+  end
+  else if not fUnSortedID then
+    fMaxID := fValue[fCount - 1].IDValue
+  else if maxDeleted then
+    fMaxID := FindMaxID(pointer(fValue), fCount);
+  fModified := true;
 end;
 
 function TRestStorageInMemory.EngineDeleteWhere(TableModelIndex: integer;
@@ -2550,25 +2661,68 @@ var
   n, i: PtrInt;
 begin
   // RecordCanBeUpdated() has already been called
-  result := false;
   n := length(IDs);
+  result := n = 0;
+  if result then
+    exit;
   SetLength(ndx, n);
-  dec(n);
   StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'EngineDeleteWhere' {$endif});
   try
-    for i := 0 to n do
+    for i := 0 to n - 1 do
     begin
-      if IDs[i] = fMaxID then
-        fMaxID := 0; // force recompute
       ndx[i] := IDToIndex(IDs[i]);
       if ndx[i] < 0 then
         exit;
     end;
-    QuickSortInteger(pointer(ndx), 0, n); // slightly faster in reverse order
-    for i := n downto 0 do
-      DeleteOne(ndx[i]);
-    if fMaxID = 0 then
-      fMaxID := FindMaxID(pointer(fValue), fCount);
+    // sort and ignore duplicate IDs in-place
+    n := DeduplicateInteger(pointer(ndx), n);
+    // keep the per-row path for small deletes, notifications and change tracking
+    if (n < 16) or
+       (fTrackChangesFieldBitsOffset <> 0) or
+       ((fOwner <> nil) and
+        fOwner.InternalUpdateEventNeeded(oeDelete, fStoredClassProps.TableIndex)) then
+      for i := n - 1 downto 0 do
+        DeleteOne(ndx[i])
+    else
+      DeleteSeveral(pointer(ndx), n);
+    result := true;
+  finally
+    StorageUnLock;
+  end;
+end;
+
+function TRestStorageInMemory.TryBatchDelete(IDs: PInt64Array;
+  DeleteCount: PtrInt): boolean;
+var
+  ndx: TIntegerDynArray;
+  i: PtrInt;
+begin
+  result := false;
+  if (DeleteCount < 16) or
+     (ClassType <> TRestStorageInMemory) or
+     (fOwner = nil) then
+    exit;
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'TryBatchDelete' {$endif});
+  try
+    if (DeleteCount > fCount) or
+       (fTrackChangesFieldBitsOffset <> 0) or
+       (fStoredClassRecordProps.RecordVersionField <> nil) or
+       fOwner.InternalUpdateEventNeeded(oeDelete, fStoredClassProps.TableIndex) then
+      exit;
+    SetLength(ndx, DeleteCount);
+    for i := 0 to DeleteCount - 1 do
+    begin
+      ndx[i] := IDToIndex(IDs[i]);
+      if ndx[i] < 0 then
+        exit;
+    end;
+    // a duplicate DELETE must fail individually, unlike DELETE WHERE
+    if DeduplicateInteger(pointer(ndx), DeleteCount) <> DeleteCount then
+      exit;
+    // preserve the same change-generation increment as individual EngineDelete
+    if fStorageLockShouldIncreaseOwnerInternalState then
+      inc(fOwner.InternalState, DeleteCount);
+    DeleteSeveral(pointer(ndx), DeleteCount);
     result := true;
   finally
     StorageUnLock;
@@ -2577,7 +2731,7 @@ end;
 
 function TRestStorageInMemory.EngineExecute(const aSql: RawUtf8): boolean;
 begin
-  result := false; // there is no SQL engine with this class
+  result := false; // no arbitrary SQL execution: SELECT via EngineList()
 end;
 
 procedure TRestStorageInMemory.GetJsonValuesEvent(aDest: pointer;
@@ -2664,7 +2818,7 @@ function TRestStorageInMemory.FindWhereEqual(
   const WhereFieldName, WhereValue: RawUtf8; const OnFind: TOnFindWhereEqual;
   Dest: pointer; FoundLimit, FoundOffset: integer; CaseInsensitive: boolean): PtrInt;
 var
-  ndx: integer;
+  ndx: integer; // not PtrInt
 begin
   if (self = nil) or
      (not Assigned(OnFind)) or
@@ -2698,8 +2852,7 @@ var
     begin
       // omit first FoundOffset rows
       dec(FoundOffset);
-      if FoundOffset >= 0 then
-        exit;
+      exit;
     end;
     if Assigned(OnFind) then
       OnFind(Dest, fValue[i], i);
@@ -2858,54 +3011,58 @@ function TRestStorageInMemory.FindWhere(WhereField: integer;
   FoundLimit, FoundOffset: integer; CaseInsensitive: boolean): PtrInt;
 var
   P: TOrmPropInfo;
-  cmp: integer;
-  i: integer;
+  cmp, i: integer;
   id: Int64;
-  comp: set of (cNeg, cZero, cPos); // from WhereOp
-  found: boolean;
+  comp: TWhereCompareSet;
   v: POrm;
 begin
   // prepare the search
   result := 0;
   if (self = nil) or
      (not Assigned(OnFind)) or
-     (fCount = 0) then
+     (fCount = 0) or
+     (FoundOffset > fCount) then
     exit;
-  case WhereOp of
-    opEqualTo:
-      begin
-        // redirect to the optimized FindWhereEqual() method
-        result := FindWhereEqual(WhereField, WhereValue, OnFind, Dest,
-          FoundLimit, FoundOffset, CaseInsensitive);
-        exit;
-      end;
-    // CompareValue() operations
-    opNotEqualTo:
-      comp := [cNeg, cPos];
-    opLessThan:
-      comp := [cNeg];
-    opLessThanOrEqualTo:
-      comp := [cNeg, cZero];
-    opGreaterThan:
-      comp := [cPos];
-    opGreaterThanOrEqualTo:
-      comp := [cPos, cZero];
-  else
-    exit; // unsupported operation
+  if WhereOp = opEqualTo then
+  begin
+    result := FindWhereEqual(WhereField, WhereValue, OnFind, Dest,
+      FoundLimit, FoundOffset, CaseInsensitive);
+    exit;
   end;
-  // generic search using fast CompareValue() overridden methods
+  comp := WHERE_COMPARE[WhereOp];
+  if comp = [] then // unsupported operation
+    exit;
+  // optimized search of ID >= ## or ID > ## conditions
   if FoundLimit <= 0 then
     FoundLimit := maxInt;
   if WhereField = 0 then
-    if ToInt64(WhereValue, id) then
-      P := nil // will search v^.IDValue
-    else
-      exit
+  begin
+    if not ToInt64(WhereValue, id) then
+      exit;
+    if not fUnSortedID and
+       (WhereOp in [opGreaterThan, opGreaterThanOrEqualTo]) then
+    begin
+      i := IDToIndexSorted(id, WhereOp = opGreaterThan);
+      if FoundOffset > 0 then
+        inc(i, FoundOffset);
+      while i < fCount do
+      begin
+        OnFind(Dest, fValue[i], i);
+        inc(result);
+        if result >= FoundLimit then
+          break;
+        inc(i);
+      end;
+      exit;
+    end;
+    P := nil; // will search v^.IDValue
+  end
   else
   begin
     P := fStoredClassRecordProps.Fields.List[WhereField - 1];
     P.SetValueVar(fSearchRec, WhereValue, false); // private copy for comparison
   end;
+  // generic search using fast CompareValue() overridden methods
   v := pointer(fValue);
   for i := 0 to fCount - 1 do
   begin
@@ -2913,14 +3070,7 @@ begin
       cmp := CompareInt64(v^.IDValue, id{%H-})
     else
       cmp := P.CompareValue(v^, fSearchRec, CaseInsensitive); // fast override
-    if cmp < 0 then
-      found := cNeg in comp
-    else if cmp > 0 then
-      found := cPos in comp
-    else
-      // cmp = 0 -> opEqualTo has been handled above
-      found := cZero in comp;
-    if found then
+    if WhereCompare(cmp, comp) then
       if FoundOffset > 0 then
         // omit first FoundOffset rows
         dec(FoundOffset)
@@ -2941,7 +3091,7 @@ function TRestStorageInMemory.FindWhere(
   const OnFind: TOnFindWhereEqual; Dest: pointer;
   FoundLimit, FoundOffset: integer; CaseInsensitive: boolean): PtrInt;
 var
-  ndx: integer;
+  ndx: integer; // not PtrInt
 begin
   if GetFieldIndex(WhereFieldName, ndx) then
     result := FindWhere(ndx, WhereValue, WhereOp, OnFind, Dest,
@@ -3062,12 +3212,13 @@ var
   b: PFieldBits;
   off, i, firstAdd, afterAdd: PtrInt;
   status: integer;
-  ok: boolean;
+  ok, canenter: boolean;
   results: TIDDynArray;
   log: ISynLog;
-  p, pEnd: POrm; // this is the fastest pattern to iterate over the list
+  p, pEnd, pFirst: POrm; // this is the fastest pattern to iterate over the list
 begin
   result := true; // success (may be no write at all)
+  canenter := LogClass.HasLevel([sllEnter]);
   batch := nil;
   try
     // fill the batch instance with pending tracked changes
@@ -3083,23 +3234,35 @@ begin
       batch := TRestBatch.Create(fTrackChangesPersistence, fStoredClass);
       fTrackChangesAndFlushRunning := true; // protected by StorageLock
       // delete any previous value before any Add/Update
+      if fTrackChangesDeletedCount > TRACK_DELETED_SCAN_MAX then
+        QuickSortInt64(pointer(fTrackChangesDeleted), 0, fTrackChangesDeletedCount - 1);
       for i := 0 to fTrackChangesDeletedCount - 1 do
-        if batch.Delete(fTrackChangesDeleted[i]) < 0 then
-          result := false;
+        if (i = 0) or
+           (fTrackChangesDeleted[i] <> fTrackChangesDeleted[i - 1]) then
+          if batch.Delete(fTrackChangesDeleted[i]) < 0 then
+            result := false;
       if fTrackChangesDeletedCount > 10000 then
         fTrackChangesDeleted := nil;  // release memory only if > 16KB
       fTrackChangesDeletedCount := 0; // flush
-      // first loop is for all Add() - to generate multi-insert if possible
       p := pointer(fValue);
       pEnd := p;
       inc(pEnd, fCount); // also safe when fValue is nil or full
+      // skip the clean prefix - no Add/Update loop if all records are clean
+      while p <> pEnd do
+        if IsZero(PFieldBits(PAnsiChar(p^) + off)^) then
+          inc(p)
+        else
+          break;
+      pFirst := p;
+      // first loop is for all Add() - to generate multi-insert if possible
       while p <> pEnd do
       begin
         b := pointer(PAnsiChar(p^) + off);
         if IsAllFields(b^) then
         begin
-          if log = nil then // only start logging if something is to be written
-            logclass.EnterLocal(log, self, 'TrackChangesAndFlush Add');
+          if canenter and
+             (log = nil) then // only start logging if something is to be written
+            LogClass.EnterLocal(log, self, 'TrackChangesAndFlush Add');
           if batch.Add(p^, {senddata=}true, {forceid=}true, ALL_FIELDS, true) < 0 then
             result := false;
           FillZero(b^); // flush
@@ -3107,14 +3270,15 @@ begin
         inc(p);
       end;
       // next loop is for all Update() - not worth regrouping by fieldbits
-      p := pointer(fValue);
+      p := pFirst;
       while p <> pEnd do
       begin
         b := pointer(PAnsiChar(p^) + off);
         if not IsZero(b^) then
         begin
-          if log = nil then
-            logclass.EnterLocal(log, self, 'TrackChangesAndFlush Update');
+          if canenter and
+             (log = nil) then
+            LogClass.EnterLocal(log, self, 'TrackChangesAndFlush Update');
           if batch.Update(p^, b^, {DoNotAutoComputeFields=}true) < 0 then
             result := false;
           FillZero(b^); // flush
@@ -3125,7 +3289,7 @@ begin
       StorageUnLock;
     end;
     if not result then
-      logclass.Add.Log(sllError,
+      LogClass.Add.Log(sllError,
         'TrackChangesAndFlush: rejected operation(s) during batch preparation', self);
     // send the pending data as batch in the background thread
     if batch.Count > 0 then
@@ -3134,7 +3298,7 @@ begin
       if (status <> HTTP_SUCCESS) or
          (length(results) <> batch.Count) then
       begin
-        logclass.Add.Log(sllError,
+        LogClass.Add.Log(sllError,
           'TrackChangesAndFlush: BatchSend status=% results=% expected=%',
           [status, length(results), batch.Count], self);
         result := false;
@@ -3145,7 +3309,7 @@ begin
         // other operations must return HTTP_SUCCESS
         firstAdd := batch.DeleteCount;
         afterAdd := firstAdd + batch.AddCount;
-        for i := 0 to high(results) do
+        for i := 0 to length(results) - 1 do
         begin
           if (i >= firstAdd) and
              (i < afterAdd) then
@@ -3154,7 +3318,7 @@ begin
             ok := results[i] = HTTP_SUCCESS;
           if not ok then
           begin
-            logclass.Add.Log(sllError,
+            LogClass.Add.Log(sllError,
               'TrackChangesAndFlush: BatchSend results[%]=% (delete=% add=% update=%)',
               [i, results[i], batch.DeleteCount, batch.AddCount, batch.UpdateCount], self);
             result := false;
@@ -3177,37 +3341,377 @@ begin
   end;
 end;
 
+function TRestStorageInMemory.FindWhereComplex(Stmt: TSelectStatement;
+  const OnFind: TOnFindWhereEqual; Dest: pointer; out Found: PtrInt): boolean;
+type
+  TCondition = record
+    Prop: TOrmPropInfo; // nil for ID comparisons
+    Rec: TOrm;
+    IDValue: TID;
+    Op: TSelectStatementOperator;
+    Comp: TWhereCompareSet;
+    CaseInsensitive, JoinedOR: boolean;
+  end;
+var
+  cond: array of TCondition;
+  c: ^TCondition;
+  indices: TIntegerDynArray;
+  lo, hi, id: Int64;
+  i, j, k, ndx, n, first, after, step, candidate, offset, limit: PtrInt;
+  rec: TOrm;
+  info: TOrmPropInfo;
+  w: PSelectStatementWhere;
+  ordered, empty, checkID, hasOR: boolean;
+  single: TCondition;
+
+  procedure RestrictTo(aIndex: PtrInt); {$ifdef FPC} inline; {$endif}
+  begin
+    if (aIndex < 0) or
+       ((candidate >= 0) and
+        (candidate <> aIndex)) then
+      empty := true
+    else
+      candidate := aIndex;
+  end;
+
+  function MatchCondition(aRec: TOrm; const C: TCondition): boolean;
+  var
+    cmp: integer;
+  begin
+    if C.Op in [opIsNull, opIsNotNull] then
+      result := C.Prop.IsValueVoid(aRec) = (C.Op = opIsNull)
+    else
+    begin
+      if C.Prop = nil then
+        cmp := CompareInt64(aRec.IDValue, C.IDValue)
+      else
+        cmp := C.Prop.CompareValue(aRec, C.Rec, C.CaseInsensitive);
+      result := WhereCompare(cmp, C.Comp);
+    end;
+  end;
+
+  function MatchOr(aRec: TOrm): boolean;
+  var
+    k: PtrInt;
+  begin
+    // AND has precedence over OR: stop at the first matching AND group
+    result := true;
+    k := 0;
+    while k < n do
+      if MatchCondition(aRec, cond[k]) then
+      begin
+        inc(k);
+        if (k = n) or
+           cond[k].JoinedOR then
+          exit;
+      end
+      else
+        // skip the rest of this failed AND group
+        repeat
+          inc(k);
+        until (k = n) or cond[k].JoinedOR;
+    result := false;
+  end;
+
+begin
+  // simple AND/OR cond, optionally ordered by ID; OnFind=nil would count rows
+  result := false;
+  Found := 0;
+  ordered := Stmt.OrderByField <> nil;
+  if (ordered and
+      ((length(Stmt.OrderByField) <> 1) or
+       (Stmt.OrderByField[0] <> 0))) or
+     Stmt.WhereHasParenthesis or
+     Stmt.WhereHasSubFields then
+    exit;
+  // ID bounds and unique indexes may restrict the whole query only without OR
+  hasOR := false;
+  for i := 1 to length(Stmt.Where) - 1 do
+    if Stmt.Where[i].JoinedOR then
+    begin
+      hasOR := true;
+      break;
+    end;
+  lo := 0;
+  hi := High(Int64);
+  rec := nil;
+  empty := false;
+  candidate := -1;
+  n := 0;
+  try
+    for i := 0 to length(Stmt.Where) - 1 do
+    begin
+      w := @Stmt.Where[i];
+      if w^.NotClause or
+         not (w^.Operation in [opEqualTo, opNotEqualTo, opLessThan,
+           opLessThanOrEqualTo, opGreaterThan, opGreaterThanOrEqualTo,
+           opIsNull, opIsNotNull]) then
+        exit;
+      if w^.Field = 0 then
+      begin
+        if (w^.Operation in [opIsNull, opIsNotNull]) or
+           not ToInt64(w^.Value, id) or
+           (id <= 0) then
+          exit;
+        if hasOR then
+          continue;
+        // intersect ID bounds
+        case w^.Operation of
+          opEqualTo:
+            begin
+              if id > lo then
+                lo := id;
+              if id < hi then
+                hi := id;
+            end;
+          opGreaterThan:
+            if id = High(Int64) then
+              empty := true
+            else if id >= lo then
+              lo := id + 1;
+          opGreaterThanOrEqualTo:
+            if id > lo then
+              lo := id;
+          opLessThan:
+            if id = 0 then
+              empty := true
+            else if id <= hi then
+              hi := id - 1;
+          opLessThanOrEqualTo:
+            if id < hi then
+              hi := id;
+          opNotEqualTo:
+            ; // checked during traversal
+        else
+          exit;
+        end;
+        if w^.Operation <> opNotEqualTo then
+          continue;
+      end
+      else
+      begin
+        // check if the field has a O(1) hash index
+        if cardinal(w^.Field) > cardinal(fStoredClassRecordProps.Fields.Count) then
+          exit;
+        info := fStoredClassRecordProps.Fields.List[w^.Field - 1];
+        if not (info.OrmFieldType in COPIABLE_FIELDS) then
+          exit;
+        if not hasOR and
+           (w^.Operation = opEqualTo) and
+           FieldBitGet(fStoredClassRecordProps.IsUniqueFieldsBits, w^.Field - 1) then
+        begin
+          info.SetValueVar(fSearchRec, w^.Value, false);
+          RestrictTo(fUniquePerField[w^.Field - 1].Find(fSearchRec));
+        end;
+      end;
+    end;
+    result := true;
+    if empty or
+       (lo > hi) or
+       (fCount = 0) then
+      exit;
+    if lo = hi then
+      RestrictTo(IDToIndex(lo));
+    if empty then
+      exit;
+    if candidate >= 0 then
+    begin
+      rec := fValue[candidate];
+      if (rec.IDValue < lo) or
+         (rec.IDValue > hi) or
+         (Assigned(OnFind) and
+          (Stmt.Offset > 0)) then
+        exit;
+    end;
+    // prepare only residual conditions (all conditions for OR)
+    for i := 0 to length(Stmt.Where) - 1 do
+    begin
+      info := nil;
+      w := @Stmt.Where[i];
+      if w^.Field = 0 then
+        if not hasOR and
+           (w^.Operation <> opNotEqualTo) then
+          continue
+        else
+          ToInt64(w^.Value, id)
+      else
+      begin
+        info := fStoredClassRecordProps.Fields.List[w^.Field - 1];
+        if not hasOR and
+           (w^.Operation = opEqualTo) and
+           FieldBitGet(fStoredClassRecordProps.IsUniqueFieldsBits, w^.Field - 1) then
+          continue;
+      end;
+      if candidate >= 0 then
+        c := @single
+      else
+      begin
+        if n = 0 then
+          SetLength(cond, length(Stmt.Where));
+        c := @cond[n];
+        inc(n);
+      end;
+      c^.Prop := info;
+      c^.Op := w^.Operation;
+      c^.Comp := WHERE_COMPARE[w^.Operation];
+      c^.CaseInsensitive := true;
+      c^.JoinedOR := w^.JoinedOR;
+      if info = nil then
+        c^.IDValue := id
+      else if not (c^.Op in [opIsNull, opIsNotNull]) then
+      begin
+        if candidate >= 0 then
+          c^.Rec := fSearchRec
+        else
+          c^.Rec := NewOrmInstance;
+        info.SetValueVar(c^.Rec, w^.Value, false);
+        if FieldBitGet(fStoredClassRecordProps.IsUniqueFieldsBits, w^.Field - 1) then
+          if c^.Op in [opEqualTo, opNotEqualTo] then
+            c^.CaseInsensitive := fUniquePerField[w^.Field - 1].CaseInsensitive;
+      end;
+      if (candidate >= 0) and
+         not MatchCondition(rec, c^) then
+        exit;
+    end;
+    if candidate >= 0 then
+    begin
+      if Assigned(OnFind) then
+        OnFind(Dest, rec, candidate);
+      Found := 1;
+      exit;
+    end;
+    first := 0;
+    after := fCount;
+    checkID := false;
+    if not fUnSortedID then
+    begin
+      if lo <> 0 then
+        first := IDToIndexSorted(lo, false);
+      if hi <> High(Int64) then
+        after := IDToIndexSorted(hi, true);
+    end
+    else
+    begin
+      checkID := (lo <> 0) or
+                 (hi <> High(Int64));
+      if ordered and
+         Assigned(OnFind) then
+        fValues.CreateOrderedIndex(indices, nil);
+    end;
+    offset := 0;
+    limit := maxInt;
+    if Assigned(OnFind) then
+    begin
+      offset := Stmt.Offset;
+      if Stmt.Limit > 0 then
+        limit := Stmt.Limit;
+    end;
+    step := 1;
+    if ordered and
+       (0 in Stmt.OrderByFieldDesc) then
+      step := -1;
+    if not checkID and
+       (n = 0) then
+    begin
+      // pure sorted ID range (or single indexed candidate)
+      if not Assigned(OnFind) then
+      begin
+        Found := after - first;
+        exit;
+      end;
+      if offset > 0 then
+      begin
+        if offset >= after - first then
+          exit;
+        if step < 0 then
+          dec(after, offset)
+        else
+          inc(first, offset);
+        offset := 0;
+      end;
+    end;
+    if step < 0 then
+      j := after - 1
+    else
+      j := first;
+    for i := first to after - 1 do
+    begin
+      ndx := j;
+      if indices <> nil then
+        ndx := indices[j];
+      inc(j, step);
+      rec := fValue[ndx];
+      if checkID then
+      begin
+        id := rec.IDValue;
+        if (id < lo) or
+           (id > hi) then
+          continue;
+      end;
+      if hasOR then
+      begin
+        if not MatchOr(rec) then
+          continue;
+      end
+      else
+      begin
+        k := 0;
+        while k < n do
+          if MatchCondition(rec, cond[k]) then
+            inc(k)
+          else
+            break;
+        if k < n then
+          continue;
+      end;
+      if offset > 0 then
+        dec(offset)
+      else
+      begin
+        if Assigned(OnFind) then
+          OnFind(Dest, rec, ndx);
+        inc(Found);
+        if Found >= limit then
+          break;
+      end;
+    end;
+  finally
+    for i := 0 to n - 1 do
+      cond[i].Rec.Free;
+  end;
+end;
+
 function TRestStorageInMemory.GetJsonValues(Stream: TStream; Expand: boolean;
   Stmt: TSelectStatement): PtrInt;
 var
-  ndx, KnownRowsCount, j: PtrInt;
+  ndx, KnownRowsCount, j, offset: PtrInt;
   id: Int64;
   wr: TOrmWriter;
-  IsNull: boolean;
+  IsNull, withID: boolean;
   Prop: TOrmPropInfo;
   bits: TFieldBits;
-  withID: boolean;
   tmp: PTextWriterStackBuffer;
 label
   err;
 begin
   // exact same format as TOrmTable.GetJsonValues()
   result := 0;
-  if length(Stmt.Where) > 1 then
-    ERestStorage.RaiseUtf8('%.GetJsonValues on % with Stmt.Where[]=%:' +
-      ' our in-memory engine only supports a single WHERE clause operation',
-      [self, fStoredClass, length(Stmt.Where)]);
   tmp := fTempBuffer; // aBufSize=65500 is ignored if tmp<>nil
+  offset := Stmt.Offset;
+  if offset < 0 then
+    offset := 0;
   if Stmt.Where = nil then
-    // no WHERE statement -> get all rows -> guess rows count
+  begin
+    // no WHERE statement -> compute the exact number of returned rows
+    if offset > fCount then
+      offset := fCount;
+    KnownRowsCount := fCount - offset;
     if (Stmt.Limit > 0) and
-       (fCount > Stmt.Limit) then
+       (KnownRowsCount > Stmt.Limit) then
       KnownRowsCount := Stmt.Limit
     else
-    begin
-      KnownRowsCount := fCount;
       tmp := nil; // 64KB heap buffer when getting all rows - 8KB otherwise
-    end
+  end
   else
     KnownRowsCount := 0;
   Stmt.SelectFieldBits(bits, withID);
@@ -3217,10 +3721,20 @@ begin
   try
     if Expand then
       wr.Add('[');
-    if Stmt.Where = nil then
+    if (length(Stmt.Where) > 1) or
+       (Stmt.OrderByField <> nil) then
     begin
-      // no WHERE statement -> all rows
-      for ndx := 0 to KnownRowsCount - 1 do
+      if not FindWhereComplex(Stmt, GetJsonValuesEvent, wr, result) then
+      begin
+        wr.CancelAll;
+        result := 0;
+        exit;
+      end;
+    end
+    else if Stmt.Where = nil then
+    begin
+      // no WHERE statement -> consecutive rows
+      for ndx := offset to offset + KnownRowsCount - 1 do
       begin
         if Expand then
           wr.AddCR; // for better readability
@@ -3244,8 +3758,7 @@ begin
               GetJsonValuesEvent, wr, Stmt.Limit, Stmt.Offset);
         opIn:
           // only handle  ID IN (..)  syntax by now
-          if (Stmt.Where[0].Field <> 0) or
-             (Stmt.Offset > 0) then
+          if Stmt.Where[0].Field <> 0 then
             goto err
           else
             with _Safe(Stmt.Where[0].ValueVariant, dvArray)^ do
@@ -3254,14 +3767,17 @@ begin
                 begin
                   j := IDToIndex(id);
                   if j >= 0 then
-                  begin
-                    fValue[j].GetJsonValues(wr);
-                    wr.AddComma;
-                    inc(result);
-                    if (Stmt.Limit > 0) and
-                       (result >= Stmt.Limit) then
-                      break;
-                  end;
+                    if offset > 0 then
+                      dec(offset)
+                    else
+                    begin
+                      fValue[j].GetJsonValues(wr);
+                      wr.AddComma;
+                      inc(result);
+                      if (Stmt.Limit > 0) and
+                         (result >= Stmt.Limit) then
+                        break;
+                    end;
                 end
                 else
                   goto err;
@@ -3273,14 +3789,17 @@ begin
             IsNull := Stmt.Where[0].Operation = opIsNull;
             for ndx := 0 to fCount - 1 do
               if Prop.IsValueVoid(fValue[ndx]) = IsNull then
-              begin
-                fValue[ndx].GetJsonValues(wr);
-                wr.AddComma;
-                inc(result);
-                if (Stmt.Limit > 0) and
-                  (result >= Stmt.Limit) then
-                  break;
-              end;
+                if offset > 0 then
+                  dec(offset)
+                else
+                begin
+                  fValue[ndx].GetJsonValues(wr);
+                  wr.AddComma;
+                  inc(result);
+                  if (Stmt.Limit > 0) and
+                     (result >= Stmt.Limit) then
+                    break;
+                end;
           end
           else
             goto err;
@@ -3321,8 +3840,8 @@ end;
 
 function TRestStorageInMemory.EngineList(TableModelIndex: integer;
   const SQL: RawUtf8; ForceAjax: boolean; ReturnedRowCount: PPtrInt): RawUtf8;
-// - GetJsonValues/FindWhere(Equal) will handle basic REST commands (not all SQL)
-// - note: sufficient for OneFieldValue() and MultiFieldValue() to work
+// - handles single-table SELECT via GetJsonValues/FindWhere(Equal/Complex)
+// - COUNT(*) and unfiltered MAX() have dedicated paths; see class documentation
 var
   MS: TRawByteStringStream;
   ResCount: PtrInt;
@@ -3358,13 +3877,15 @@ begin
     end
   else
   begin
-    // parse SQL SELECT with a single where clause
+    // parse a simple SQL SELECT
     Stmt := TSelectStatement.Create(SQL,
       fStoredClassRecordProps.Fields.IndexByName,
       fStoredClassRecordProps.SimpleFieldSelect);
     try
       if (Stmt.SqlStatement = '') or // parsing failed
-         (length(Stmt.Where) > 1) or // only a SINGLE expression is allowed yet
+         (Stmt.GroupByField <> nil) or
+         Stmt.WhereHasSubFields or
+         ((length(Stmt.Where) = 1) and Stmt.Where[0].NotClause) or
          not PropNameEquals(Stmt.TableName, fStoredClassRecordProps.SqlTableName) then
         // invalid request -> return ''
         exit;
@@ -3374,7 +3895,8 @@ begin
         MS := TRawByteStringStream.Create;
         try
           if fOwner <> nil then
-            ForceAjax := ForceAjax or not fOwner.Owner.NoAjaxJson;
+            ForceAjax := ForceAjax or
+                         not fOwner.Owner.NoAjaxJson;
           StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'GetJsonValues' {$endif});
           try
             // save rows as JSON, with appropriate search according to Where.*
@@ -3405,14 +3927,27 @@ begin
               // was e.g. "SELECT Count(*) FROM TableName WHERE ..."
               StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'Count' {$endif});
               try
-                ResCount := FindWhereEqual(Stmt.Where[0].Field,
-                  Stmt.Where[0].Value, DoNothingEvent, nil, 0, 0);
-                case Stmt.Where[0].Operation of
-                  opEqualTo:
+                if length(Stmt.Where) > 1 then
+                begin
+                  if FindWhereComplex(Stmt, nil, nil, ResCount) then
                     SetCount(ResCount);
-                  opNotEqualTo:
-                    SetCount(TableRowCount(fStoredClass) - ResCount);
-                end;
+                end
+                else
+                  with Stmt.Where[0] do
+                    case Operation of
+                      opEqualTo:
+                        SetCount(FindWhereEqual(Field, Value,
+                          DoNothingEvent, nil, 0, 0));
+                      opNotEqualTo:
+                        SetCount(TableRowCount(fStoredClass) -
+                          FindWhereEqual(Field, Value, DoNothingEvent, nil, 0, 0));
+                      opLessThan,
+                      opLessThanOrEqualTo,
+                      opGreaterThan,
+                      opGreaterThanOrEqualTo:
+                        SetCount(FindWhere(Field, Value, Operation,
+                          DoNothingEvent, nil, 0, 0));
+                    end;
               finally
                 StorageUnLock;
               end;
@@ -3566,7 +4101,7 @@ end;
 
 procedure TRestStorageInMemory.SaveToJson(Stream: TStream; Expand: boolean);
 var
-  i: PtrInt;
+  i, j: PtrInt;
   W: TOrmWriter;
   ndx: TIntegerDynArray;
 begin
@@ -3586,9 +4121,10 @@ begin
         if Expand then
           W.AddCR; // for better readability
         if ndx = nil then
-          fValue[i].GetJsonValues(W)
+          j := i
         else
-          fValue[ndx[i]].GetJsonValues(W);
+          j := ndx[i];
+        fValue[j].GetJsonValues(W);
         W.AddComma;
       end;
       W.EndJsonObject(fCount, fCount);
@@ -3978,7 +4514,7 @@ var
   P: TOrmPropInfo;
   WhereValueString, SetValueString, SetValueJson: RawUtf8;
   i: PtrInt;
-  ndx: integer;
+  ndx: integer; // not PtrInt
   SetValueWasString: boolean;
   match: TSynList;
   rec: TOrm;
@@ -4033,6 +4569,8 @@ begin
           TOrm(match.List[i]).IDValue, oeUpdate) then
         // one record update fails -> abort all
         exit;
+    FillZero(upd);
+    FieldBitSet(upd, P.PropertyIndex);
     // update field value
     for i := 0 to match.Count - 1 do
     begin
@@ -4045,14 +4583,9 @@ begin
         fOwner.InternalUpdateEvent(oeUpdate, fStoredClassProps.TableIndex,
           rec.IDValue, SetValueJson, nil, nil);
       end;
-      if (fTrackChangesFieldBitsOffset <> 0) and
-         (ndx <> 0) then
-      begin
-        FillZero(upd);
-        FieldBitSet(upd, ndx - 1);
+      if fTrackChangesFieldBitsOffset <> 0 then
         InternalTrackChangeUpdated(rec, upd);
-      end;
-  end;
+    end;
     fModified := true;
     result := true;
   finally
@@ -4086,7 +4619,7 @@ begin
     if fUnique <> nil then
     begin
       // use temp rec to ensure no collision when updated Unique field
-      rec := fValue[i].CreateCopy;       // copy since can be a partial update
+      rec := CopyForUpdate(fValue[i]);
       rec.FillFrom(SentData, @modified); // overwrite updated properties
       if not UniqueFieldsUpdateOK(rec, i, @modified) then
       begin
@@ -4167,7 +4700,7 @@ begin
     if fUnique <> nil then
     begin
       // use temp rec to ensure no collision when updated Unique field
-      rec := fValue[i].CreateCopy; // copy since can be a partial update
+      rec := CopyForUpdate(fValue[i]);
       if not rec.SetFieldSqlVars(Values) or
          not UniqueFieldsUpdateOK(rec, i, nil) then
       begin
@@ -4224,7 +4757,7 @@ begin
   if (Value <> nil) and
      (Value.IDValue > 0) and
      (POrmClass(Value)^ = fStoredClass) then
-    with Value.Orm do
+    with fStoredClassRecordProps do
       if BlobFields <> nil then
       begin
         StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'RetrieveBlobFields' {$endif});
@@ -4232,7 +4765,7 @@ begin
           i := IDToIndex(Value.IDValue);
           if i < 0 then
             exit;
-          for f := 0 to high(BlobFields) do
+          for f := 0 to length(BlobFields) - 1 do
             BlobFields[f].CopyValue(fValue[i], Value);
           result := true;
         finally
@@ -4283,7 +4816,7 @@ begin
   if (Value <> nil) and
      (Value.IDValue > 0) and
      (POrmClass(Value)^ = fStoredClass) then
-    with Value.Orm do
+    with fStoredClassRecordProps do
     if BlobFields <> nil then
     begin
       StorageLock(true {$ifdef DEBUGSTORAGELOCK}, 'UpdateBlobFields' {$endif});
@@ -4292,7 +4825,7 @@ begin
         if (i < 0) or
            not RecordCanBeUpdated(Table, Value.IDValue, oeUpdate) then
           exit;
-        for f := 0 to high(BlobFields) do
+        for f := 0 to length(BlobFields) - 1 do
           BlobFields[f].CopyValue(Value, fValue[i]);
         if fOwner <> nil then
           fOwner.InternalUpdateEvent(oeUpdateBlob, fStoredClassProps.TableIndex,
@@ -4327,10 +4860,12 @@ end;
 function TRestStorageInMemory.MemberExists(Table: TOrmClass;
   ID: TID): boolean;
 begin
-  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'UpdateFile' {$endif});
+  result := false;
+  if Table <> fStoredClass then
+    exit;
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'MemberExists' {$endif});
   try
-    result := (Table = fStoredClass) and
-              (IDToIndex(ID) >= 0);
+    result := IDToIndex(ID) >= 0;
   finally
     StorageUnLock;
   end;
@@ -4339,6 +4874,7 @@ end;
 procedure TRestStorageInMemory.UpdateFile;
 var
   F: TStream;
+  tmp: TFileName;
   start: Int64;
 begin
   if (self = nil) or
@@ -4348,17 +4884,33 @@ begin
   QueryPerformanceMicroSeconds(start);
   StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'UpdateFile' {$endif});
   try
-    DeleteFile(FileName); // always overwrite previous file
-    if fCount > 0 then
+    if not fModified or
+       (FileName = '') then
+      exit; // another thread may have persisted the table
+    if fCount = 0 then
     begin
-      F := TFileStreamEx.Create(FileName, fmCreate);
+      if FileExists(FileName) and
+         not DeleteFile(FileName) then
+        ERestStorage.RaiseUtf8('%.UpdateFile: cannot delete %', [self, FileName]);
+    end
+    else
+    begin
+      tmp := FileName + '.tmp';
       try
-        if BinaryFile then
-          SaveToBinary(F)
-        else
-          SaveToJson(F, {expandedjson=} true);
-      finally
-        F.Free;
+        F := TFileStreamEx.Create(tmp, fmCreate);
+        try
+          if BinaryFile then
+            SaveToBinary(F)
+          else
+            SaveToJson(F, {expandedjson=} true);
+        finally
+          F.Free;
+        end;
+        if not ReplaceFile(tmp, FileName) then
+          ERestStorage.RaiseUtf8('%.UpdateFile: cannot replace %', [self, FileName]);
+      except
+        DeleteFile(tmp);
+        raise;
       end;
     end;
     fModified := false;
@@ -4409,11 +4961,25 @@ begin
   end;
 end;
 
+type
+  PSearchFieldIDs = ^TSearchFieldIDs;
+  TSearchFieldIDs = record
+    IDs: TInt64DynArray;
+    Count: integer;
+  end;
+
+procedure TRestStorageInMemory.SearchFieldIDEvent(aDest: pointer;
+  aRec: TOrm; aIndex: integer);
+begin
+  with PSearchFieldIDs(aDest)^ do
+    AddInt64(IDs, Count, aRec.IDValue);
+end;
+
 function TRestStorageInMemory.SearchField(const FieldName, FieldValue: RawUtf8;
   out ResultID: TIDDynArray): boolean;
 var
-  n, WhereField, i: integer;
-  match: TSynList;
+  WhereField: integer;
+  match: TSearchFieldIDs;
 begin
   result := false;
   if (self = nil) or
@@ -4428,23 +4994,18 @@ begin
       exit;
     inc(WhereField); // FindWhereEqual() expects index = RTTI+1
   end;
-  match := TSynList.Create;
+  match.Count := 0;
+  StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'SearchField' {$endif});
   try
-    StorageLock(false {$ifdef DEBUGSTORAGELOCK}, 'SearchField' {$endif});
-    try
-      n := FindWhereEqual(WhereField, FieldValue, DoAddToListEvent, match, 0, 0);
-      if n = 0 then
-        exit;
-      SetLength(ResultID, n);
-      for i := 0 to n - 1 do
-        ResultID[i] := TOrm(match.List[i]).IDValue;
-      result := true;
-    finally
-      StorageUnLock;
-    end;
+    FindWhereEqual(WhereField, FieldValue, SearchFieldIDEvent, @match, 0, 0);
   finally
-    match.Free;
+    StorageUnLock;
   end;
+  if match.Count = 0 then
+    exit;
+  DynArrayFakeLength(match.IDs, match.Count);
+  ResultID := TIDDynArray(match.IDs);
+  result := true;
 end;
 
 function TRestStorageInMemory.SearchEvent(const FieldName, FieldValue: RawUtf8;
@@ -4452,7 +5013,7 @@ function TRestStorageInMemory.SearchEvent(const FieldName, FieldValue: RawUtf8;
   FoundLimit, FoundOffset: PtrInt; CaseInsensitive: boolean;
   Op: TSelectStatementOperator): integer;
 var
-  ndx: integer;
+  ndx: integer; // not PtrInt
 begin
   if GetFieldIndex(FieldName, ndx) then
     result := SearchEvent(ndx, FieldValue, OnFind, Dest,
@@ -5044,7 +5605,7 @@ begin
       ConsolidateShards;
   finally
     inherited Destroy;
-    for i := 0 to high(fShards) do
+    for i := 0 to length(fShards) - 1 do
     begin
       rest := fShards[i];
       if rest = nil then
@@ -5053,7 +5614,7 @@ begin
         ERestStorage.RaiseUtf8('%.Destroy: %.RefCount=%',
           [self, rest.RefCount]);
       IInterface(rest)._Release; // manual reference counting
-      for j := i + 1 to high(fShards) do
+      for j := i + 1 to length(fShards) - 1 do
         if fShards[j] = rest then
           fShards[j] := nil; // same instance re-used in fShards[]
     end;
@@ -5239,7 +5800,7 @@ begin
   try
     SetLength(id, fShardLast + 1);
     SetLength(idn, fShardLast + 1);
-    for i := 0 to high(IDs) do
+    for i := 0 to length(IDs) - 1 do
     begin
       ndx := ((IDs[i] - 1) div fShardRange) - fShardOffset; // inlined ShardFromID()
       if (ndx >= cardinal(fShardLast)) or
@@ -5251,7 +5812,7 @@ begin
       AddInt64(id[ndx], idn[ndx], IDs[i]);
     end;
     result := true;
-    for i := 0 to high(id) do
+    for i := 0 to length(id) - 1 do
       if id[i] <> nil then
       begin
         sql := Int64DynArrayToCsv(pointer(id[i]), idn[i], 'ID in (', ')');
@@ -5289,7 +5850,7 @@ var
 begin
   result := 0;
   fRest.InternalLog('TableRowCount(%) may take a while', [fStoredClass], sllWarning);
-  for i := 0 to high(fShards) do
+  for i := 0 to length(fShards) - 1 do
     // no StorageLock protection to avoid blocking
     if fShards[i] <> nil then
       inc(result, fShards[i].TableRowCount(fStoredClass));
@@ -5486,7 +6047,7 @@ var
   i: PtrInt;
 begin
   try
-    for i := 0 to high(fShardBatch) do
+    for i := 0 to length(fShardBatch) - 1 do
       if fShardBatch[i] <> nil then
         if fShards[i].BatchSend(fShardBatch[i]) <> HTTP_SUCCESS then
           InternalLog('InternalBatchStop(%): %.BatchSend failed for shard #%',

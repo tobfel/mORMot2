@@ -2335,6 +2335,7 @@ type
   // - rcfClassMayBeID is set e.g. for TOrm classes, which may be storing
   // not instances but IDs in published properties PtrInt
   // - rcfMultiLineStrings matches ptMultiLineStringTypes and arrays of RawUtf8
+  // - rcfHasOffsetGetProperties for records or classes with direct properties
   TRttiCustomFlag = (
     rcfIsManaged,
     rcfObjArray,
@@ -2354,7 +2355,8 @@ type
     rcfAutoCreateFields,
     rcfDisableStored,
     rcfClassMayBeID,
-    rcfMultiLineStrings);
+    rcfMultiLineStrings,
+    rcfHasOffsetGetProperties);
 
   /// define specific behaviors for a given TypeInfo/PRttIinfo
   // - as stored in TRttiCustom.Flags
@@ -2553,6 +2555,8 @@ type
       const Prefix, Suffix: RawUtf8);
     /// check if Data is nil or all List[] properties are void
     function IsVoid(Data: PAnsiChar): boolean;
+    /// faster IsVoid() if rcfHasOffsetGetProperties is defined
+    function IsVoidDirect(Data: PAnsiChar): boolean;
     /// finalize and fill with zero all properties of this class instance
     // - it will individually fill the properties, not the whole memory
     // as TRttiCustom.FinalizeAndClear would on a record
@@ -6041,7 +6045,10 @@ begin
   if (rc.ValueRtlClass <> vcNone) and
      (rc.ValueIterateCount(@Value) > 0) then
     exit; // e.g. TObjectList.Count or TCollection.Count > 0 = not void
-  result := rc.Props.IsVoid(pointer(Value)); // check object properties
+  if rcfHasOffsetGetProperties in rc.Flags then
+    result := rc.Props.IsVoidDirect(pointer(Value))
+  else
+    result := rc.Props.IsVoid(pointer(Value));
 end;
 
 function IsRecordDefaultOrVoid(Value: pointer; Info: PRttiInfo): boolean;
@@ -6049,7 +6056,13 @@ var
   rc: TRttiCustom;
 begin
   rc := Rtti.RegisterType(Info);
-  result := (rc <> nil) and rc.Props.IsVoid(Value); // check record fields
+  if rc <> nil then
+    if rcfHasOffsetGetProperties in rc.Flags then
+      result := rc.Props.IsVoidDirect(Value)
+    else
+      result := rc.Props.IsVoid(Value)
+  else
+    result := false;
 end;
 
 function SetValueFromExecutableCommandLine(var Value; ValueInfo: PRttiInfo;
@@ -6658,10 +6671,20 @@ function GetRttiInterface(aTypeInfo: PRttiInfo;
   out aDefinition: TRttiInterface): integer;
 var
   getter: TGetRttiInterface;
+  m: PRttiMethod;
+  n: integer;
 begin
   getter := TGetRttiInterface.Create;
   try
     getter.AddMethodsFromTypeInfo(pointer(aTypeInfo));
+    // Level was incremented from the farthest ancestor: make it 0 for the
+    // methods of aTypeInfo itself, as documented for TRttiMethod
+    m := pointer(getter.Definition.Methods);
+    for n := 1 to getter.MethodCount do
+    begin
+      m^.HierarchyLevel := getter.Level - m^.HierarchyLevel;
+      inc(m);
+    end;
     aDefinition := getter.Definition;
   finally
     getter.Free;
@@ -8741,7 +8764,8 @@ begin
   CountNonVoid := FromNames(pointer(List), Count, NamesAsJsonArray);
   if Count = 0 then
     exit;
-  result := [rcfHasNestedProperties, rcfHasOffsetSetJsonLoadProperties];
+  result := [rcfHasNestedProperties, rcfHasOffsetSetJsonLoadProperties,
+             rcfHasOffsetGetProperties];
   SetLength(Managed, Count);
   n := 0;
   p := pointer(List);
@@ -8756,6 +8780,8 @@ begin
       Managed[n] := p;
       inc(n);
     end;
+    if p^.OffsetGet < 0 then
+      exclude(result, rcfHasOffsetGetProperties);
     if (p^.OffsetSet < 0) or
        (not Assigned(p^.Value.fJsonLoad)) then
       exclude(result, rcfHasOffsetSetJsonLoadProperties);
@@ -8913,6 +8939,24 @@ begin
     exit;
   for i := 1 to Count do
     if p^.ValueIsVoid(Data) then
+      inc(p)
+    else
+      exit;
+  result := true;
+end;
+
+function TRttiCustomProps.IsVoidDirect(Data: PAnsiChar): boolean;
+var
+  p: PRttiCustomProp;
+  i: integer;
+begin
+  p := pointer(List);
+  result := (p = nil) or
+            (Data = nil);
+  if result then
+    exit;
+  for i := 1 to Count do
+    if p^.Value.ValueIsVoid(Data + p^.OffsetGet) then
       inc(p)
     else
       exit;
@@ -9245,6 +9289,7 @@ begin // called on Delphi 7/2007 on weak types or from custom text definitions
         if fCache.ValueClass = nil then // should have been set by caller
           ERttiException.RaiseUtf8('%.NoRttiSetAndRegister(ptClass)?', [self]);
         fCache.Size := SizeOf(pointer);
+        fFinalize := @_ObjClear; // only needed for TObject
       end;
   else
     ERttiException.RaiseUtf8('Unexpected %.CreateWithoutRtti(%)',
@@ -9294,6 +9339,7 @@ begin
     else
       ShortStringToAnsi7String(fCache.Info.Name^, fName);
     end;
+  exclude(fFlags, rcfHasOffsetGetProperties);
   fFlags := fFlags + fProps.AdjustAfterAdded;
   if (fArrayRtti <> nil) and
      (rcfIsManaged in fArrayRtti.Flags) then
@@ -9583,7 +9629,8 @@ end;
 procedure TRttiCustom.PropsClear;
 begin
   Props.InternalClear;
-  fFlags := fFlags - [rcfHasNestedProperties, rcfHasNestedManagedProperties];
+  fFlags := fFlags - [rcfHasNestedProperties, rcfHasNestedManagedProperties,
+                      rcfHasOffsetGetProperties];
 end;
 
 function TRttiCustom.PropFindByPath(var Data: pointer; FullName: PUtf8Char;
@@ -10434,21 +10481,21 @@ const
   _TypeNames: PAnsiChar = // fast brute force search in L1 cache
     #7'RawUtf8'#5'array'#6'TArray'#6'record'#5'TGuid'#6'PtrInt'#7'PtrUInt' +
     #6'string'#7'integer'#8'cardinal'#7'longint'#8'longword'#9'TFileName' +
-    #7'RawBlob'#13'RawByteString'#7'SpiUtf8'#4'byte'#4'word'#7'boolean' +
+    #13'RawByteString'#4'byte'#4'word'#7'boolean' +
     #9'TDateTime'#11'TDateTimeMS'#5'TDate'#6'double'#8'currency'#6'single' +
     #5'Int64'#5'QWord'#7'variant' +
     {$ifdef UNICODE} #13'UnicodeString' {$else} #10'AnsiString' {$endif};
-  _TypeParser: array[0 .. 29] of TRttiParserType = (
+  _TypeParser: array[0 .. 27] of TRttiParserType = (
     ptNone, ptRawUtf8, ptArray, ptArray, ptRecord, ptGuid,
     {$ifdef CPU64} ptInt64, ptQWord, {$else} ptInteger, ptCardinal, {$endif}
     ptString, ptInteger, ptCardinal, ptInteger, ptCardinal, ptString,
-    ptRawByteString, ptRawByteString, ptRawUtf8, ptByte, ptWord, ptBoolean,
+    ptRawByteString, ptByte, ptWord, ptBoolean,
     ptDateTime, ptDateTimeMS, ptDateTime, ptDouble, ptCurrency, ptSingle,
     ptInt64, ptQWord, ptVariant, ptString);
 
 function KnownParserType(Name: PUtf8Char; NameLen: PtrInt): TRttiParserType;
   {$ifdef HASINLINE} inline; {$endif}
-begin
+begin // note: SpiUtf8/RawBlob <> ptRawUtf8/ptRawByteString can't show here
   result := _TypeParser[FindShortStringListNoTrim(@_TypeNames[0],
     pred(high(_TypeParser)), Name, NameLen) + 1]; // most used simple types
 end;

@@ -50,6 +50,7 @@ type
       out HA0: THash512Rec): TAuthServerResult;
     procedure CatalogRunAsym(Context: TObject);
     procedure CatalogKem(cka: TCryptKeyAlgo);
+    procedure CatalogKemCsr(cka: TCryptKeyAlgo; SignAlgo: TCryptCertAlgo);
     procedure CatalogPqcDer;
     procedure CatalogCross(cka: TCryptKeyAlgo;
       priv1: TCryptPrivateKeyClass; pub1: TCryptPublicKeyClass;
@@ -81,6 +82,10 @@ type
     /// OpenSSL minimum version and upstream security policy
     procedure OpenSslPolicy;
     {$endif USE_OPENSSL}
+    /// RFC 5869 HKDF key derivation
+    procedure DoHkdf;
+    /// RFC 3394 AES Key Wrap/UnWrap
+    procedure DoAesKeyWrap;
   published
     /// 32-bit to 128-bit hashing functions: crc32c, AesNiHash, MD5, MD4...
     procedure Hashes;
@@ -513,6 +518,8 @@ begin
   CheckEqual(TotpGenerate(sec, 8, saSha256, true, 20000000000 div 30), '77737706');
   CheckEqual(TotpGenerate(sec, 6, saSha256, true,          59 div 30), '119246');
   CheckEqual(TotpGenerate(sec, 4, saSha256, true,  1111111109 div 30), '4774');
+  // validate HKDF as defined by RFC 5869
+  DoHkdf;
 end;
 
 procedure TTestCoreCrypto._RC4;
@@ -1355,6 +1362,19 @@ const
     '  "y": "jXcwlHhI85VOfxOvNyPT2Ws9v-URY9R3yj04A5MUBZA"'#10 +
     '}'#10;
 
+type
+  TJwtHS256Test = class(TJwtHS256)
+  protected
+    function GetCurrentUnixTime: TUnixTime; override;
+  public
+    CurrentTime: TUnixTime;
+  end;
+
+function TJwtHS256Test.GetCurrentUnixTime: TUnixTime;
+begin
+  result := CurrentTime;
+end;
+
 procedure TTestCoreCrypto._JWT;
 
   procedure test(one: TJwtAbstract; nofree: boolean = false);
@@ -1543,6 +1563,146 @@ procedure TTestCoreCrypto._JWT;
       CheckAud('"other"', jwtValid);
       Check(jwt.audience = []);
     finally
+      j.Free;
+    end;
+  end;
+
+  procedure TestCachePolicy;
+  var
+    j, signer: TJwtHS256;
+    jwt: TJwtContent;
+    tok: RawUtf8;
+  begin
+    j := TJwtHS256.Create('secret', 0, [jrcAudience], ['svc'], 1);
+    signer := nil;
+    try
+      signer := TJwtHS256.Create('secret', 0, [jrcAudience], ['svc']);
+      j.CacheTimeoutSeconds := 60;
+      j.CacheResults := [jwtValid, jwtUnknownAudience, jwtMissingClaim];
+      tok := j.Compute(['probe', 'ok'], '', '', 'other');
+      // cache both acceptance and rejection under different exclusions
+      j.Verify(tok, jwt, [jrcAudience]);
+      Check(jwt.result = jwtValid, 'excluded aud');
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtUnknownAudience, 'cached excluded aud');
+      j.Verify(tok, jwt, [jrcAudience]);
+      Check(jwt.result = jwtValid, 'cached rejected aud');
+      j.Verify(tok, jwt, [jrcAudience]);
+      Check(jwt.result = jwtValid);
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtUnknownAudience);
+      // changing options must invalidate both cached failures and successes
+      j.Options := [joAllowUnexpectedAudience];
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtValid, 'relaxed options');
+      j.Options := [];
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtUnknownAudience, 'strict options');
+      // same signing key, but the token has no required expiration claim
+      tok := signer.Compute(['probe', 'ok'], '', '', 'svc');
+      j.Verify(tok, jwt, [jrcExpirationTime]);
+      Check(jwt.result = jwtValid, 'excluded exp');
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtMissingClaim, 'cached missing exp');
+      j.Verify(tok, jwt, [jrcExpirationTime]);
+      Check(jwt.result = jwtValid, 'cached rejected exp');
+      // result-only verification must not hide custom claims from full Verify
+      tok := j.Compute(['probe', 'ok'], '', '', 'svc');
+      Check(j.Verify(tok) = jwtValid);
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtValid);
+      CheckEqual(jwt.data.U['probe'], 'ok', 'cached excluded data');
+      j.Verify(tok, jwt, [jrcData]);
+      Check(jwt.result = jwtValid);
+      CheckEqual(jwt.data.Count, 0);
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtValid);
+      CheckEqual(jwt.data.U['probe'], 'ok');
+    finally
+      signer.Free;
+      j.Free;
+    end;
+    j := TJwtHS256.Create('secret', 0, [jrcJwtID], []);
+    try
+      j.Options := [joNoJwtIDGenerate];
+      tok := j.Compute(['jti', 'invalid']);
+      j.Options := [];
+      j.CacheTimeoutSeconds := 60;
+      j.Verify(tok, jwt, [jrcJwtID]);
+      Check(jwt.result = jwtValid, 'excluded jti');
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtInvalidID, 'cached excluded jti');
+    finally
+      j.Free;
+    end;
+  end;
+
+  procedure TestCacheTemporality;
+  var
+    j: TJwtHS256Test;
+    signer: TJwtHS256;
+    jwt: TJwtContent;
+    tok, wrong, exp, iat, wrongiat: RawUtf8;
+    nbf: TUnixTime;
+  begin
+    j := TJwtHS256Test.Create('secret', 0, [jrcNotBefore], []);
+    signer := nil;
+    try
+      signer := TJwtHS256.Create('other secret', 0, [jrcNotBefore], []);
+      j.Options := [joAllowUnexpectedClaims]; // also test optional exp/iat
+      j.VerifyTimeToleranceSeconds := 0;
+      Check(jwtNotBeforeFailed in j.CacheResults);
+      j.CacheResults := j.CacheResults +
+        [jwtExpired, jwtInvalidIssuedAt, jwtInvalidSignature];
+      j.CacheTimeoutSeconds := 60;
+      // all tokens share one time boundary, without any policy change
+      j.CurrentTime := UnixTimeUtc;
+      nbf := j.CurrentTime + 3;
+      tok := j.Compute([], '', '', '', UnixTimeToDateTime(nbf));
+      wrong := signer.Compute([], '', '', '', UnixTimeToDateTime(nbf));
+      exp := j.Compute(['exp', nbf - 1], '', '', '',
+        UnixTimeToDateTime(nbf - 10));
+      iat := j.Compute(['iat', nbf], '', '', '',
+        UnixTimeToDateTime(nbf - 10));
+      wrongiat := signer.Compute(['iat', nbf], '', '', '',
+        UnixTimeToDateTime(nbf - 10));
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtNotBeforeFailed);
+      j.Verify(wrong, jwt);
+      Check(jwt.result = jwtNotBeforeFailed);
+      j.Verify(wrong, jwt);
+      Check(jwt.result = jwtNotBeforeFailed, 'cached nbf');
+      j.Verify(exp, jwt);
+      Check(jwt.result = jwtValid);
+      j.Verify(iat, jwt);
+      Check(jwt.result = jwtInvalidIssuedAt);
+      j.Verify(wrongiat, jwt);
+      Check(jwt.result = jwtInvalidIssuedAt);
+      // advance the verification clock without waiting or changing policy
+      j.CurrentTime := nbf;
+      j.Verify(wrong, jwt);
+      Check(jwt.result = jwtInvalidSignature, 'cached nbf invalid signature');
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtValid, 'cached nbf valid signature');
+      j.Verify(tok, jwt);
+      Check(jwt.result = jwtValid);
+      j.Verify(exp, jwt);
+      Check(jwt.result = jwtExpired, 'cached token expired');
+      j.Verify(wrongiat, jwt);
+      Check(jwt.result = jwtInvalidSignature, 'cached iat invalid signature');
+      j.Verify(iat, jwt);
+      Check(jwt.result = jwtValid, 'cached iat valid signature');
+      // tolerance changes must flush even non-temporal cached rejections
+      j.VerifyTimeToleranceSeconds := 120;
+      wrong := signer.Compute([], '', '', '',
+        UnixTimeToDateTime(j.CurrentTime + 60));
+      j.Verify(wrong, jwt);
+      Check(jwt.result = jwtInvalidSignature);
+      j.VerifyTimeToleranceSeconds := 0;
+      j.Verify(wrong, jwt);
+      Check(jwt.result = jwtNotBeforeFailed, 'cached signature after tolerance');
+    finally
+      signer.Free;
       j.Free;
     end;
   end;
@@ -1793,6 +1953,8 @@ begin
   end;
   {$endif USE_OPENSSL}
   TestAudienceParsing;
+  TestCachePolicy;
+  TestCacheTemporality;
 end;
 
 type
@@ -3299,6 +3461,198 @@ begin
     dec(result, 5);  // e.g. TAesCfc -> TAesCfb
 end;
 
+procedure TTestCoreCrypto.DoHkdf;
+
+  procedure Vector(algo: TSignAlgo; const ikm, salt, info, prk, okm: RawUtf8);
+  var
+    signer: TSynSigner;
+    k, s, i, p, o: RawByteString;
+    len: integer;
+  begin
+    k := HexToBin(ikm);
+    s := HexToBin(salt);
+    i := HexToBin(info);
+    len := length(okm) shr 1;
+    p := signer.HkdfExtract(algo, k, s);
+    CheckEqualHex(p, prk);
+    o := signer.HkdfExpand(algo, p, i, len);
+    CheckEqualHex(o, okm);
+    CheckEqualHex(signer.Hkdf(algo, k, s, i, len), okm);
+    CheckEqualHex(Hkdf(algo, k, s, i, len), okm);
+  end;
+
+var
+  signer: TSynSigner;
+  k, p, o, salt, info: RawByteString;
+  a: TSignAlgo;
+begin
+  // RFC 5869 appendix A.1-A.4
+  Vector(saSha256,
+    '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b',
+    '000102030405060708090a0b0c',
+    'f0f1f2f3f4f5f6f7f8f9',
+    '077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5',
+    '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf' +
+    '34007208d5b887185865');
+  Vector(saSha256,
+    '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f' +
+    '202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f' +
+    '404142434445464748494a4b4c4d4e4f',
+    '606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f' +
+    '808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f' +
+    'a0a1a2a3a4a5a6a7a8a9aaabacadaeaf',
+    'b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecf' +
+    'd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeef' +
+    'f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff',
+    '06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244',
+    'b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c' +
+    '59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71' +
+    'cc30c58179ec3e87c14c01d5c1f3434f1d87');
+  Vector(saSha256,
+    '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b',
+    '',
+    '',
+    '19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04',
+    '8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d' +
+    '9d201395faa4b61a96c8');
+  Vector(saSha1,
+    '0b0b0b0b0b0b0b0b0b0b0b',
+    '000102030405060708090a0b0c',
+    'f0f1f2f3f4f5f6f7f8f9',
+    '9b6c18c432a7bf8f0e71c8eb88f4b30baa2ba243',
+    '085a01ea1b10f36933068b56efa5ad81a4f14b822f5b091568a9cdd4f155fda2' +
+    'c22e422478d305f3f896');
+  // additional SHA-2 vectors (cross-checked with Python cryptography)
+  Vector(saSha224,
+    '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b',
+    '000102030405060708090a0b0c',
+    'f0f1f2f3f4f5f6f7f8f9',
+    '94f65bed12265c1fa2747db60cadfcabbbbaede6be5a7a450de78231',
+    '2f21cd7cbc818ca5c561b933728e2e08e154a87e1432399a820dee13aa222d0c' +
+    'ee6152fa539ab70f8e80');
+  Vector(saSha384,
+    '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b',
+    '000102030405060708090a0b0c',
+    'f0f1f2f3f4f5f6f7f8f9',
+    '704b39990779ce1dc548052c7dc39f303570dd13fb39f7acc564680bef80e8de' +
+    'c70ee9a7e1f3e293ef68eceb072a5ade',
+    '9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f7' +
+    '48b6457763e4f0204fc5d95d1da3e62587b22eb8943d0fab6bb631a2fe9df1a6');
+  Vector(saSha512,
+    '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b',
+    '000102030405060708090a0b0c',
+    'f0f1f2f3f4f5f6f7f8f9',
+    '665799823737ded04a88e47e54a5890bb2c3d247c7a4254a8e61350723590a26' +
+    'c36238127d8661b88cf80ef802d57e2f7cebcf1e00e083848be19929c61b4237',
+    '832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c14815793' +
+    '38da362cb8d9f925d7cbcce0dff7098769cf15959867d571c1715450cb530137' +
+    'be3fb62f3cf32b84feba8f1eb1b563e2');
+  // HMAC-SHA-224 with a salt longer than the hash block size
+  Vector(saSha224,
+    '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b',
+    '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f' +
+    '202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f' +
+    '404142434445464748494a4b4c4d4e4f',
+    'f0f1f2f3f4f5f6f7f8f9',
+    'b9e94c00db5a8b57f7862df481d3e6dc98693f4edb5ce73297aa3964',
+    '2bcc600dd88654c1f49691df97f31bee204a66d98eeb6bcdbc65ca4444718d04' +
+    'beaf18cca1090eb6b1a6');
+  // empty IKM and optional parameters, length limits and unsupported modes
+  CheckEqualHex(Hkdf(saSha256, '', '', '', 32),
+    'eb70f01dede9afafa449eee1b1286504e1f62388b3f7dd4f956697b0e828fe18');
+  k := HexToBin('0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b');
+  salt := HexToBin('000102030405060708090a0b0c');
+  info := HexToBin('f0f1f2f3f4f5f6f7f8f9');
+  p := signer.HkdfExtract(saSha256, k, salt);
+  o := signer.HkdfExpand(saSha256, p, info, 255 * 32);
+  CheckEqual(length(o), 255 * 32);
+  CheckEqualHex(copy(o, 1, 42),
+    '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf' +
+    '34007208d5b887185865');
+  CheckEqualHex(copy(o, 254 * 32 + 1, 32),
+    '76a3f78bcffe95fecf91923c22ad6ee64d48a6d1b981d7e523d5c0f22154ee88');
+  Check(signer.HkdfExpand(saSha256, p, info, 0) = '');
+  Check(signer.HkdfExpand(saSha256, p, info, -1) = '');
+  Check(signer.HkdfExpand(saSha256, p, info, 255 * 32 + 1) = '');
+  Check(signer.HkdfExpand(saSha256, copy(p, 1, 31), info, 32) = '');
+  Check(Hkdf(saSha256, k, salt, info, 255 * 32 + 1) = '');
+  for a := saSha3224 to saSha3S256 do
+  begin
+    Check(signer.HkdfExtract(a, k, salt) = '');
+    Check(signer.HkdfExpand(a, p, info, 16) = '');
+    Check(Hkdf(a, k, salt, info, 16) = '');
+  end;
+end;
+
+procedure TTestCoreCrypto.DoAesKeyWrap;
+
+  procedure Vector(const kek, key, wrapped: RawUtf8);
+  var
+    k, p, w, c: RawByteString;
+  begin
+    k := HexToBin(kek);
+    p := HexToBin(key);
+    w := HexToBin(wrapped);
+    c := AesKeyWrap(k, p);
+    CheckEqualHex(c, wrapped);
+    CheckEqualHex(AesKeyUnwrap(k, w), key);
+    Check(AesKeyUnwrap(k, c) = p);
+    // corrupted initial register, corrupted data, and wrong KEK
+    c := w;
+    c[1] := AnsiChar(ord(c[1]) xor 1);
+    Check(AesKeyUnwrap(k, c) = '');
+    c := w;
+    c[length(c)] := AnsiChar(ord(c[length(c)]) xor 1);
+    Check(AesKeyUnwrap(k, c) = '');
+    k[1] := AnsiChar(ord(k[1]) xor 1);
+    Check(AesKeyUnwrap(k, w) = '');
+  end;
+
+var
+  k, p, w: RawByteString;
+begin
+  // RFC 3394 sections 4.1-4.6
+  Vector(
+    '000102030405060708090a0b0c0d0e0f',
+    '00112233445566778899aabbccddeeff',
+    '1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5');
+  Vector(
+    '000102030405060708090a0b0c0d0e0f1011121314151617',
+    '00112233445566778899aabbccddeeff',
+    '96778b25ae6ca435f92b5b97c050aed2468ab8a17ad84e5d');
+  Vector(
+    '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
+    '00112233445566778899aabbccddeeff',
+    '64e8c3f9ce0f5ba263e9777905818a2a93c8191e7d6e8ae7');
+  Vector(
+    '000102030405060708090a0b0c0d0e0f1011121314151617',
+    '00112233445566778899aabbccddeeff0001020304050607',
+    '031d33264e15d33268f24ec260743edce1c6c7ddee725a936ba814915c6762d2');
+  Vector(
+    '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
+    '00112233445566778899aabbccddeeff0001020304050607',
+    'a8f9bc1612c68b3ff6e6f4fbe30e71e4769c8b80a32cb8958cd5d17d6b254da1');
+  Vector(
+    '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
+    '00112233445566778899aabbccddeeff000102030405060708090a0b0c0d0e0f',
+    '28c9f404c4b810f4cbccb35cfb87f8263f5786e2d80ed326cbc7f0e71a99f43b' +
+    'fb988b9b7a02dd21');
+  k := HexToBin('000102030405060708090a0b0c0d0e0f');
+  p := HexToBin('00112233445566778899aabbccddeeff');
+  w := AesKeyWrap(k, p);
+  Check(AesKeyWrap('', p) = '');
+  Check(AesKeyWrap(copy(k, 1, 15), p) = '');
+  Check(AesKeyWrap(k, '') = '');
+  Check(AesKeyWrap(k, copy(p, 1, 8)) = '');
+  Check(AesKeyWrap(k, p + #0) = '');
+  Check(AesKeyUnwrap('', w) = '');
+  Check(AesKeyUnwrap(copy(k, 1, 15), w) = '');
+  Check(AesKeyUnwrap(k, '') = '');
+  Check(AesKeyUnwrap(k, copy(w, 1, 16)) = '');
+  Check(AesKeyUnwrap(k, copy(w, 1, length(w) - 1)) = '');
+end;
+
+
 procedure TTestCoreCrypto._AES;
 
   procedure NistVector(aes: TAesAbstractClass; const plain, iv: RawByteString;
@@ -3313,6 +3667,7 @@ procedure TTestCoreCrypto._AES;
     CheckEqual(length(plain) and AES_MOD, 0);
     k := mormot.core.text.HexToBin(Key);
     Check(length(k) in [16, 24, 32]);
+    Check(ValidAesKeyBits(length(k) shl 3), 'bits');
     e := mormot.core.text.HexToBin(expected);
     CheckEqual(length(e) and AES_MOD, 0);
     CheckEqual(length(k) shl 3, ks);
@@ -3768,6 +4123,8 @@ begin
   finally
     cts.Free;
   end;
+  // validate AES Key Wrap and Unwrap as defined by RFC 3394
+  DoAesKeyWrap;
 end;
 
 procedure TTestCoreCrypto._AES_GCM;
@@ -5072,7 +5429,23 @@ begin
   {$ifdef USE_OPENSSL}
   else
   begin
-    // OpenSSL accepts any handle, but won't use it with another algorithm
+    // A valid request made with the wrong subject key must not be issued.
+    priv := '';
+    csr := crt.CreateSelfSignedCsr('csr.test', '', priv, [cuDigitalSignature]);
+    Check(csr <> '', 'mixed csr');
+    bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+    try
+      Check(Issuer.GenerateFromCsr(csr, Issuer) = nil, 'mixed wrong csr');
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+    end;
+    loaded := crt.GenerateFromCsr(csr, Issuer);
+    if not CheckFailed(loaded <> nil, 'mixed signed csr') then
+      Check(loaded.Verify(Issuer) = cvValidSigned, 'mixed csr chain');
+    FillZero(priv);
+    // OpenSSL accepts legacy non-KEM handles, but won't use them with a
+    // different pure signature algorithm.
     wrong := Issuer.CertAlgo.FromHandle(LoadCertificate(der));
     Check(wrong.SetPrivateKey(c.GetPrivateKey), 'mixed wrong setpriv');
     Check(wrong.Verify(sig, data) = cvInvalidSignature, 'mixed wrong verify');
@@ -5322,6 +5695,156 @@ begin
     exit;
   Check(sk2.Decapsulate(Base64ToBin(_mlkem512c), s2), 'acvp');
   CheckEqualHex(s2, _mlkem512k);
+end;
+
+procedure TTestCoreCrypto.CatalogKemCsr(cka: TCryptKeyAlgo;
+  SignAlgo: TCryptCertAlgo);
+var
+  key: ICryptPrivateKey;
+  ca, signer, other, issued, publicca, publicsigner: ICryptCert;
+  trust, empty: ICryptStore;
+  x: TX509;
+  pub, csr, der, nfo, bad, name, spki, attrs, att, locator, cert: RawByteString;
+  caa: TCryptAsymAlgo;
+  pos, i: integer;
+  bak, embedded: boolean;
+
+  function Resign(const info: RawByteString): RawByteString;
+  begin
+    result := Asn(ASN1_SEQ, [info, XsaToSeq(CAA_TO_XSA[caa]),
+      AsnBitStr(signer.Sign(info))]);
+  end;
+
+begin
+  if (SignAlgo = nil) or
+     (CryptPrivateKey[cka] = nil) then
+    exit;
+  caa := SignAlgo.AsymAlgo;
+  ca := SignAlgo.Generate([cuCA, cuKeyCertSign], 'kem-csr-ca', nil, 730);
+  if CheckFailed(ca <> nil, 'RFC 9883 CA') then
+    exit;
+  signer := SignAlgo.Generate([cuDigitalSignature],
+              'kem-csr.example,alt.kem-csr.example', ca);
+  if CheckFailed(signer <> nil, 'RFC 9883 signer') then
+    exit;
+  other := SignAlgo.Generate([cuDigitalSignature],
+             'kem-csr.example,alt.kem-csr.example', ca);
+  if CheckFailed(other <> nil, 'RFC 9883 different signer') then
+    exit;
+  publicca := X509Load(ca.Save);
+  publicsigner := X509Load(signer.Save);
+  trust := CryptStoreX509.New;
+  empty := CryptStoreX509.New;
+  if CheckFailed((publicca <> nil) and (publicsigner <> nil) and
+      trust.Add(publicca), 'RFC 9883 trust anchor') then
+    exit;
+  key := CryptPrivateKey[cka].Create;
+  pub := key.Generate(cka);
+  if CheckFailed(pub <> '', 'RFC 9883 key') then
+    exit;
+  x := TX509.Create;
+  try
+    for embedded := false to true do
+    begin
+      csr := X509CreateKemCsr(key, signer, embedded);
+      if CheckFailed(csr <> '', 'RFC 9883 create') then
+        exit;
+      Check(X509KemCsrSigner(csr, locator, cert), 'untrusted signer locator');
+      Check(locator <> '');
+      Check((cert <> '') = embedded);
+      if embedded then
+        Check(cert = signer.Save);
+      Check(not x.LoadFromCsr(csr), 'not traditional PoP');
+      Check(not x.LoadFromKemCsr(csr, publicsigner, nil), 'no trust');
+      Check(not x.LoadFromKemCsr(csr, publicsigner, empty), 'untrusted signer');
+      Check(not x.LoadFromKemCsr(csr, other, trust), 'wrong signer');
+      Check(x.LoadFromKemCsr(csr, nil, trust) = embedded, 'optional cert');
+      if CheckFailed(x.LoadFromKemCsr(csr, publicsigner, trust), 'RFC 9883 verify') then
+        exit;
+      Check(x.Signed.SubjectPublicKey = pub, 'requested key');
+      Check(x.Signed.SubjectPublicKeyAlgorithm = CKA_TO_XKA[cka]);
+      Check(x.Signed.CertUsages = [cuKeyEncipherment]);
+      issued := X509IssueKemCsr(csr, publicsigner, ca, trust, 30);
+      if not CheckFailed(issued <> nil, 'RFC 9883 issuance') then
+      begin
+        Check(not issued.HasPrivateSecret);
+        Check(issued.GetUsage = [cuKeyEncipherment]);
+        Check(issued.GetPublicKey = pub, 'issued key');
+        Check(issued.GetSubject('DER') = signer.GetSubject('DER'));
+        Check(issued.Verify(publicca) = cvValidSigned);
+        Check(trust.IsValid(issued) = cvValidSigned);
+        bad := key.ToDer;
+        try
+          Check(issued.SetPrivateKey(bad), 'load original KEM private key');
+        finally
+          FillZero(bad);
+        end;
+      end;
+      Check(X509IssueKemCsr(csr, publicsigner, ca, empty) = nil);
+      Check(X509IssueKemCsr(csr, publicsigner, other, trust) = nil);
+      bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        Check(CryptCertX509Kem[cka].GenerateFromCsr(csr, ca) = nil);
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+      end;
+      der := PemToDer(csr);
+      bad := der;
+      bad[length(bad)] := AnsiChar(ord(bad[length(bad)]) xor 1);
+      Check(not x.LoadFromKemCsr(bad, publicsigner, trust), 'tampered signature');
+      Check(not x.LoadFromKemCsr(der + #0, publicsigner, trust), 'trailing DER');
+      pos := 1;
+      if CheckFailed((AsnNext(pos, der) = ASN1_SEQ) and
+         (AsnNextRaw(pos, der, nfo, true) = ASN1_SEQ), 'CSR info') then
+        exit;
+      // re-sign a different subject to test identity policy, not signature
+      bad := nfo;
+      i := PosEx('kem-csr.example', bad);
+      if not CheckFailed(i > 0) then
+      begin
+        bad[i] := 'x';
+        Check(not x.LoadFromKemCsr(Resign(bad), publicsigner, trust), 'wrong DN');
+      end;
+      // build requests with duplicate attributes and malformed unknown values
+      pos := 1;
+      if CheckFailed((AsnNext(pos, nfo) = ASN1_SEQ) and
+         (AsnNext(pos, nfo) = ASN1_INT) and
+         (AsnNextRaw(pos, nfo, name, true) = ASN1_SEQ) and
+         (AsnNextRaw(pos, nfo, spki, true) = ASN1_SEQ) and
+         (AsnNextRaw(pos, nfo, attrs) = ASN1_CTC0), 'CSR attributes') then
+        exit;
+      bad := attrs;
+      i := PosEx('alt.kem-csr.example', bad);
+      if not embedded and
+         not CheckFailed(i > 0, 'requested SAN') then
+      begin
+        bad[i] := 'x';
+        bad := Asn(ASN1_SEQ, [Asn(0), name, spki, AsnTyped(bad, ASN1_CTC0)]);
+        Check(not x.LoadFromKemCsr(Resign(bad), publicsigner, trust), 'wrong SAN');
+      end;
+      bad := Asn(ASN1_SEQ, [Asn(0), name, spki,
+        AsnTyped(attrs + attrs, ASN1_CTC0)]);
+      Check(not x.LoadFromKemCsr(Resign(bad), publicsigner, trust), 'duplicate attrs');
+      att := Asn(ASN1_SEQ, [AsnOid('1.2.3.4'), AsnTyped(#$05, ASN1_SETOF)]);
+      bad := Asn(ASN1_SEQ, [Asn(0), name, spki,
+        AsnTyped(att + attrs, ASN1_CTC0)]);
+      Check(not x.LoadFromKemCsr(Resign(bad), publicsigner, trust), 'invalid attr');
+      bad := Asn(ASN1_SEQ, [Asn(0), name, spki, AsnTyped('', ASN1_CTC0)]);
+      Check(not x.LoadFromKemCsr(Resign(bad), publicsigner, trust), 'missing statement');
+      // a well-formed unknown attribute does not hide the known attributes
+      att := Asn(ASN1_SEQ, [AsnOid('1.2.3.4'), Asn(ASN1_SETOF, [ASN1_NULL_VALUE])]);
+      bad := Asn(ASN1_SEQ, [Asn(0), name, spki,
+        AsnTyped(att + attrs, ASN1_CTC0)]);
+      Check(x.LoadFromKemCsr(Resign(bad), publicsigner, trust), 'unknown attr');
+      Check(not x.LoadFromKemCsr(der + #0, publicsigner, trust));
+      Check(x.Signed.SubjectPublicKey = '', 'clear on failure');
+    end;
+    Check(trust.Revoke(publicsigner, crrCompromised), 'revoke signer');
+    Check(not x.LoadFromKemCsr(csr, publicsigner, trust), 'revoked signer');
+  finally
+    x.Free;
+  end;
 end;
 
 procedure TTestCoreCrypto.CatalogPqcDer;
@@ -5703,13 +6226,132 @@ var
   cpe: TCryptCertPerUsage;
   eccpub: TEccPublicKey;
   nfo: TX509Parsed;
+  kem: TX509;
   i: PtrInt;
+  bak: boolean;
 begin
   timer.Start;
+  if crt.IsKem then
+  begin
+    // KEM factories are registered independently of the signature catalog
+    cka := crt.KeyAlgo;
+    Check(cka in CKA_MLKEM);
+    Check(crt.NoAsymAlgo);
+    CheckEqual(crt.JwtName, '');
+    if CryptPrivateKey[cka] = nil then
+      exit; // native X.509 factory may have no KEM provider
+    if PosEx('-int', crt.AlgoName) <> 0 then
+      c1 := CryptCertX509[caaES256].New
+    else
+      c1 := CryptCertOpenSsl[caaES256].New;
+    if CheckFailed(c1.Generate([cuCA, cuKeyCertSign, cuKeyAgreement],
+      'kem-ca', nil) <> nil, 'kem-ca') then
+      exit;
+    c2 := crt.New;
+    Check(c2.Verify('signature', 'data') = cvNotSupported);
+    if CheckFailed(c2.Generate([cuKeyEncipherment], 'kem-leaf', c1) <> nil,
+      'kem-leaf') then
+      exit;
+    Check(c2.CertAlgo = crt);
+    Check(c2.HasPrivateSecret);
+    Check(c2.Verify(c1) = cvValidSigned, 'issuer signature');
+    // A KEM certificate can be self-issued, but never self-signed.
+    c3 := crt.Generate([cuKeyEncipherment], 'kem-ca', c1);
+    if not CheckFailed(c3 <> nil, 'same DN') then
+    begin
+      Check(not c3.IsSelfSigned);
+      Check(c3.Verify(c1) = cvValidSigned, 'same DN issuer signature');
+      Check(c3.Verify(nil) = cvUnknownAuthority);
+    end;
+    s := c2.Save;
+    Check(c1.CertAlgo.Load(s) = nil, 'wrong signing factory');
+    // Corrupt just the keyUsage extension, leaving its DER structure intact.
+    r := RawByteString(#$06#$03#$55#$1d#$0f#$01#$01#$ff#$04#$04#$03#$02#$05#$20);
+    i := PosEx(r, s);
+    if not CheckFailed(i > 0, 'canonical KEM usage') then
+    begin
+      s[i + length(r) - 1] := #$a0; // digitalSignature + keyEncipherment
+      Check(crt.Load(s) = nil, 'invalid KEM usage');
+      Check(X509Load(s) = nil, 'invalid KEM usage native');
+      {$ifdef USE_OPENSSL}
+      if PosEx('-int', crt.AlgoName) = 0 then
+        Check(OpenSslLoad(s) = nil, 'invalid KEM usage OpenSSL handle');
+      {$endif USE_OPENSSL}
+    end;
+    kem := TX509.Create;
+    try
+      if not CheckFailed(kem.LoadFromDer(c2.Save), 'KEM DER') then
+      begin
+        r := X509PubKeyToDer(cka, kem.Signed.SubjectPublicKey);
+        s := c2.Save;
+        i := PosEx(r, s);
+        if not CheckFailed(i > 0, 'KEM SPKI') then
+        begin
+          // first BIT STRING octet precedes the raw encapsulation key
+          s[i + length(r) - length(kem.Signed.SubjectPublicKey) - 1] := #1;
+          Check(X509Load(s) = nil, 'unaligned KEM key');
+          Check(crt.Load(s) = nil, 'unaligned KEM key factory');
+        end;
+        // A CSR signed by a separate key is not traditional PKCS#10 PoP.
+        // RFC 9883 enrollment requires explicit processing of its attribute.
+        s := Asn(ASN1_SEQ, [Asn(0), c2.GetSubject('DER'),
+          X509PubKeyToDer(cka, kem.Signed.SubjectPublicKey),
+          AsnTyped('', ASN1_CTC0)]);
+        csr := Asn(ASN1_SEQ, [s, XsaToSeq(xsaSha256Ecc256),
+          AsnBitStr(c1.Sign(s, cuKeyCertSign))]);
+        Check(not kem.LoadFromCsr(csr), 'KEM ordinary CSR');
+        bak := TSynLog.Family.ExceptionIgnoreCurrentThread;
+        TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+        try
+          Check(c1.CertAlgo.GenerateFromCsr(csr, c1) = nil, 'KEM wrong CSR');
+        finally
+          TSynLog.Family.ExceptionIgnoreCurrentThread := bak;
+        end;
+        // A reusable native parser must not retain the last verified CSR key.
+        priv := '';
+        csr := c1.CertAlgo.CreateSelfSignedCsr('csr1', '', priv);
+        Check(kem.LoadFromCsr(csr), 'first ordinary CSR');
+        FillZero(priv);
+        priv := '';
+        csr := c1.CertAlgo.CreateSelfSignedCsr('csr2', '', priv);
+        Check(kem.LoadFromCsr(csr), 'second ordinary CSR with another key');
+        FillZero(priv);
+      end;
+    finally
+      kem.Free;
+    end;
+    CheckEqual(c2.Sign('data'), '');
+    Check(c2.Verify('signature', 'data') = cvNotSupported);
+    CheckEqual(c2.JwkCompute, '');
+    CheckEqual(c2.JwtCompute([], 'issuer'), '');
+    CheckEqual(c2.Encrypt('data'), '');
+    CheckEqual(c2.Decrypt('data'), '');
+    CheckEqual(c2.SharedSecret(c1), '');
+    if PosEx('-int', crt.AlgoName) = 0 then
+    begin
+      // pure OpenSSL: a private-key-only certificate used to reach AsymAlgo
+      // in SharedSecret before keyUsage could exclude the KEM key
+      Check(not c2.Instance.GetKeyParams(x, y));
+      s := c2.Save(cccPrivateKeyOnly);
+      try
+        c3 := crt.New;
+        if not CheckFailed(c3.Load(s, cccPrivateKeyOnly), 'kem private key') then
+        begin
+          Check(not c3.Instance.GetKeyParams(x, y));
+          CheckEqual(c3.SharedSecret(c1), '');
+        end;
+      finally
+        FillZero(s);
+      end;
+    end;
+    exit;
+  end;
   check(PosEx(UpperCase(CAA_JWT[crt.AsymAlgo]), UpperCase(crt.AlgoName)) > 0);
   c1 := crt.New;
   caa := c1.AsymAlgo;
   check(caa = crt.AsymAlgo);
+  Check(crt.KeyAlgo = CAA_CKA[caa]);
+  Check(not crt.NoAsymAlgo);
   Check(c1.GetSerial = '');
   Check(not c1.HasPrivateSecret);
   Check(c1.IsVoid);
@@ -6405,12 +7047,25 @@ begin
   {$ifdef OSWINDOWS}
   CatalogCngMl; // Windows 11 CNG also has ML-DSA and ML-KEM
   {$endif OSWINDOWS}
+  // RFC 9883: test all KEM parameters and classical/PQ signing providers
+  CatalogKemCsr(ckaMlKem512, CryptCertX509[caaRS256]);
+  for cka := ckaMlKem512 to ckaMlKem1024 do
+  begin
+    CatalogKemCsr(cka, CryptCertX509[caaES256]);
+    CatalogKemCsr(cka, CryptCertX509[caaMlDsa44]);
+    {$ifdef USE_OPENSSL}
+    CatalogKemCsr(cka, CryptCertOpenSsl[caaMlDsa44]);
+    if cka = ckaMlKem512 then
+      CatalogKemCsr(cka, CryptCertOpenSsl[caaES256]);
+    {$endif USE_OPENSSL}
+  end;
   // validate Cert() High-Level Algorithms Factory
   alg := TCryptCertAlgo.Instances;
   for a := 0 to high(alg) do
   begin
     crt := alg[a] as TCryptCertAlgo;
-    Run(CatalogRunCert, crt, crt.AlgoName, {threaded=} crt.AsymAlgo in CAA_RSA);
+    Run(CatalogRunCert, crt, crt.AlgoName,
+      {threaded=} not crt.NoAsymAlgo and (crt.AsymAlgo in CAA_RSA));
   end;
   // validate Store() High-Level Algorithms Factory
   alg := TCryptStoreAlgo.Instances;
@@ -8069,10 +8724,12 @@ begin
   // validate XName 500 normalization and escaping
   Check(TextToXa('') = xaNone);
   for a1 := succ(low(a1)) to high(a1) do
-    Check(TextToXa(XA_TEXT[a1]) = a1);
+    Check(TextToXa(XA_TEXT[TXAttrOs(a1)]) = a1);
   Check(TextToXa('der') = xaNone);
   for a1 := succ(low(a1)) to high(a1) do
-    Check((TextToXa(LowerCase(XA_TEXT[a1]))) = a1);
+    Check((TextToXa(LowerCase(XA_TEXT[TXAttrOs(a1)]))) = a1);
+  CheckEqual(ord(low(TXAttrOs)), ord(low(TXAttr)), 'low(TXAttr)');
+  CheckEqual(ord(high(TXAttrOs)), ord(high(TXAttr)), 'high(TXAttr)');
   CheckXNorm('', '');
   CheckXNorm(' ', '');
   CheckXNorm('   ', '');

@@ -4005,12 +4005,12 @@ begin // caller ensured P <> nil
        not (Chunked and
          ((hh = hhContentLength) or
           ((hh = hhUnknown) and
-           (IdemPCharSep(P, 'CONTENT-LENGTH:|CONNECTION:') >= 0)))) and
+           (IdemPCharSep(P, 'CONTENT-LENGTH:|CONNECTION:|') >= 0)))) and
        not (Chunked and
          not (hroProxyContent in Options) and
          ((hh = hhAcceptRangeBytes) or
           ((hh = hhUnknown) and
-           (IdemPCharSep(P, 'CONTENT-RANGE:|ACCEPT-RANGES:') >= 0)))) then
+           (IdemPCharSep(P, 'CONTENT-RANGE:|ACCEPT-RANGES:|') >= 0)))) then
     begin
       Head.Append(P, len);
       Head.AppendCRLF; // normalize CR/LF endings
@@ -6320,8 +6320,8 @@ begin
           wr.AddQ(Context.Connection); // Connection ID (or Serial)
         hlvConnection_Flags:
           PRttiInfo(TypeInfo(THttpServerRequestFlag))^.
-            EnumBaseType^.GetSetNameJsonArray(
-              wr, byte(Context.Flags), ',', #0, {fullasstar=}false, {trim=}true);
+            EnumBaseType^.GetSetNameJsonArray(wr, byte(Context.Flags), ',',
+              {quote=}#0, {fullasstar=}false, {trim=}true);
         hlvConnection_Upgrade:
           if hsrConnectionUpgrade in Context.Flags then
             wr.AddShorter('upgrade');

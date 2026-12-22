@@ -976,6 +976,22 @@ type
     function Pbkdf2ModularCrypt(aAlgo: TModularCryptFormat; const aPassword: RawUtf8;
       aRounds: cardinal = 0; aSaltSize: cardinal = 16;
       const aSalt: RawUtf8 = ''; aHashPos: PInteger = nil): RawUtf8;
+    /// RFC 5869 HKDF-Extract: derive a pseudorandom key from input key material
+    // - only HMAC-based SHA-1 and SHA-2 algorithms are supported
+    // - an empty aSalt is equivalent to HashLen zero bytes
+    // - returns binary HashLen bytes, or '' for an unsupported algorithm
+    function HkdfExtract(aAlgo: TSignAlgo;
+      const aSecret, aSalt: RawByteString): RawByteString;
+    /// RFC 5869 HKDF-Expand: derive key material from a pseudorandom key
+    // - aPrk should contain at least HashLen bytes, as from HkdfExtract()
+    // - returns aDestLen binary bytes, or '' on invalid input/algorithm
+    // - aDestLen should be in 0..255*HashLen (0 returns an empty string)
+    function HkdfExpand(aAlgo: TSignAlgo; const aPrk, aInfo: RawByteString;
+      aDestLen: integer): RawByteString;
+    /// RFC 5869 HKDF-Extract followed by HKDF-Expand
+    // - caller should FillZero() the returned sensitive key once used
+    function Hkdf(aAlgo: TSignAlgo; const aSecret, aSalt, aInfo: RawByteString;
+      aDestLen: integer): RawByteString;
     /// compute NIST SP800-108 KDF in counter mode (section 5.1)
     // - as used e.g. by RFC 8009 for Kerberos AES-CTS HMAC-SHA2 modes
     function KdfSP800(aAlgo: TSignAlgo; aDestLen: cardinal;
@@ -1147,6 +1163,23 @@ function HashFileSha512(const FileName: TFileName): RawUtf8;
 /// compute the SHA-512/256 checksum of a given file
 // - this function maps the THashFile signature as defined in mormot.core.buffers
 function HashFileSha512_256(const FileName: TFileName): RawUtf8;
+
+/// RFC 5869 HMAC-based key derivation (Extract then Expand)
+// - wraps TSynSigner.Hkdf() for HMAC-SHA-1 and HMAC-SHA-2
+// - returns binary destlen bytes, or '' on invalid input/algorithm
+function Hkdf(algo: TSignAlgo; const secret, salt, info: RawByteString;
+  destlen: integer): RawByteString;
+
+/// RFC 3394 AES Key Wrap with the default initial value
+// - kek should be 16, 24 or 32 bytes; key should be at least 16 bytes
+// and a multiple of 8 bytes (no padding as in RFC 5649)
+// - returns length(key)+8 binary bytes, or '' on invalid input
+function AesKeyWrap(const kek, key: RawByteString): RawByteString;
+
+/// RFC 3394 AES Key Unwrap with integrity checking of the default initial value
+// - returns the unwrapped binary key, or '' on invalid input or integrity failure
+// - caller should FillZero() the returned sensitive key once used
+function AesKeyUnwrap(const kek, wrapped: RawByteString): RawByteString;
 
 /// compute the SHA-3-256 checksum of a given file
 // - this function maps the THashFile signature as defined in mormot.core.buffers
@@ -2238,6 +2271,9 @@ const
   ASN1_OID_AIA_OCSP    = '1.3.6.1.5.5.7.48.1';
   ASN1_OID_AIA_ISSUERS = '1.3.6.1.5.5.7.48.2';
 
+  OID_SEQUENCE_EMPTY         = #$30#$00;
+  OID_KU_KEYENCIPHERMENT     = #$03#$02#$05#$20;
+  OID_KU_KEYENCIPHERMENT_OLD = #$03#$02#$00#$20;
 
 /// convert a binary DER content into a single-instance PEM text
 function DerToPem(der: pointer; len: PtrInt; kind: TPemKind): TCertPem; overload;
@@ -3296,7 +3332,11 @@ begin
   end;
   FillCharFast(k0, fBlockSize, 0);
   if aSecretLen > fBlockSize then
-    fHasher.Full(a, aSecret, aSecretLen, PHash512Rec(@k0)^)
+  begin
+    fHasher.Full(a, aSecret, aSecretLen, PHash512Rec(@k0)^);
+    if aAlgo = saSha224 then
+      k0[7] := 0; // TSha256.Final() writes 32 bytes but SHA-224 uses 28
+  end
   else
     MoveFast(aSecret^, k0, aSecretLen);
   Xor32By128(@fStep7data, @k0, fBlockMax, $5c5c5c5c);
@@ -3559,6 +3599,87 @@ begin
   FillZero(b64);
 end;
 
+function TSynSigner.HkdfExtract(aAlgo: TSignAlgo;
+  const aSecret, aSalt: RawByteString): RawByteString;
+var
+  dig: THash512Rec;
+  p: PByte;
+begin
+  FastAssignNew(result);
+  if BLOCK_SIZE[aAlgo] <> 0 then // SHA-3 direct modes are not standard
+  try
+    Init(aAlgo, pointer(aSalt), length(aSalt)); // HMAC pads an empty key with zeros
+    Update(aSecret);
+    Final(@dig);
+    p := FastNewRawByteString(result, fSignatureSize);
+    MoveFast(dig, p^, fSignatureSize);
+  finally
+    FillZero(dig.b);
+    Done;
+  end;
+end;
+
+function TSynSigner.HkdfExpand(aAlgo: TSignAlgo;
+  const aPrk, aInfo: RawByteString; aDestLen: integer): RawByteString;
+var
+  dig: THash512Rec;
+  diglen, n, remaining: integer;
+  counter: byte;
+  p: PByte;
+begin
+  FastAssignNew(result);
+  diglen := SIGN_SIZE[aAlgo];
+  if (BLOCK_SIZE[aAlgo] = 0) or
+     (length(aPrk) < diglen) or
+     (aDestLen <= 0) or
+     (aDestLen > 255 * diglen) then
+    exit;
+  p := FastNewRawByteString(result, aDestLen);
+  remaining := aDestLen;
+  counter := 1;
+  try
+    repeat
+      Init(aAlgo, pointer(aPrk), length(aPrk));
+      // T(i) = HMAC(PRK, T(i-1) | info | i), with T(0) empty
+      if counter <> 1 then
+        Update(@dig, diglen);
+      Update(aInfo);
+      Update(@counter, 1);
+      Final(@dig);
+      n := diglen;
+      if n > remaining then
+        n := remaining;
+      MoveFast(dig, p^, n);
+      inc(p, n);
+      dec(remaining, n);
+      if remaining = 0 then
+        break;
+      inc(counter);
+    until false;
+  finally
+    FillZero(dig.b);
+    Done;
+  end;
+end;
+
+function TSynSigner.Hkdf(aAlgo: TSignAlgo;
+  const aSecret, aSalt, aInfo: RawByteString; aDestLen: integer): RawByteString;
+var
+  prk: RawByteString;
+begin
+  FastAssignNew(result);
+  if (BLOCK_SIZE[aAlgo] = 0) or
+     (aDestLen <= 0) or
+     (aDestLen > 255 * SIGN_SIZE[aAlgo]) then
+    exit;
+  prk := HkdfExtract(aAlgo, aSecret, aSalt);
+  try
+    result := HkdfExpand(aAlgo, prk, aInfo, aDestLen);
+  finally
+    FillZero(prk);
+  end;
+end;
+
 function TSynSigner.KdfSP800(aAlgo: TSignAlgo; aDestLen: cardinal;
   const aKey, aLabel, aContext: RawByteString): RawByteString;
 var
@@ -3783,6 +3904,111 @@ begin
   if Digest.Algo <= high(THashAlgo) then // avoid buffer overflow
     FillZero(Digest.Bin, HASH_SIZE[Digest.Algo]);
   Digest.Algo := low(Digest.Algo);
+end;
+
+
+function Hkdf(algo: TSignAlgo; const secret, salt, info: RawByteString;
+  destlen: integer): RawByteString;
+var
+  signer: TSynSigner;
+begin
+  result := signer.Hkdf(algo, secret, salt, info, destlen);
+end;
+
+const
+  AES_KEYWRAP_IV = QWord($a6a6a6a6a6a6a6a6);
+
+function AesKeyWrap(const kek, key: RawByteString): RawByteString;
+var
+  b: THash128Rec;
+  i, j, n, len, bits: integer;
+  p: PInt64;
+  aes: TAes;
+begin
+  FastAssignNew(result);
+  bits := length(kek) shl 3;
+  if not ValidAesKeyBits(bits) then
+    exit;
+  len := length(key);
+  if (len < 16) or
+     (len and 7 <> 0) then
+    exit;
+  aes.InitOnStack;
+  try
+    if not aes.EncryptInit(pointer(kek)^, bits) then
+      exit;
+    p := FastNewRawByteString(result, len + 8);
+    inc(p);
+    MoveFast(pointer(key)^, p^, len);
+    n := len shr 3;
+    b.L := AES_KEYWRAP_IV;
+    for j := 0 to 5 do
+    begin
+      p := pointer(result);
+      inc(p);
+      for i := 1 to n do
+      begin
+        b.H := p^;
+        aes.Encrypt(b.b);
+        b.L := b.L xor bswap64(QWord(n) * QWord(j) + QWord(i));
+        p^ := b.H;
+        inc(p);
+      end;
+    end;
+    PInt64(result)^ := b.L;
+  finally
+    FillZero(b.b);
+    aes.Done;
+  end;
+end;
+
+function AesKeyUnwrap(const kek, wrapped: RawByteString): RawByteString;
+var
+  aes: TAes;
+  b: THash128Rec;
+  i, j, n, len, bits: integer;
+  p: PInt64;
+  ok: boolean;
+begin
+  FastAssignNew(result);
+  bits := length(kek) shl 3;
+  if not ValidAesKeyBits(bits) then
+    exit;
+  len := length(wrapped);
+  if (len < 24) or
+     (len and 7 <> 0) then
+    exit;
+  dec(len, 8);
+  aes.InitOnStack;
+  ok := false;
+  try
+    if not aes.DecryptInit(pointer(kek)^, bits) then
+      exit;
+    p := pointer(wrapped);
+    b.L := p^;
+    inc(p);
+    MoveFast(p^, PByte(FastNewRawByteString(result, len))^, len);
+    n := len shr 3;
+    for j := 5 downto 0 do
+    begin
+      p := pointer(result);
+      inc(PByte(p), len);
+      for i := n downto 1 do
+      begin
+        dec(p);
+        b.H := p^;
+        b.L := b.L xor bswap64(QWord(n) * QWord(j) + QWord(i));
+        aes.Decrypt(b.b);
+        p^ := b.H;
+      end;
+    end;
+    ok := b.L = AES_KEYWRAP_IV; // check all 64 bits before releasing the key
+  finally
+    if not ok then
+      FillZero(result); // also resets result to ''
+    FillZero(b.b);
+    aes.Done;
+  end;
 end;
 
 
@@ -5619,11 +5845,10 @@ begin
   HttpAuthRegistry[n].SettingsClass := self;
 end;
 
-// Also accept compact wire algorithm spelling, e.g. SHA256.
 function HttpAuthPropertyKey(const Name: RawUtf8): RawUtf8;
 var
   i, n: PtrInt;
-begin
+begin // also accept compact wire algorithm spelling, e.g. SHA256
   SetLength(result, length(Name));
   n := 0;
   for i := 1 to length(Name) do

@@ -282,6 +282,69 @@ type
     procedure Welcome(const name: RawUtf8);
   end;
 
+  /// a 40 bytes record, i.e. passed by reference as a pointer on all ABIs
+  TStackRecord = record
+    A, B, C, D, E: Int64;
+  end;
+
+  /// a 24 bytes Homogeneous Floating-point Aggregate (HFA) record
+  TCoords3 = record
+    X, Y, Z: double;
+  end;
+
+  /// a test interface with parameters on the stack, used by
+  // TTestServiceOrientedArchitecture.StackParameters
+  // - all methods return their parameters as JSON array without brackets
+  // - a separated interface to keep ICalculator contract hash untouched
+  IStackParams = interface(IInvokable)
+    ['{3B0C7E52-25D6-4E8B-9C41-7A2F0E9D61B4}']
+    function Ints9(i1, i2, i3, i4, i5, i6, i7, i8, i9: integer): RawUtf8;
+    function IntsBools(i1, i2, i3, i4, i5, i6, i7: integer;
+      b1, b2: boolean; i8: integer): RawUtf8;
+    {$ifndef HASNOSTATICRTTI} // Delphi 7/2007 have no TStackRecord type info
+    function Rec6(i1, i2, i3, i4, i5, i6: integer;
+      const r: TStackRecord): RawUtf8;
+    function Rec7(i1, i2, i3, i4, i5, i6, i7: integer;
+      const r: TStackRecord): RawUtf8;
+    function Rec8(i1, i2, i3, i4, i5, i6, i7, i8: integer;
+      const r: TStackRecord): RawUtf8;
+    {$endif HASNOSTATICRTTI}
+  end;
+
+  {$ifdef OSDARWINARM}
+  /// a TGuid is passed by value on the stack on aarch64: not supported yet
+  IStackGuid = interface(IInvokable)
+    ['{8E5D2B61-0C47-4F3A-A1D9-52B6E7C3F048}']
+    function Guid(i1, i2, i3, i4, i5, i6, i7, i8: integer;
+      const g: TGuid): RawUtf8;
+  end;
+  {$endif OSDARWINARM}
+
+  {$ifndef HASNOSTATICRTTI}
+  /// a HFA record after all integer registers: on the stack as a pointer,
+  // but passed by value on aarch64-darwin so not supported there yet
+  IStackHfa = interface(IInvokable)
+    ['{C4A71F09-6B3E-4D25-8E90-1F5D2A7B3C66}']
+    function Hfa(i1, i2, i3, i4, i5, i6, i7, i8: integer;
+      const p: TCoords3): RawUtf8;
+  end;
+  {$endif HASNOSTATICRTTI}
+
+  TServiceStackParams = class(TInterfacedObject, IStackParams)
+  public
+    function Ints9(i1, i2, i3, i4, i5, i6, i7, i8, i9: integer): RawUtf8;
+    function IntsBools(i1, i2, i3, i4, i5, i6, i7: integer;
+      b1, b2: boolean; i8: integer): RawUtf8;
+    {$ifndef HASNOSTATICRTTI}
+    function Rec6(i1, i2, i3, i4, i5, i6: integer;
+      const r: TStackRecord): RawUtf8;
+    function Rec7(i1, i2, i3, i4, i5, i6, i7: integer;
+      const r: TStackRecord): RawUtf8;
+    function Rec8(i1, i2, i3, i4, i5, i6, i7, i8: integer;
+      const r: TStackRecord): RawUtf8;
+    {$endif HASNOSTATICRTTI}
+  end;
+
   /// a test case which will test the interface-based SOA implementation of
   // the mORMot framework
   TTestServiceOrientedArchitecture = class(TSynTestCase)
@@ -302,6 +365,10 @@ type
     procedure MustacheViewsTranslate(var English: string);
     procedure RestErrorMethod(Ctxt: TRestServerUriContext);
     function RestErrorOverride(Ctxt: TRestServerUriContext; E: Exception): boolean;
+    procedure StackParamsJson(Ctxt: TOnInterfaceStubExecuteParamsJson);
+    procedure StackParamsCheck(const I: IStackParams; const Context: RawUtf8);
+    procedure FactoryGet(const Params: array of const);
+    procedure InstanceGarbageCollection;
   public
     { all threaded callbacks for validating all client side modes }
     /// test the client-side in RESTful mode with values transmitted as Json objects
@@ -331,6 +398,8 @@ type
     procedure WeakInterfaces;
     /// test direct call to the class instance
     procedure DirectCall;
+    /// test parameters on the stack, e.g. aarch64-darwin packed arguments
+    procedure StackParameters;
     /// test the server-side implementation
     procedure ServerSide;
     /// test the security features
@@ -555,6 +624,47 @@ function TServiceCalculator.RecordCall(const Uuid: TGuid; const Pos: TCoords): R
 begin
   result := FormatUtf8('["%",%,%]', [GuidToShort(Uuid), Pos.X, Pos.Y]);
 end;
+
+{ TServiceStackParams }
+
+function TServiceStackParams.Ints9(i1, i2, i3, i4, i5, i6, i7, i8, i9: integer): RawUtf8;
+begin
+  result := JsonEncodeArray([i1, i2, i3, i4, i5, i6, i7, i8, i9], true);
+end;
+
+function TServiceStackParams.IntsBools(i1, i2, i3, i4, i5, i6, i7: integer;
+  b1, b2: boolean; i8: integer): RawUtf8;
+begin
+  result := JsonEncodeArray([i1, i2, i3, i4, i5, i6, i7, b1, b2, i8], true);
+end;
+
+{$ifndef HASNOSTATICRTTI}
+
+function StackRecArgs(const Ints: array of const; const r: TStackRecord): RawUtf8;
+begin
+  result := JsonEncodeArray(Ints, true) + ',' +
+            RecordSaveJson(r, TypeInfo(TStackRecord));
+end;
+
+function TServiceStackParams.Rec6(i1, i2, i3, i4, i5, i6: integer;
+  const r: TStackRecord): RawUtf8;
+begin
+  result := StackRecArgs([i1, i2, i3, i4, i5, i6], r);
+end;
+
+function TServiceStackParams.Rec7(i1, i2, i3, i4, i5, i6, i7: integer;
+  const r: TStackRecord): RawUtf8;
+begin
+  result := StackRecArgs([i1, i2, i3, i4, i5, i6, i7], r);
+end;
+
+function TServiceStackParams.Rec8(i1, i2, i3, i4, i5, i6, i7, i8: integer;
+  const r: TStackRecord): RawUtf8;
+begin
+  result := StackRecArgs([i1, i2, i3, i4, i5, i6, i7, i8], r);
+end;
+
+{$endif HASNOSTATICRTTI}
 
 function TServiceCalculator.RepeatJsonArray(
   const item: RawUtf8; count: integer): RawJson;
@@ -1077,6 +1187,14 @@ begin
     end;
   end;
   {$endif HASNOSTATICRTTI}
+  with TInterfaceFactory.Get(TypeInfo(IComplexCalculator)) do
+  begin // ICalculator methods, then IComplexCalculator methods
+    CheckEqual(Methods[0].Uri, 'Add');
+    Check(imfIsInherited in Methods[0].Flags, 'inherited');
+    i := FindMethodIndex('Substract');
+    Check((i > 0) and
+          not (imfIsInherited in Methods[i].Flags), 'own');
+  end;
   Check(TServiceCalculator(nil).Test(1, 2) = '3');
   Check(TServiceCalculator(nil).ToTextFunc(777) = '777');
   for i := 0 to high(ExpectedURI) do // SpecialCall interface not checked
@@ -1090,6 +1208,7 @@ begin
       Check(Args[0].ValueDirection = imdConst);
       Check(Args[0].ValueType = imvSelf);
       Check(Args[0].ArgTypeName^ = 'ICalculator');
+      Check(not (imfIsInherited in Flags), 'own');
       Check(Args[1].ValueType = ExpectedType[i]);
       if i < 3 then
       begin
@@ -1745,11 +1864,185 @@ begin
   Test(Inst);
 end;
 
+procedure TTestServiceOrientedArchitecture.StackParamsJson(
+  Ctxt: TOnInterfaceStubExecuteParamsJson);
+var
+  impl: IStackParams;
+  exec: TInterfaceMethodExecute;
+  W: TJsonWriter;
+  json: RawUtf8;
+begin
+  // server side: execute the JSON parameters on the actual implementation
+  impl := TServiceStackParams.Create;
+  json := '[' + Ctxt.Params + ']'; // ExecuteJson() parses in-place
+  W := TJsonWriter.CreateOwnedStream;
+  exec := TInterfaceMethodExecute.Create(
+    TInterfaceFactory.Get(TypeInfo(IStackParams)), Ctxt.Method, []);
+  try
+    W.Add('['); // ExecuteJson() writes only the values
+    if Check(exec.ExecuteJson([pointer(impl)], pointer(json), W), 'execute') then
+    begin
+      W.Add(']');
+      Ctxt.Returns(W.Text); // e.g. '["1,2,3"]'
+    end;
+  finally
+    exec.Free;
+    W.Free;
+  end;
+end;
+
+procedure TTestServiceOrientedArchitecture.StackParamsCheck(
+  const I: IStackParams; const Context: RawUtf8);
+{$ifndef HASNOSTATICRTTI}
+var
+  r: TStackRecord;
+  rjson: RawUtf8;
+{$endif HASNOSTATICRTTI}
+begin
+  CheckEqual(I.Ints9(1, 2, 3, 4, 5, 6, 7, 8, 9),
+    '1,2,3,4,5,6,7,8,9', Context);
+  CheckEqual(I.IntsBools(1, 2, 3, 4, 5, 6, 7, true, false, 8),
+    '1,2,3,4,5,6,7,true,false,8', Context);
+  CheckEqual(I.IntsBools(-1, -2, -3, -4, -5, -6, -7, false, true, -8),
+    '-1,-2,-3,-4,-5,-6,-7,false,true,-8', Context);
+  {$ifndef HASNOSTATICRTTI}
+  r.A := 10;
+  r.B := -20;
+  r.C := 30;
+  r.D := $123456789;
+  r.E := -50;
+  rjson := RecordSaveJson(r, TypeInfo(TStackRecord));
+  CheckEqual(I.Rec6(1, 2, 3, 4, 5, 6, r), '1,2,3,4,5,6,' + rjson, Context);
+  CheckEqual(I.Rec7(1, 2, 3, 4, 5, 6, 7, r), '1,2,3,4,5,6,7,' + rjson, Context);
+  CheckEqual(I.Rec8(1, 2, 3, 4, 5, 6, 7, 8, r), '1,2,3,4,5,6,7,8,' + rjson, Context);
+  {$endif HASNOSTATICRTTI}
+end;
+
+procedure TTestServiceOrientedArchitecture.FactoryGet(const Params: array of const);
+begin
+  TInterfaceFactory.Get(Params[0].VPointer);
+end;
+
+procedure TTestServiceOrientedArchitecture.StackParameters;
+var
+  I: IStackParams;
+  m: integer;
+begin
+  {$ifndef HASNOSTATICRTTI}
+  Rtti.RegisterFromText(TypeInfo(TStackRecord), 'a,b,c,d,e:Int64');
+  Rtti.RegisterFromText(TypeInfo(TCoords3), 'x,y,z:double');
+  {$endif HASNOSTATICRTTI}
+  // direct call to the implementation class
+  I := TServiceStackParams.Create;
+  StackParamsCheck(I, 'direct');
+  I := nil;
+  // client side (TInterfacedObjectFake) -> JSON -> server side (RawExecute)
+  with TInterfaceStub.Create(TypeInfo(IStackParams), I) do
+    for m := 0 to InterfaceFactory.MethodsCount - 1 do
+      Executes(InterfaceFactory.Methods[m].Uri, StackParamsJson);
+  StackParamsCheck(I, 'stub');
+  I := nil;
+  {$ifdef OSDARWINARM}
+  // small records and HFA are passed by value on the stack: not supported yet
+  CheckRaised(FactoryGet, [TypeInfo(IStackGuid)], EInterfaceFactory, 'guid');
+  CheckRaised(FactoryGet, [TypeInfo(IStackHfa)], EInterfaceFactory, 'hfa');
+  {$else}
+  {$ifndef HASNOSTATICRTTI}
+  // a HFA with no integer register left should go on the stack as a pointer
+  // - SizeInFPR = 2..4 used to overflow ParamRegs[] on SysV x64 and aarch64
+  with TInterfaceFactory.Get(TypeInfo(IStackHfa)).Methods[0] do
+    if CheckEqual(length(Args), 11, 'hfa args') then
+      with Args[9] do
+      begin
+        CheckEqualShort(ParamName^, 'p');
+        Check(vIsHFA in ValueKindAsm, 'hfa');
+        Check(vIsOnStack in ValueKindAsm, 'hfa stack');
+        CheckEqual(RegisterIdent, 0, 'hfa reg');
+        CheckEqual(FPRegisterIdent, 0, 'hfa fpreg');
+        Check(RawExecute = reRefStack, 'hfa ref');
+      end;
+  {$endif HASNOSTATICRTTI}
+  {$endif OSDARWINARM}
+end;
+
+type
+  TServiceFactoryServerAccess = class(TServiceFactoryServer);
+
+  TTestGcInstance = class(TInterfacedObject)
+    ID: integer;
+    Released: PIntegerDynArray;
+    destructor Destroy; override;
+  end;
+
+destructor TTestGcInstance.Destroy;
+begin
+  AddInteger(Released^, ID);
+  inherited Destroy;
+end;
+
+procedure TTestServiceOrientedArchitecture.InstanceGarbageCollection;
+var
+  f: TServiceFactoryServerAccess;
+  inst: TServiceFactoryServerInstance;
+  obj: TTestGcInstance;
+  hold: IInterface;
+  released: TIntegerDynArray;
+  i: integer;
+begin
+  f := TServiceFactoryServerAccess.Create(fMain.Server, TypeInfo(IComplexNumber),
+    sicClientDriven, TServiceComplexNumber, '', 60, nil);
+  try
+    FillCharFast(inst, SizeOf(inst), 0);
+    for i := 0 to 5 do
+    begin
+      obj := TTestGcInstance.Create;
+      obj.ID := i;
+      obj.Released := @released;
+      IInterface(obj)._AddRef; // one reference owned by the factory
+      if i = 2 then
+        hold := obj; // cannot be released by normal GC yet
+      inst.Instance := obj;
+      inst.InstanceID := i + 1;
+      inst.Session := 1 + (i and 1);
+      f.fInstances.DynArray.Add(inst);
+    end;
+    f.fInstances.DynArray.Sorted := true;
+    CheckEqual(f.DoInstanceGCSession(3), 0);
+    CheckEqual(f.DoInstanceGCSession(1), 3);
+    CheckEqual(f.InstanceCount, 3);
+    Check(f.fInstances.DynArray.Sorted);
+    for i := 0 to 2 do
+      CheckEqual(f.fInstance[i].InstanceID, (i + 1) * 2);
+    CheckEqual(f.InstanceGCCount, 3);
+    CheckEqual(length(released), 0); // merely queued, not released
+    CheckEqual(f.DoInstanceGC(1), 2);
+    CheckEqual(f.InstanceGCCount, 1);
+    CheckEqual(IntegerDynArrayToCsv(released), '0,4'); // original release order
+    hold := nil; // now RefCount=1, but same tick is throttled
+    CheckEqual(f.DoInstanceGC(1), 0);
+    CheckEqual(f.DoInstanceGC(2), 1);
+    CheckEqual(IntegerDynArrayToCsv(released), '0,4,2');
+    hold := f.fInstance[0].Instance; // Final releases even with RefCount > 1
+    CheckEqual(f.DoInstanceGCSession(2), 3);
+    CheckEqual(f.InstanceCount, 0);
+    CheckEqual(f.DoInstanceGC(0, true), 3);
+    CheckEqual(f.InstanceGCCount, 0);
+    CheckEqual(IntegerDynArrayToCsv(released), '0,4,2,3,5');
+    hold := nil;
+    CheckEqual(IntegerDynArrayToCsv(released), '0,4,2,3,5,1');
+  finally
+    hold := nil;
+    f.Free;
+  end;
+end;
+
 procedure TTestServiceOrientedArchitecture.ServerSide;
 var
   Inst: TTestServiceInstances;
 begin
   fMain := NewClient(csServer);
+  if fMain <> nil then
+    InstanceGarbageCollection;
   FillCharFast(Inst, SizeOf(Inst), 0); // all Expected..ID=0
   Inst.ClientSide := csServer;
   if CheckFailed(fMain <> nil) or

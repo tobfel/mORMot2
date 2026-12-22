@@ -2602,6 +2602,9 @@ procedure THttpMultiPartStream.AddFileContent(const name, filename: RawUtf8;
   const encoding: RawUtf8);
 begin
   Add(name, content, contenttype, filename, encoding);
+  if (content = '') and
+     (filename <> '') then
+    Append(#13#10); // AddFile would append this CRLF after the file stream
 end;
 
 procedure THttpMultiPartStream.AddFile(const name: RawUtf8;
@@ -7931,7 +7934,10 @@ begin
   inherited Create;
   if not fServerUri.From(aServerAddress) then
     EJsonClient.RaiseUtf8('Unexpected %.Create(%)', [self, aServerAddress]);
-  fBaseUri := IncludeTrailingUriDelimiter(aBaseUri);
+  fBaseUri := aBaseUri;
+  if aBaseUri = '' then
+    fBaseUri := fServerUri.Root;
+  fBaseUri := IncludeTrailingUriDelimiter(fBaseUri);
   fKeepAlive := aKeepAlive;
   fHttp := TSimpleHttpClient.Create(aOnlyUseSocket);
   fDefaultHeaders := ('Accept: ' + JSON_CONTENT_TYPE);

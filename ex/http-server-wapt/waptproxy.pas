@@ -54,7 +54,6 @@ type
   protected
     fServeFile: boolean;
     fForwardSslAuth, fWebSocket, fAllowRange: boolean;
-    function AuthorizeRequest(Ctxt: THttpServerRequestAbstract): cardinal;
     procedure ForwardIdentity(Ctxt: THttpServerRequest; var Headers: RawUtf8);
     function SpecialRequest(Ctxt: THttpServerRequestAbstract;
       const {%H-}Uri: TUriMatchName; Met: TUriRouterMethod; {%H-}Route: THttpProxyUrl): cardinal;
@@ -131,47 +130,26 @@ procedure TWaptRouteSettings.ForwardIdentity(Ctxt: THttpServerRequest;
   var Headers: RawUtf8);
 var
   front: THttpAsyncServerConnection;
-  subject: RawUtf8;
-  cert: RawByteString;
+  cert: TNetTlsClientCertificate;
 begin
   // The native proxy already strips incoming identity assertions and
   // generates the standard forwarding headers for every reverse route.
   if not (hsrSecured in Ctxt.ConnectionFlags) then
     exit;
   front := THttpAsyncServerConnection(Ctxt.Connection);
-  cert := front.VerifiedClientCertificate(@subject);
-  if cert = '' then
-    AppendLine(Headers, ['X-Ssl-Authenticated: NONE'], #13#10)
-  else
+  if front.VerifiedClientCertificate(@cert) then
   begin
     // Never assert SUCCESS if the cached verified identity cannot be formatted.
-    if (subject = '') or
-       HasControlChars(pointer(subject), length(subject)) then
+    if (cert.Subject = '') or
+       HasControlChars(pointer(cert.Subject), length(cert.Subject)) then
       EHttpProxyServer.RaiseUtf8('Unable to format the verified client subject', []);
     // SHA-1 is the WAPT identifier. The TLS provider verifies the certificate.
-    AppendLine(Headers, ['X-Ssl-Authenticated: SUCCESS'#13#10 +
-      'X-Ssl-Client-Dn: ', subject, #13#10'X-Ssl-Client-Sha1: ', Sha1(cert)], #13#10);
-  end;
-end;
-
-function TWaptRouteSettings.AuthorizeRequest(
-  Ctxt: THttpServerRequestAbstract): cardinal;
-var
-  front: THttpAsyncServerConnection;
-  len: PtrInt;
-begin
-  result := HTTP_SUCCESS;
-  if not ReverseProxy then
-    exit;
-  front := (Ctxt as THttpServerRequest).Connection as THttpAsyncServerConnection;
-  if (hfConnectionUpgrade in front.Http.HeaderFlags) and
-     (not fWebSocket or
-      not PropNameEquals(front.Http.Upgrade, 'websocket')) then
-    result := HTTP_BADREQUEST
-  else if not fAllowRange and
-          (FindNameValuePointer(pointer(Ctxt.InHeaders), 'RANGE:', len) <> nil) and
-          (len <> 0) then
-    result := HTTP_NOTIMPLEMENTED;
+    AppendLine(Headers, ['X-Ssl-Authenticated: SUCCESS' +
+                   #13#10'X-Ssl-Client-Dn: ', cert.Subject,
+                   #13#10'X-Ssl-Client-Sha1: ', Sha1(cert.Der)]);
+  end
+  else
+    AppendLine(Headers, ['X-Ssl-Authenticated: NONE'])
 end;
 
 function TWaptRouteSettings.SpecialRequest(Ctxt: THttpServerRequestAbstract;
@@ -189,16 +167,16 @@ end;
 constructor TWaptRouteSettings.Create;
 begin
   inherited Create;
-  RequireClientCertificate := true; // public WAPT locations must opt out explicitly
-  ConnectionAffinity := true;
+  // public WAPT locations must opt out of client certificates explicitly
+  SetOptions([hpoRequireClientCertificate, hpoConnectionAffinity]);
 end;
 
 procedure TWaptRouteSettings.Configure;
 var
   uri: TUri;
 begin
-  if not ReverseProxy then
-    ConnectionAffinity := false;
+  if not (hpoReverseProxy in Options) then
+    UnsetOptions([hpoConnectionAffinity]);
   if (ReturnStatus <> 0) or (Redirect <> '') then
   begin
     if fServeFile then
@@ -209,7 +187,7 @@ begin
   begin
     if Source = '' then
       EHttpProxyServer.RaiseUtf8('Missing WAPT source for %', [Path]);
-    if ReverseProxy then
+    if hpoReverseProxy in Options then
     begin
       if fServeFile or
          not uri.From(Source) or
@@ -218,6 +196,11 @@ begin
          (uri.User <> '') or
          (uri.Password <> '') then
         EHttpProxyServer.RaiseUtf8('Invalid WAPT HTTP origin for %', [Path]);
+      // preserve the WAPT-specific defaults and allow explicit native opt-outs
+      if not fWebSocket then
+        SetOptions([hpoDisableWebSocket]);
+      if not fAllowRange then
+        SetOptions([hpoRejectRange]);
       RequestCallbacksHeadersOnly := true;
       if fForwardSslAuth then
         OnUpstreamRequest := ForwardIdentity;
@@ -225,7 +208,6 @@ begin
     else if fServeFile then
       OnRequest := SpecialRequest;
   end;
-  OnAuthorize := AuthorizeRequest;
 end;
 
 
@@ -240,7 +222,8 @@ end;
 function TWaptProxySettings.LoadUrlSettings(One: THttpProxyUrlSettings;
   const Json: RawUtf8): boolean;
 begin
-  result := inherited LoadUrlSettings(One, Json) and not One.Disabled;
+  result := inherited LoadUrlSettings(One, Json) and
+            not (hpoDisabled in One.Options);
   if result then
     (One as TWaptRouteSettings).Configure;
 end;

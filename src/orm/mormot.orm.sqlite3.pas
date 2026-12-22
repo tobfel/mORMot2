@@ -300,6 +300,7 @@ type
     function MainEngineUpdate(TableModelIndex: integer; ID: TID;
       const SentData: RawUtf8): boolean; override;
     function MainEngineDelete(TableModelIndex: integer; ID: TID): boolean; override;
+    function CanBulkBatchDelete(TableModelIndex: integer): boolean; override;
     function MainEngineDeleteWhere(TableModelIndex: integer;
       const SqlWhere: RawUtf8; const IDs: TIDDynArray): boolean; override;
     function MainEngineRetrieveBlob(TableModelIndex: integer; aID: TID;
@@ -1604,6 +1605,11 @@ begin
   end;
 end;
 
+function TRestOrmServerDB.CanBulkBatchDelete(TableModelIndex: integer): boolean;
+begin
+  result := true;
+end;
+
 function TRestOrmServerDB.MainEngineDelete(TableModelIndex: integer;
   ID: TID): boolean;
 begin
@@ -2033,17 +2039,18 @@ begin
         try
           GetAndPrepareStatement(sql, true);
           try
-            if fStatement^.Step <> SQLITE_ROW then
-              exit;
             size := 0;
-            for f := 0 to high(BlobFields) do
+            if fStatement^.Step = SQLITE_ROW then
             begin
-              SQlite3ValueToSqlVar(fStatement^.FieldValue(f), data);
-              BlobFields[f].SetFieldSqlVar(Value, data); // OK for all blobs
-              inc(size, SqlVarLength(data));
+              for f := 0 to high(BlobFields) do
+              begin
+                SQlite3ValueToSqlVar(fStatement^.FieldValue(f), data);
+                BlobFields[f].SetFieldSqlVar(Value, data); // OK for all blobs
+                inc(size, SqlVarLength(data));
+              end;
+              result := true;
             end;
             GetAndPrepareStatementRelease(nil, KB(size));
-            result := true;
           except
             on E: Exception do
               GetAndPrepareStatementRelease(E);

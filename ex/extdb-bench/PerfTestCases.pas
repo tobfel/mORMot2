@@ -42,6 +42,7 @@ uses
   mormot.core.base,
   mormot.core.data,
   mormot.core.text,
+  mormot.core.fmt,
   mormot.core.buffers,
   mormot.core.datetime,
   mormot.core.os,
@@ -141,6 +142,9 @@ type
     fReadAllDirectRate: integer;
     fReadAllDirectTime: RawUtf8;
     fReadAllVirtualTime: RawUtf8;
+    fDeleteOneRate: integer;
+    fDeleteBatchRate: integer;
+    fDeleteWhereRate: integer;
     {$ifdef UNIK}
     fReadOneByNameRate: integer;
     fReadOneByNameTime: RawUtf8;
@@ -186,6 +190,12 @@ type
       read fReadAllDirectTime;
     property ReadAllDirectRate: integer
       read fReadAllDirectRate;
+    property DeleteOneRate: integer
+      read fDeleteOneRate;
+    property DeleteBatchRate: integer
+      read fDeleteBatchRate;
+    property DeleteWhereRate: integer
+      read fDeleteWhereRate;
     property ClientCloseTime: RawUtf8
       read fClientCloseTime;
   end;
@@ -215,10 +225,27 @@ type
       read fCreatedAt write fCreatedAt;
   end;
 
+  TReadMostlyStat = record
+    Engine, Operation, Latency: RawUtf8;
+    Rows: integer;
+    Rate, Nanoseconds: Int64;
+  end;
+
+  TStorageStat = record
+    Engine, FileName: RawUtf8;
+    Rows: integer;
+    Legacy: boolean;
+    MainBytes, WalBytes, ShmBytes, ClosedBytes: Int64;
+  end;
+
   TTestDatabaseBenchmark = class(TSynTestsLogged)
   public
     Ini: RawUtf8;
     Stats: TSynObjectList;
+    ReadMostly: array of TReadMostlyStat;
+    Storage: array of TStorageStat;
+    procedure AddStorage(const Engine: RawUtf8; const FileName: TFileName;
+      Rows: integer; Legacy: boolean; MainBytes, WalBytes, ShmBytes: Int64);
     constructor Create(const Ident: string = ''); override;
     destructor Destroy; override;
     procedure SaveStats;
@@ -286,6 +313,18 @@ type
   published
     procedure InMemoryStatic;
     procedure InMemoryVirtual;
+  end;
+
+  // Standalone native ORM versus SQLite3 on read-mostly workloads.
+  TTestReadMostlyEngine = class(TSynTestCase)
+  protected
+    procedure RunWorkload(Count: integer; Native, Binary, Wal: boolean);
+    procedure RunSizes(Native, Binary, Wal: boolean);
+  published
+    procedure NativeJson;
+    procedure NativeBinary;
+    procedure SqliteMemory;
+    procedure SqliteWal;
   end;
 
   TTestDatabaseExternalAbstract = class(TTestDatabaseAbstract)
@@ -368,6 +407,15 @@ implementation
 
 const
   VOIDINDEX = 150; // to identify potential issues with "" values
+  READ_MOSTLY_SIZES: array[0..1] of integer = (1000, 10000);
+
+type
+  TDeleteMode = (dmOne, dmBatch, dmWhere);
+
+const
+  DELETE_COUNT = 100;
+  DELETE_NAMES: array[TDeleteMode] of RawUtf8 = (
+    'delete by ID', 'batch delete', 'delete WHERE');
 
 {$ifdef USEFIREBIRDEMB}
 
@@ -424,6 +472,59 @@ end;
 {$endif USEFIREBIRDEMB}
 
 
+procedure BenchmarkDelete(Test: TSynTestCase; const Orm: IRestOrm;
+  const IDs: TIDDynArray; RowCount: integer; Mode: TDeleteMode;
+  var Timer: TPrecisionTimer);
+var
+  first, last, i: integer;
+  batch: TRestBatch;
+  results: TIDDynArray;
+  remaining: TInt64DynArray;
+begin
+  // Delete adjacent blocks from right to left around the middle: each mode
+  // starts with the same number of rows after its block in a sorted storage.
+  first := RowCount div 2 + (1 - ord(Mode)) * DELETE_COUNT;
+  last := first + DELETE_COUNT - 1;
+  Timer.Start;
+  case Mode of
+    dmOne:
+      for i := first to last do
+        Test.Check(Orm.Delete(TOrmSample, IDs[i]), 'delete ID');
+    dmBatch:
+      begin
+        batch := TRestBatch.Create(Orm, TOrmSample, DELETE_COUNT);
+        try
+          for i := first to last do
+            Test.Check(batch.Delete(IDs[i]) >= 0);
+          Test.Check(Orm.BatchSend(batch, results) = HTTP_SUCCESS);
+        finally
+          batch.Free;
+        end;
+      end;
+    dmWhere:
+      Test.Check(Orm.Delete(TOrmSample, 'RowID>=? and RowID<=?',
+        [IDs[first], IDs[last]]), 'delete WHERE');
+  end;
+  Timer.Pause;
+  // Validate the batch responses and the stored data outside the timing.
+  if Mode = dmBatch then
+  begin
+    Test.CheckEqual(length(results), DELETE_COUNT);
+    for i := 0 to high(results) do
+      Test.CheckEqual(results[i], HTTP_SUCCESS);
+  end;
+  Test.CheckEqual(Orm.TableRowCount(TOrmSample),
+    RowCount - (ord(Mode) + 1) * DELETE_COUNT);
+  Orm.OneFieldValues(TOrmSample, 'RowID',
+    FormatUtf8('RowID>=% and RowID<=%', [IDs[first], IDs[last]]), remaining);
+  Test.CheckEqual(length(remaining), 0, 'deleted range');
+  Test.Check(not Orm.MemberExists(TOrmSample, IDs[first]));
+  Test.Check(not Orm.MemberExists(TOrmSample, IDs[last]));
+  Test.Check(Orm.MemberExists(TOrmSample, IDs[first - 1]));
+  Test.Check(Orm.MemberExists(TOrmSample, IDs[RowCount - 1]));
+end;
+
+
 { TTestDatabaseAbstract }
 
 procedure TTestDatabaseAbstract.Setup;
@@ -469,8 +570,9 @@ const
     ' batch trans');
 var
   trans, batch, UseDirect: boolean;
+  mode: TDeleteMode;
   time: RawUtf8;
-  rate: QWord;
+  rate, elapsed: QWord;
   i: PtrInt;
   {%H-}log: ISynLog;
 begin
@@ -482,6 +584,7 @@ begin
       log := TSynLog.Enter('% Insert%',
         [Owner.CurrentMethodInfo^.IdentTestName, _ID[Num[1]]], self);
       RunWrites(trans, batch);
+      RunTimer.Pause; // NotifyTestSpeed stops a copy, not the supplied timer
       NotifyTestSpeed('insert%',
         [_ID[Num[1]]], Stat.NumberOfElements, 0, @RunTimer);
       time := RunTimer.LastTime;
@@ -510,8 +613,17 @@ begin
             break; // still need Client for Read tests
           end;
       end;
-      inc(Num[1]);
       ClientFree;
+      // The third insertion run has all rows, before any deletion.
+      if (Num = '3') and
+         ((dbIsFile in Flags) or
+          ((dbInMemory in Flags) and not (dbInMemoryVirtual in Flags))) then
+      begin
+        Check(mormot.core.os.FileSize(DBFileName) > 0, 'persisted file');
+        Main.AddStorage(Stat.Engine, DBFileName, Stat.NumberOfElements,
+          {legacy=}true, 0, 0, 0);
+      end;
+      inc(Num[1]);
     end;
   // Read tests
   log := TSynLog.Enter('% Read One',
@@ -525,6 +637,7 @@ begin
     Orm.Retrieve(Res[i], Value);
     ValueCheck(i);
   end;
+  RunTimer.Pause;
   NotifyTestSpeed('read one', Stat.NumberOfElements, 0, @RunTimer);
   Stat.fReadOneByOneTime := RunTimer.LastTime;
   Stat.fReadOneByOneRate := RunTimer.PerSec(Stat.NumberOfElements);
@@ -541,6 +654,7 @@ begin
           (PInt64(@Value.Amount)^ = (i + 1) * 100) and
           (Value.LastChange >= ChangeStart));
   end;
+  RunTimer.Pause;
   NotifyTestSpeed('read unique', Stat.NumberOfElements, 0, @RunTimer);
   Stat.fReadOneByNameTime := RunTimer.LastTime;
   Stat.fReadOneByNameRate := RunTimer.PerSec(Stat.NumberOfElements);
@@ -564,6 +678,7 @@ begin
       ValueCheck(i);
       inc(i);
     end;
+    RunTimer.Pause;
     CheckEqual(i, Stat.NumberOfElements, 'FillOne');
     if UseDirect then
     begin
@@ -576,6 +691,24 @@ begin
       NotifyTestSpeed('read virtual', Stat.NumberOfElements, 0, @RunTimer);
       Stat.fReadAllVirtualTime := RunTimer.LastTime;
       Stat.fReadAllVirtualRate := RunTimer.PerSec(Stat.NumberOfElements);
+    end;
+  end;
+  // Reuse the last populated table, after all read measurements.
+  log := nil;
+  log := TSynLog.Enter('% Delete', [Owner.CurrentMethodInfo^.IdentTestName], self);
+  Value.FillClose;
+  for mode := low(TDeleteMode) to high(TDeleteMode) do
+  begin
+    BenchmarkDelete(self, Orm, Res, Stat.NumberOfElements, mode, RunTimer);
+    elapsed := NotifyTestSpeed('%', [DELETE_NAMES[mode]], DELETE_COUNT,
+      0, @RunTimer);
+    // BenchmarkDelete already paused the timer, before its validation queries.
+    CheckEqual(elapsed, RunTimer.TimeInMicroSec, 'delete timing');
+    rate := RunTimer.PerSec(DELETE_COUNT);
+    case mode of
+      dmOne:   Stat.fDeleteOneRate := rate;
+      dmBatch: Stat.fDeleteBatchRate := rate;
+      dmWhere: Stat.fDeleteWhereRate := rate;
     end;
   end;
 end;
@@ -770,6 +903,271 @@ procedure TTestInMemoryEngine.InMemoryVirtual;
 begin
   Flags := [dbInMemory, dbInMemoryVirtual];
   RunTests;
+end;
+
+
+{ TTestReadMostlyEngine }
+
+procedure TTestReadMostlyEngine.RunWorkload(Count: integer;
+  Native, Binary, Wal: boolean);
+const
+  QUERIES = 200;
+  UPDATES = 20;
+var
+  Server: TRestServer;
+  Model: TOrmModel;
+  V: TOrmSample;
+  Timer: TPrecisionTimer;
+  fn: TFileName;
+  i, k, q, n, expected: integer;
+  mode: TDeleteMode;
+  ids: TIDDynArray;
+  where, EngineName: RawUtf8;
+  mainbytes, walbytes, shmbytes: Int64;
+
+  function OpenServer: TRestServer;
+  begin
+    Model := TOrmModel.Create([TOrmSample]);
+    try
+      if Native then
+        result := TRestServerFullMemory.Create(Model, fn, Binary)
+      else
+        result := TRestServerDB.Create(Model, fn);
+      Model.Owner := result;
+    except
+      Model.Free;
+      raise;
+    end;
+    if Wal then
+    begin
+      TRestServerDB(result).DB.LockingMode := lmNormal;
+      TRestServerDB(result).DB.WALMode := true;
+      TRestServerDB(result).DB.Synchronous := smNormal;
+    end;
+  end;
+
+  procedure FlushSnapshot;
+  begin
+    (Server.OrmInstance as TRestOrmServerFullMemory).UpdateToFile;
+  end;
+
+  procedure Report(const Name: RawUtf8; Operations: integer);
+  var
+    elapsed: Int64;
+    main: TTestDatabaseBenchmark;
+    n: integer;
+  begin
+    Timer.Pause;
+    elapsed := NotifyTestSpeed('% (% rows)', [Name, Count], Operations, 0, @Timer);
+    CheckEqual(elapsed, Timer.TimeInMicroSec, 'read-mostly timing');
+    main := TTestDatabaseBenchmark(Owner);
+    n := length(main.ReadMostly);
+    SetLength(main.ReadMostly, n + 1);
+    main.ReadMostly[n].Engine := EngineName;
+    main.ReadMostly[n].Operation := Name;
+    main.ReadMostly[n].Rows := Count;
+    main.ReadMostly[n].Rate := Timer.PerSec(Operations);
+    main.ReadMostly[n].Nanoseconds := (elapsed * 1000) div Operations;
+    main.ReadMostly[n].Latency := Timer.ByCount(Operations);
+  end;
+
+begin
+  if Native then
+    if Binary then
+      EngineName := 'Native binary'
+    else
+      EngineName := 'Native JSON'
+  else if Wal then
+    EngineName := 'SQLite WAL'
+  else
+    EngineName := 'SQLite in memory';
+  EnsureDirectoryExists(Executable.ProgramFilePath + 'db', nil, {noexpand=}true);
+  if Native or Wal then
+  begin
+    fn := FormatString('%db%readmostly-%.%.db', [Executable.ProgramFilePath,
+      PathDelim, Owner.CurrentMethodInfo^.MethodName, Count]);
+    DeleteFile(fn);
+    DeleteFile(fn + '.tmp');
+    DeleteFile(fn + '-wal');
+    DeleteFile(fn + '-shm');
+  end
+  else
+    fn := SQLITE_MEMORY_DATABASE_NAME;
+  V := TOrmSample.Create;
+  Server := nil;
+  try
+    Server := OpenServer;
+    Server.Server.CreateMissingTables;
+    // Same deterministic dataset for every engine; setup is not timed.
+    for i := 1 to Count do
+    begin
+      V.FirstName := Int32ToUtf8(i);
+      V.LastName := V.FirstName;
+      V.Amount := i;
+      CheckEqual(Server.Orm.Add(V, true), i);
+    end;
+    if Native then
+    begin
+      Timer.Start;
+      FlushSnapshot;
+      Report('initial snapshot', 1);
+    end;
+    Server.Server.Cache.Flush;
+    if not Native then
+      TRestServerDB(Server).DB.CacheFlush;
+    Timer.Start;
+    for i := 1 to Count do
+    begin
+      Check(Server.Orm.Retrieve(i, V));
+      CheckEqual(V.IDValue, i);
+    end;
+    Report('retrieve ID', Count);
+    for q := 0 to 3 do
+    begin
+      Timer.Start;
+      for i := 0 to QUERIES - 1 do
+      begin
+        k := 1 + (i * 37) mod (Count - 20);
+        case q of
+          0: begin
+               where := FormatUtf8('ID=% and Amount=%', [k, k]);
+               expected := 1;
+             end;
+          1: begin
+               where := FormatUtf8('Amount>=% and Amount<%', [k, k + 5]);
+               expected := 5;
+             end;
+          2: begin
+               where := FormatUtf8('Amount=% or Amount=% and ID=%',
+                 [k, k + 1, k + 1]);
+               expected := 2;
+             end;
+        else
+          begin
+            where := FormatUtf8('ID>=% and ID<% order by ID desc limit 5 offset 2',
+              [k, k + 10]);
+            expected := 5;
+          end;
+        end;
+        Check(V.FillPrepare(Server.Orm, where));
+        n := 0;
+        while V.FillOne do
+        begin
+          if q = 3 then
+            CheckEqual(V.IDValue, k + 7 - n);
+          inc(n);
+        end;
+        CheckEqual(n, expected);
+        V.FillClose;
+      end;
+      case q of
+        0: Report('indexed AND', QUERIES);
+        1: Report('scan AND', QUERIES);
+        2: Report('scan OR', QUERIES);
+        3: Report('ID pagination', QUERIES);
+      end;
+    end;
+    {$ifdef UNIK}
+    Timer.Start;
+    for i := 1 to QUERIES do
+    begin
+      Check(V.FillPrepare(Server.Orm, 'LastName=? and Amount=?', [],
+        [Int32ToUtf8(i), i]));
+      Check(V.FillOne);
+      CheckEqual(V.IDValue, i);
+      Check(not V.FillOne);
+      V.FillClose;
+    end;
+    Report('unique AND', QUERIES);
+    {$endif UNIK}
+    // One small burst of changes; snapshots are timed separately from updates.
+    Timer.Start;
+    for i := 1 to UPDATES do
+    begin
+      Check(Server.Orm.Retrieve(i, V));
+      V.Amount := -i;
+      Check(Server.Orm.Update(V));
+    end;
+    Report('retrieve and update', UPDATES);
+    if Native then
+    begin
+      Timer.Start;
+      FlushSnapshot;
+      Report('modified snapshot', 1);
+      Timer.Start;
+      for i := 1 to QUERIES do
+        FlushSnapshot;
+      Report('unchanged flush', QUERIES);
+    end;
+    if Native or Wal then
+    begin
+      // Actual file sizes, outside timings and before any deletion.
+      mainbytes := mormot.core.os.FileSize(fn);
+      walbytes := mormot.core.os.FileSize(fn + '-wal');
+      shmbytes := mormot.core.os.FileSize(fn + '-shm');
+      FreeAndNil(Server); // SQLite may checkpoint and remove its sidecars
+      Check(mormot.core.os.FileSize(fn) > 0, 'persisted file');
+      TTestDatabaseBenchmark(Owner).AddStorage(EngineName, fn, Count,
+        {legacy=}false, mainbytes, walbytes, shmbytes);
+      if Native then
+        CheckEqual(mormot.core.os.FileSize(fn), mainbytes, 'unchanged snapshot');
+      Timer.Start;
+      Server := OpenServer;
+      Report('reopen', 1);
+      CheckEqual(Server.Orm.TableRowCount(TOrmSample), Count);
+      Check(Server.Orm.Retrieve(UPDATES, V));
+      Check(V.Amount = -UPDATES);
+      Check(Server.Orm.Retrieve(Count, V));
+      Check(V.Amount = Count);
+    end;
+    // Delete only after the read, update and persistence measurements.
+    SetLength(ids, Count);
+    for i := 0 to Count - 1 do
+      ids[i] := i + 1;
+    for mode := low(TDeleteMode) to high(TDeleteMode) do
+    begin
+      BenchmarkDelete(self, Server.Orm, ids, Count, mode, Timer);
+      Report(DELETE_NAMES[mode], DELETE_COUNT);
+    end;
+  finally
+    Server.Free;
+    V.Free;
+    if Native or Wal then
+    begin
+      DeleteFile(fn);
+      DeleteFile(fn + '.tmp');
+      DeleteFile(fn + '-wal');
+      DeleteFile(fn + '-shm');
+    end;
+  end;
+end;
+
+procedure TTestReadMostlyEngine.RunSizes(Native, Binary, Wal: boolean);
+var
+  i: integer;
+begin
+  for i := low(READ_MOSTLY_SIZES) to high(READ_MOSTLY_SIZES) do
+    RunWorkload(READ_MOSTLY_SIZES[i], Native, Binary, Wal);
+end;
+
+procedure TTestReadMostlyEngine.NativeJson;
+begin
+  RunSizes(true, false, false);
+end;
+
+procedure TTestReadMostlyEngine.NativeBinary;
+begin
+  RunSizes(true, true, false);
+end;
+
+procedure TTestReadMostlyEngine.SqliteMemory;
+begin
+  RunSizes(false, false, false);
+end;
+
+procedure TTestReadMostlyEngine.SqliteWal;
+begin
+  RunSizes(false, false, true);
 end;
 
 
@@ -976,252 +1374,437 @@ begin
   Stats.Free;
 end;
 
+procedure TTestDatabaseBenchmark.AddStorage(const Engine: RawUtf8;
+  const FileName: TFileName; Rows: integer; Legacy: boolean;
+  MainBytes, WalBytes, ShmBytes: Int64);
+var
+  n: integer;
+begin
+  n := length(Storage);
+  SetLength(Storage, n + 1);
+  Storage[n].Engine := Engine;
+  Storage[n].FileName := StringToUtf8(ExtractFileName(FileName));
+  Storage[n].Rows := Rows;
+  Storage[n].Legacy := Legacy;
+  Storage[n].MainBytes := MainBytes;
+  Storage[n].WalBytes := WalBytes;
+  Storage[n].ShmBytes := ShmBytes;
+  Storage[n].ClosedBytes := mormot.core.os.FileSize(FileName) +
+    mormot.core.os.FileSize(FileName + '-wal') +
+    mormot.core.os.FileSize(FileName + '-shm');
+end;
+
 procedure TTestDatabaseBenchmark.SaveStats;
 type
-  TStatArray = array[0..1000] of TStat;
+  TReportCell = record
+    Value: Int64;
+    Text, Detail: RawUtf8;
+  end;
+  TReportRow = record
+    Engine: RawUtf8;
+    Size: integer;
+    Cells: array of TReportCell;
+  end;
+  TReportRows = array of TReportRow;
+const
+  HTML_HEAD = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<title>mORMot database benchmark</title><style>' +
+    'body{font:15px/1.5 system-ui,sans-serif;color:#172b3b;background:#f3f6f9;' +
+      'margin:0 auto;padding:24px;max-width:1260px}' +
+    'h1{font-size:28px;margin:0}h2{font-size:21px;margin:32px 0 4px}' +
+    'h3{font-size:17px;margin:24px 0 6px}p{margin:6px 0 14px;color:#526577}' +
+    'nav{display:flex;flex-wrap:wrap;gap:16px;margin:18px 0}' +
+    'a{color:#145c85}section{scroll-margin:12px}' +
+    '.table-wrap{overflow-x:auto;background:white;border:1px solid #d6e0e8;' +
+      'border-radius:8px;margin:12px 0 22px}' +
+    'table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}' +
+    'th,td{padding:9px 14px;border-bottom:1px solid #e8edf2;text-align:right}' +
+    'thead th{background:#e5edf4;vertical-align:bottom;min-width:105px}' +
+    'th:first-child{text-align:left;white-space:nowrap;min-width:175px}' +
+    'thead th:first-child{width:24%}' +
+    'tbody th{font-weight:500}tr:nth-child(even){background:#f8fafc}' +
+    '.group th{background:#e5edf4;font-weight:650}' +
+    '.value{font-weight:600;white-space:nowrap}' +
+    '.detail{font-size:12px;color:#526577;white-space:nowrap}' +
+    '.track{background:#e7edf3;height:6px;border-radius:3px;margin-top:5px}' +
+    '.bar{display:block;height:100%;background:#29789e;border-radius:3px}' +
+    '.latency .bar{background:#8272b0}' +
+    '.na{color:#8796a3}small{font-size:12px;font-weight:400;color:#526577}' +
+    '@media(max-width:600px){body{padding:12px}th,td{padding:8px 10px}}' +
+    '</style></head><body>'#13#10;
 var
-  Stat: ^TStatArray;
-  mode, s, txt: RawUtf8;
-  m, nCat, col1len: integer;
-  max, Cat1, Cat2, Eng1, Eng2, Eng: RawUtf8;
-  Rows: TRawUtf8DynArray;
-  Doc, Cons: RawUtf8;
+  Html, Doc, Cons: TTextWriter;
+  s, Intro: RawUtf8;
+  Data: TReportRows;
 
-  procedure SetCategories(const Title: RawUtf8; const Cat: array of RawUtf8);
+  function Grouped(Value: Int64): RawUtf8;
   var
     i: integer;
   begin
-    mode := UrlEncode(Title);
-    s := s + '<h1>' + copy(Title, 1, posEx(' (', Title) - 1) + '</h1>'#13#10;
-    max := Int32ToUtf8(m);
-    nCat := length(Cat);
-    Cat1 := '';
-    Cat2 := '';
-    SetLength(Rows, Stats.Count + 1);
-    Rows[0] := '<td>&nbsp;</td>';
-    Cons := Cons + #13#10 + Title + #13#10 + RawUtf8OfChar(' ', col1len + 2);
-    for i := 0 to high(Cat) do
+    result := Int64ToUtf8(Value);
+    i := length(result) - 2;
+    while i > 1 do
     begin
-      Rows[0] := Rows[0] + '<td><b>' + Cat[i] + '</b></td>';
-      Cat1 := Cat1 + UrlEncode(Cat[i]) + '|';
-      Cat2 := Cat2 + UrlEncode(Cat[high(Cat) - i]) + '|';
-      Cons := Cons + Cat[i];
-      if i <> high(Cat) then
-        Cons := Cons + RawUtf8OfChar(' ', 12 - length(Cat[i]));
+      insert(',', result, i);
+      dec(i, 3);
     end;
-    Cons := Cons + #13#10;
-    SetLength(Cat1, length(Cat1) - 1);
-    SetLength(Cat2, length(Cat2) - 1);
-    Eng1 := '';
-    Eng2 := '';
-    for i := 0 to Stats.Count - 1 do
-    begin
-      Eng := Stat[i].Engine;
-     { j := PosEx(' ',Eng);
-      if j>0 then begin
-        Delete(Eng,j,1);
-        insert('<br>',Eng,j);
-      end;}
-      Rows[i + 1] := '<td><b>' + Eng + '</b></td>';
-      Eng1 := Eng1 + UrlEncode(Stat[i].Engine) + '|';
-      Eng2 := Eng2 + UrlEncode(Stat[Stats.Count - 1 - i].Engine) + '|';
-    end;
-    SetLength(Eng1, length(Eng1) - 1);
-    SetLength(Eng2, length(Eng2) - 1);
   end;
 
-  procedure Pic1(const Leg: RawUtf8; n: integer);
+  procedure ReportTable(const Title, Note: RawUtf8;
+    const Categories: array of RawUtf8; Latency: boolean = false;
+    Legacy: boolean = false);
   var
-    i: integer;
+    i, j, lastsize, col1len, width: integer;
+    maxima: TInt64DynArray;
+    labeltext: RawUtf8;
   begin
-    txt := 'http://chart.apis.google.com/chart?chtt=' + mode + '&chxl=1:|' +
-     Leg + '&chxt=x,y&chbh=a&chs=600x500&cht=bhg&chco=';
-  //  for i := 1 to 5 do txt := txt+IntToHex($309F30+i*$010101,3)+',';
-  //  txt[length(txt)] := '&';
-  //    '3D7930,3D8930,309F30,6070F0,5070E0,40C355,65D055,80C1A2,F05050,F0A280'+
-    txt := txt + '3D7930,3D8930,309F30,40C355&';
-    //,6070F0,5070E0,65D055,80C1A2,3D7930,3D8930,F05050,F04050,F04040,F01040,F0A280&';
-    txt := txt + 'chxr=0,0,' + max + '&chds=';
-    for i := 1 to n do
-      txt := txt + '0,' + max + ',';
-    txt[length(txt)] := '&';
-    txt := txt + 'chd=t:';
-  end;
-
-  procedure PicEnd(const Legend: RawUtf8);
-  begin
-    txt[length(txt)] := '&';
-    s := s + '<p><img src=' + txt + 'chdl=' + Legend + '></p>'#13#10;
-    txt := '';
-  end;
-
-  procedure SetValues(var Rows: RawUtf8; const eng: RawUtf8; const v: array of const);
-  var
-    j: integer;
-    fmt, s: RawUtf8;
-  begin
-    for j := 2 to length(v) do
-      fmt := fmt + '%,';
-    fmt := fmt + '%|';
-    txt := txt + FormatUtf8(fmt, v);
-    fmt := '';
-    for j := 1 to length(v) do
-      fmt := fmt + '<td>%</td>';
-    Rows := Rows + FormatUtf8(fmt, v);
-    fmt := eng + RawUtf8OfChar(' ', col1len - length(eng) + 2);
-    for j := 0 to high(v) do
+    if length(Data) = 0 then
+      exit;
+    SetLength(maxima, length(Categories));
+    col1len := 0;
+    for i := 0 to high(Data) do
     begin
-      VarRecToUtf8(@v[j], s);
-      if j <> high(v) then
-        s := s + RawUtf8OfChar(' ', 12 - length(s));
-      fmt := fmt + s;
+      if length(Data[i].Engine) > col1len then
+        col1len := length(Data[i].Engine);
+      for j := 0 to high(Categories) do
+        if Data[i].Cells[j].Value > maxima[j] then
+          maxima[j] := Data[i].Cells[j].Value;
     end;
-    Cons := Cons + fmt + #13#10;
+    if not Legacy then
+    begin
+      Html.AddShort('<h3>');
+      AddHtmlEscapeUtf8(Html, Title);
+      Html.AddShort('</h3>');
+    end;
+    Html.AddShort('<p>');
+    AddHtmlEscapeUtf8(Html, Note);
+    Html.AddShort('</p><div class="table-wrap');
+    if Latency then
+      Html.AddShort(' latency');
+    Html.AddShort('"><table><thead><tr><th scope="col">Engine</th>');
+    for j := 0 to high(Categories) do
+    begin
+      Html.AddShort('<th scope="col">');
+      AddHtmlEscapeUtf8(Html, Categories[j]);
+      Html.AddShort('</th>');
+    end;
+    Html.AddShort('</tr></thead><tbody>'#13#10);
+    lastsize := -1;
+    for i := 0 to high(Data) do
+    begin
+      if (Data[i].Size > 0) and
+         (Data[i].Size <> lastsize) then
+      begin
+        lastsize := Data[i].Size;
+        Html.AddShort('<tr class="group"><th colspan="');
+        Html.Add(length(Categories) + 1);
+        Html.AddShort('">');
+        Html.AddString(Grouped(lastsize));
+        Html.AddShort(' records</th></tr>'#13#10);
+      end;
+      Html.AddShort('<tr><th scope="row">');
+      AddHtmlEscapeUtf8(Html, Data[i].Engine);
+      Html.AddShort('</th>');
+      for j := 0 to high(Categories) do
+        with Data[i].Cells[j] do
+          if Text = '' then
+            Html.AddShort('<td class="na">&mdash;</td>')
+          else
+          begin
+            width := 0;
+            if maxima[j] > 0 then
+              width := (Value * 1000) div maxima[j];
+            if (width = 0) and
+               (Value > 0) then
+              width := 1;
+            Html.AddShort('<td><div class="value">');
+            AddHtmlEscapeUtf8(Html, Text);
+            Html.AddShort('</div>');
+            if Detail <> '' then
+            begin
+              Html.AddShort('<div class="detail">');
+              AddHtmlEscapeUtf8(Html, Detail);
+              Html.AddShort('</div>');
+            end;
+            Html.AddShort('<div class="track" aria-hidden="true">' +
+              '<span class="bar" style="width:');
+            Html.Add(width div 10);
+            Html.Add('.');
+            Html.Add(width mod 10);
+            Html.AddShort('%"></span></div></td>');
+          end;
+      Html.AddShort('</tr>'#13#10);
+    end;
+    Html.AddShort('</tbody></table></div>'#13#10);
+    if not Legacy then
+      exit;
+    // Keep the existing plain-text/forum and wiki table exports.
+    Cons.AddCR;
+    Cons.AddString(Title);
+    Cons.AddCR;
+    Cons.AddChars(' ', col1len + 2);
+    Doc.AddShort('|%30');
+    for j := 0 to high(Categories) do
+    begin
+      Cons.AddString(Categories[j]);
+      Cons.AddChars(' ', 14 - length(Categories[j]));
+      Doc.AddShort('%15');
+    end;
+    Cons.AddCR;
+    Doc.AddShort(#13#10'|');
+    for j := 0 to high(Categories) do
+    begin
+      Doc.AddShort('|{\b ');
+      Doc.AddString(Categories[j]);
+      Doc.Add('}');
+    end;
+    Doc.AddCR;
+    for i := 0 to high(Data) do
+    begin
+      Cons.AddString(Data[i].Engine);
+      Cons.AddChars(' ', col1len - length(Data[i].Engine) + 2);
+      Doc.AddShort('|{\b ');
+      Doc.AddString(Data[i].Engine);
+      Doc.Add('}');
+      for j := 0 to high(Categories) do
+      begin
+        labeltext := Int64ToUtf8(Data[i].Cells[j].Value);
+        Cons.AddString(labeltext);
+        Cons.AddChars(' ', 14 - length(labeltext));
+        Doc.Add('|');
+        Doc.Add(Data[i].Cells[j].Value);
+      end;
+      Cons.AddCR;
+      Doc.AddCR;
+    end;
+    Doc.AddShort('|%'#13#10);
   end;
 
-  procedure Table;
+  procedure AddRate(const Engine: RawUtf8; const Rates: array of integer);
   var
-    i: integer;
+    i, n: integer;
   begin
-    s := s + '<p><table>';
-    for i := 0 to High(Rows) do
-      s := s + '<tr align=center>' + Rows[i] + '</tr>'#13#10;
-    s := s + '</table></p>';
-    Doc := Doc + '|%30';
-    for i := 1 to nCat do
-      Doc := Doc + '%15';
-    Doc := Doc + #13#10;
-    for i := 0 to High(Rows) do
+    n := length(Data);
+    SetLength(Data, n + 1);
+    Data[n].Engine := Engine;
+    SetLength(Data[n].Cells, length(Rates));
+    for i := 0 to high(Rates) do
     begin
-      Doc := Doc + StringReplaceAll(Rows[i], [
-        '</td>', '',
-        '</tr>', '',
-        '<tr align=center>', '',
-        '</b>', '}',
-        '</td>', '',
-        '<b>', '{\b ',
-        '<td>', '|',
-        '&nbsp;', '']) + #13#10;
+      Data[n].Cells[i].Value := Rates[i];
+      Data[n].Cells[i].Text := Grouped(Data[n].Cells[i].Value);
     end;
-    Doc := Doc + '|%'#13#10;
+  end;
+
+  procedure ReadMostlyTable(const Title, Note: RawUtf8;
+    const Operations: array of RawUtf8; ShowLatency: boolean = false);
+  var
+    i, j, k, size, n: integer;
+  begin
+    Data := nil;
+    // Group by dataset size, retaining the same engine order and scale.
+    for k := low(READ_MOSTLY_SIZES) to high(READ_MOSTLY_SIZES) do
+    begin
+      size := READ_MOSTLY_SIZES[k];
+      for i := 0 to high(ReadMostly) do
+        with ReadMostly[i] do
+          if Rows = size then
+            for j := 0 to high(Operations) do
+              if Operation = Operations[j] then
+              begin
+                n := 0;
+                while (n < length(Data)) and
+                      ((Data[n].Size <> size) or
+                       (Data[n].Engine <> Engine)) do
+                  inc(n);
+                if n = length(Data) then
+                begin
+                  SetLength(Data, n + 1);
+                  Data[n].Engine := Engine;
+                  Data[n].Size := size;
+                  SetLength(Data[n].Cells, length(Operations));
+                end;
+                if ShowLatency then
+                begin
+                  Data[n].Cells[j].Value := ReadMostly[i].Nanoseconds;
+                  Data[n].Cells[j].Text := ReadMostly[i].Latency;
+                end
+                else
+                begin
+                  Data[n].Cells[j].Value := ReadMostly[i].Rate;
+                  Data[n].Cells[j].Text := Grouped(Data[n].Cells[j].Value);
+                  Data[n].Cells[j].Detail := ReadMostly[i].Latency + '/op';
+                end;
+                break;
+              end;
+    end;
+    ReportTable(Title, Note, Operations, ShowLatency);
+  end;
+
+  procedure StorageTable(Original: boolean);
+  var
+    i, n, j, k, size: integer;
+    bytesperrow: Int64;
+    fraction: RawUtf8;
+
+    procedure Cell(col: integer; bytes: Int64);
+    begin
+      Data[n].Cells[col].Value := bytes;
+      Data[n].Cells[col].Text := Grouped(bytes);
+    end;
+
+  begin
+    Data := nil;
+    for k := low(READ_MOSTLY_SIZES) to high(READ_MOSTLY_SIZES) do
+    begin
+      size := READ_MOSTLY_SIZES[k];
+      for i := 0 to high(Storage) do
+        if (Storage[i].Legacy = Original) and
+           (Original or (Storage[i].Rows = size)) then
+          with Storage[i] do
+          begin
+            n := length(Data);
+            SetLength(Data, n + 1);
+            Data[n].Engine := Engine + ' (' + FileName + ')';
+            Data[n].Size := Rows;
+            if Original then
+              SetLength(Data[n].Cells, 2)
+            else
+            begin
+              SetLength(Data[n].Cells, 6);
+              Cell(0, MainBytes);
+              Cell(1, WalBytes);
+              Cell(2, ShmBytes);
+              Cell(3, MainBytes + WalBytes + ShmBytes);
+            end;
+            j := high(Data[n].Cells);
+            Cell(j - 1, ClosedBytes);
+            bytesperrow := (ClosedBytes * 100 + Rows div 2) div Rows;
+            fraction := Int64ToUtf8(bytesperrow mod 100);
+            if length(fraction) = 1 then
+              fraction := '0' + fraction;
+            Data[n].Cells[j].Value := bytesperrow;
+            Data[n].Cells[j].Text := Grouped(bytesperrow div 100) + '.' + fraction;
+          end;
+      if Original then
+        break;
+    end;
+    if Original then
+      ReportTable('Original insertion benchmark',
+        'Actual .3.db files, after close and before deletion. ' +
+        'InMemoryStatic uses compressed binary, not JSON. Shorter bars are better.',
+        ['Closed bytes', 'Bytes/row'])
+    else
+      ReportTable('Read-mostly benchmark',
+        'Different, simpler dataset and temporary files removed after testing. ' +
+        'Sizes before and after close; zero means no sidecar bytes. ' +
+        'Bytes/row is based on the closed total. Shorter bars are better.',
+        ['Main open', 'WAL open', 'SHM open', 'Open total',
+         'Closed total', 'Bytes/row']);
   end;
 
 var
-  i, j: integer;
+  i: integer;
 begin
-  // introducting text
-  Stat := pointer(Stats.List);
   FormatUtf8('Running tests using Synopse mORMot framework %, ' +
     'compiled with %, against SQLite %, on %, at %.',
     [SYNOPSE_FRAMEWORK_VERSION, COMPILER_VERSION, SQLite3.libversion,
-     OSVersionText, NowToString], s);
-  Cons := '[code]'#13#10 + s + #13#10#13#10;
-  s := '<p>' + s + '</p>';
-  // compute max Insertion rate value for charts
-  m := 0;
-  col1len := 0;
-  for i := 0 to Stats.Count - 1 do
-    with Stat[i] do
+     OSVersionText, NowToString], Intro);
+  Doc := nil;
+  Cons := nil;
+  Html := TTextWriter.CreateOwnedStream;
+  try
+    Doc := TTextWriter.CreateOwnedStream;
+    Cons := TTextWriter.CreateOwnedStream;
+    Cons.AddShort('[code]'#13#10);
+    Cons.AddString(Intro);
+    Cons.AddShort(#13#10#13#10);
+    Html.AddString(HTML_HEAD);
+    Html.AddShort('<h1>mORMot database benchmark</h1><p>');
+    AddHtmlEscapeUtf8(Html, Intro);
+    Html.AddShort('</p><nav><a href="#insert">Insertion</a>' +
+      '<a href="#read">Read speed</a><a href="#delete">Deletion</a>');
+    if length(ReadMostly) <> 0 then
+      Html.AddShort('<a href="#readmostly">Read-mostly</a>');
+    if length(Storage) <> 0 then
+      Html.AddShort('<a href="#storage">Storage footprint</a>');
+    Html.AddShort('</nav><section id="insert"><h2>Insertion speed</h2>');
+    for i := 0 to Stats.Count - 1 do
+      with TStat(Stats.List[i]) do
+        AddRate(Engine, [InsertRate, InsertBatchRate, InsertTransactionRate,
+          InsertBatchTransactionRate]);
+    ReportTable('Insertion speed (rows/second)',
+      'Rows/second (higher is better). Each column has its own linear scale.',
+      ['Direct', 'Batch', 'Trans', 'Batch Trans'], false, true);
+    Data := nil;
+    Html.AddShort('</section><section id="read"><h2>Read speed</h2>');
+    for i := 0 to Stats.Count - 1 do
+      with TStat(Stats.List[i]) do
+        AddRate(Engine, [ReadOneByOneRate,
+          {$ifdef UNIK} ReadOneByNameRate, {$endif}
+          ReadAllVirtualRate, ReadAllDirectRate]);
+    ReportTable('Read speed (rows/second)',
+      'Rows/second (higher is better). Each column has its own linear scale.',
+      ['By one', {$ifdef UNIK} 'By name', {$endif} 'All Virtual', 'All Direct'],
+      false, true);
+    Data := nil;
+    Html.AddShort('</section><section id="delete"><h2>Deletion speed</h2>');
+    for i := 0 to Stats.Count - 1 do
+      with TStat(Stats.List[i]) do
+        AddRate(Engine, [DeleteOneRate, DeleteBatchRate, DeleteWhereRate]);
+    ReportTable('Deletion speed (rows/second)',
+      FormatUtf8('Rows/second (higher is better). Each mode deletes % rows. ' +
+        'Batch uses one automatic transaction; WHERE uses one range. ' +
+        'Native snapshot writing is not included.', [DELETE_COUNT]),
+      DELETE_NAMES, false, true);
+    Html.AddShort('</section>');
+    if length(ReadMostly) <> 0 then
     begin
-      if InsertRate > m then
-        m := InsertRate;
-      if InsertBatchRate > m then
-        m := InsertBatchRate;
-      if InsertTransactionRate > m then
-        m := InsertTransactionRate;
-      if InsertBatchTransactionRate > m then
-        m := InsertBatchTransactionRate;
-      j := length(Engine);
-      if j > col1len then
-        col1len := j;
+      Html.AddShort('<section id="readmostly"><h2>Read-mostly workloads</h2>' +
+        '<p>Each query counts as one operation, regardless of returned rows. ' +
+        'Within each column, bars share the same scale for both dataset sizes.</p>');
+      ReadMostlyTable('Indexed reads and pagination',
+        'Operations/second (higher is better), with mean latency per operation.',
+        ['retrieve ID', 'indexed AND', {$ifdef UNIK} 'unique AND', {$endif}
+         'ID pagination']);
+      ReadMostlyTable('Non-indexed scans',
+        'Queries/second (higher is better), with mean latency per query.',
+        ['scan AND', 'scan OR']);
+      ReadMostlyTable('Updates',
+        'Retrieve + update operations/second (higher is better), with mean latency.',
+        ['retrieve and update']);
+      ReadMostlyTable('Deletion speed',
+        FormatUtf8('Rows/second (higher is better), with mean time per deleted row. ' +
+          '% rows per mode; native snapshot writing is not included.', [DELETE_COUNT]),
+        DELETE_NAMES);
+      ReadMostlyTable('Snapshots and reopening',
+        'Mean latency per operation (lower is better). ' +
+        'Reopening SQLite does not imply loading all rows into memory. ' +
+        'A dash means not measured.',
+        ['initial snapshot', 'modified snapshot', 'unchanged flush', 'reopen'], true);
+      Html.AddShort('</section>');
     end;
-  // Insertion Categories
-  SetCategories('Insertion speed (rows/second)',
-    ['Direct', 'Batch', 'Trans', 'Batch Trans']);
-  // Insertion per-Engine Values and Chart
-  Pic1(Cat2, 5);
-  for i := 0 to Stats.Count - 1 do
-    with Stat[i] do
-      SetValues(Rows[i + 1], Engine, [InsertRate, InsertBatchRate,
-        InsertTransactionRate, InsertBatchTransactionRate]);
-  Table;
-  PicEnd(Eng1);
-  // Insertion per-Category Chart
-  Pic1(Eng2, Stats.Count);
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].InsertRate) + ',';
-  txt[length(txt)] := '|';
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].InsertBatchRate) + ',';
-  txt[length(txt)] := '|';
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].InsertTransactionRate) + ',';
-  txt[length(txt)] := '|';
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].InsertBatchTransactionRate) + ',';
-  PicEnd(Cat1);
-  // compute max Reading rate value for charts
-  m := 0;
-  for i := 0 to Stats.Count - 1 do
-    with Stat[i] do
+    if length(Storage) <> 0 then
     begin
-      if ReadOneByOneRate > m then
-        m := ReadOneByOneRate;
-      {$ifdef UNIK}
-      if ReadOneByNameRate > m then
-        m := ReadOneByNameRate;
-      {$endif UNIK}
-      if ReadAllVirtualRate > m then
-        m := ReadAllVirtualRate;
-      if ReadAllDirectRate > m then
-        m := ReadAllDirectRate;
+      Html.AddShort('<section id="storage"><h2>Storage footprint</h2>');
+      StorageTable(true);
+      StorageTable(false);
+      Html.AddShort('</section>');
     end;
-  // Reading Categories
-  SetCategories('Read speed (rows/second)',
-    ['By one',
-     {$ifdef UNIK}
-     'By name',
-     {$endif UNIK}
-     'All Virtual',
-     'All Direct']);
-  // Reading per-Engine Values and Chart
-  {$ifdef UNIK}
-  Pic1(Cat2, 4);
-  {$else}
-  Pic1(Cat2, 3);
-  {$endif UNIK}
-  for i := 0 to Stats.Count - 1 do
-    with Stat[i] do
-      SetValues(Rows[i + 1], Engine, [ReadOneByOneRate, 
-       {$ifdef UNIK} ReadOneByNameRate, {$endif}
-        ReadAllVirtualRate, ReadAllDirectRate]);
-  Table;
-  PicEnd(Eng1);
-  // Reading per-Category Chart
-  Pic1(Eng2, Stats.Count);
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].ReadOneByOneRate) + ',';
-  txt[length(txt)] := '|';
-  {$ifdef UNIK}
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].ReadOneByNameRate) + ',';
-  txt[length(txt)] := '|';
-  {$endif UNIK}
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].ReadAllVirtualRate) + ',';
-  txt[length(txt)] := '|';
-  for i := 0 to Stats.Count - 1 do
-    txt := txt + Int32ToUtf8(Stat[i].ReadAllDirectRate) + ',';
-  PicEnd(Cat1);
-  // save to local files
-  FileFromString(Doc, ChangeFileExt(Executable.ProgramFileName, '.doc'));
-  FileFromString(Cons + '[/code]',
-    ChangeFileExt(Executable.ProgramFileName, '.txt'));
-  s := '<html><body>'#13#10 + s;
-  FileFromString(s, ChangeFileExt(Executable.ProgramFileName, '.htm'));
-  FileFromString(s, FormatString('%%-%%.html',
-    [EnsureDirectoryExists(Executable.ProgramFilePath + 'reports'),
-     DateTimeToFileShort(Now), COMP_TEXT, OS_TEXT]));
+    Html.AddShort('</body></html>');
+    Cons.AddShort('[/code]');
+    FileFromString(Doc.Text, ChangeFileExt(Executable.ProgramFileName, '.doc'));
+    FileFromString(Cons.Text, ChangeFileExt(Executable.ProgramFileName, '.txt'));
+    Html.SetText(s);
+    FileFromString(s, ChangeFileExt(Executable.ProgramFileName, '.htm'));
+    FileFromString(s, FormatString('%%-%%.html',
+      [EnsureDirectoryExists(Executable.ProgramFilePath + 'reports'),
+       DateTimeToFileShort(Now), COMP_TEXT, OS_TEXT]));
+  finally
+    Cons.Free;
+    Doc.Free;
+    Html.Free;
+  end;
 end;
 
 procedure TTestDatabaseBenchmark.DirectDatabaseAccess;
@@ -1229,6 +1812,7 @@ begin
   //exit;
   AddCase(TTestDirectSqliteEngine);
   AddCase(TTestInMemoryEngine);
+  AddCase(TTestReadMostlyEngine);
 end;
 
 procedure TTestDatabaseBenchmark.ExternalDatabaseAccess;

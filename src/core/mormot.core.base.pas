@@ -1989,7 +1989,7 @@ function AddByte(var Values: TByteDynArray; Value: byte): PtrInt; overload;
 /// add a 64-bit integer value at the end of a dynamic array of integers
 function AddInt64(var Values: TInt64DynArray; var ValuesCount: integer;
   Value: Int64): PtrInt; overload;
-  {$ifdef HASINLINE}inline;{$endif}
+  {$ifdef HASSAFEINLINE}inline;{$endif}
 
 /// add a 64-bit integer value at the end of a dynamic array
 function AddInt64(var Values: TInt64DynArray; Value: Int64): PtrInt; overload;
@@ -3905,6 +3905,8 @@ type
     procedure Add16BigEndian(v: cardinal);
     /// write a 32-bit value as network/BigEndian binary
     procedure Add32BigEndian(v: cardinal);
+    /// write a 32-bit value as 4-byte native/LittleEndian binary
+    procedure Add32(v: cardinal);
     /// append some binary buffer with $xx escape of non ASCII-7 content
     procedure AddEscape(b: PByte; len: PtrInt);
     /// finalize the Add() temporary storage into a new RawUtf8 (or AnsiString)
@@ -13201,6 +13203,11 @@ end;
 procedure TSynTempAdder.Add32BigEndian(v: cardinal);
 begin
   PCardinal(Add(4))^ := bswap32(v);
+end;
+
+procedure TSynTempAdder.Add32(v: cardinal);
+begin
+  PCardinal(Add(4))^ := v;
 end;
 
 procedure TSynTempAdder.AddEscape(b: PByte; len: PtrInt);

@@ -142,18 +142,18 @@ type
     // - always append the new item at the end, unless loCreateUniqueIndex was
     // defined and then any duplicate is ignored and existing index is returned
     // - you may pre-allocate the array with a previous set of Capacity property
-    // - a faster alternative is to set the Count then assign values with Items[]
+    // - for non-indexed lists, a faster alternative is to set Count then Items[]
     function Add(const value: T; wasadded: PBoolean = nil): PtrInt;
     /// insert a new value to the collection
     // - raise EIList if loCreateUniqueIndex is set: use Remove() then Add()
     procedure Insert(ndx: PtrInt; const value: T);
     /// delete one item inside the collection from its index
     // - the deleted item is finalized unless loNoFinalize was defined
-    // - raise EIList if loCreateUniqueIndex is defined: use Remove()
+    // - also works with loCreateUniqueIndex
     function Delete(ndx: PtrInt): boolean;
     /// delete one item inside the collection from its value
     // - the deleted item is finalized unless loNoFinalize was defined
-    // - is the proper way of deleting an item if loCreateUniqueIndex is defined
+    // - also works with loCreateUniqueIndex
     function Remove(const value: T): boolean;
     /// get and remove the last item stored in the collection
     // - set popPeek in opt if you don't want to remove the item, just copy its value
@@ -279,8 +279,8 @@ type
     property Items[ndx: PtrInt]: T
       read GetItem write SetItem; default;
     /// returns the number of items actually stored
-    // - you can also set the Count value then fill it with Items[] or even
-    // Data.First with pointers for best performance
+    // - for non-indexed lists you can set Count then fill it with Items[] or
+    // Data.First; indexed lists can only shrink Count (use Capacity then Add)
     property Count: PtrInt
       read GetCount write SetCount;
     /// returns the internal array capacity
@@ -295,6 +295,22 @@ type
     function Safe: PRWLock;
     /// low-level access to the internal TDynArray wrapper
     function Data: PDynArray;
+    /// stable deletion of a contiguous range, also with loCreateUniqueIndex
+    // - returns DeleteCount, or 0 for an empty or invalid range
+    function DeleteRange(Index, DeleteCount: PtrInt): PtrInt;
+    /// stable deletion of strictly increasing original zero-based indexes
+    // - returns DeleteCount, or 0 for an empty or invalid set (no mutation)
+    // - Indexes must not alias the list storage; also works with unique indexes
+    function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt): PtrInt; overload;
+    /// stable deletion of strictly increasing original zero-based indexes as open array
+    function DeleteSeveral(const Indexes: array of integer): PtrInt; overload;
+    /// delete one matching item per distinct index resolved by IndexOf()
+    // - all values are looked up before deletion: repeated matches are ignored
+    // - returns the number of deleted items; also works with indexed lists
+    function RemoveSeveral(const Values: array of T): PtrInt;
+    /// delete all matching items, or at most one for an indexed list
+    // - returns the number of deleted items
+    function RemoveAll(const Value: T): PtrInt;
   end;
 
   /// abstract parent of TIList<T> to reduce code size
@@ -309,11 +325,14 @@ type
     fHasher: PDynArrayHasher;
     function DoPop(var dest; opt: TListPop): boolean;
     function DoRemove(const value): boolean;
+    function DoRemoveSeveral(Values: pointer; ValueCount: PtrInt): PtrInt;
+    function DoRemoveAll(const Value): PtrInt;
     function DoAdd(const value; var added: boolean): PtrInt;
     function DoAddSorted(const value; wasadded: PBoolean): integer;
     procedure DoAddFrom(Another: PDynArray; Offset, Limit: PtrInt);
     procedure DoInsert(ndx: PtrInt; const value);
     function DoFind(const value; customcompare: TDynArraySortCompare): PtrInt;
+    function DeleteNeedRehash(DeleteCount: PtrInt): boolean; inline;
     procedure RaiseGetItem(ndx: PtrInt);
     procedure RaiseSetItem(ndx: PtrInt);
     procedure NewEnumerator(var state: TIListEnumeratorState); overload;
@@ -351,6 +370,12 @@ type
     destructor Destroy; override;
     /// IList<> method to delete one item inside the collection from its index
     function Delete(ndx: PtrInt): boolean;
+    /// IList<> method to delete a contiguous range
+    function DeleteRange(Index, DeleteCount: PtrInt): PtrInt;
+    /// IList<> methods to delete several original indexes
+    function DeleteSeveral(Indexes: PIntegerArray; DeleteCount: PtrInt): PtrInt; overload;
+    /// IList<> methods to delete several original indexes as open array
+    function DeleteSeveral(const Indexes: array of integer): PtrInt; overload;
     /// IList<> method to delete all stored items
     procedure Clear;
     /// IList<> method to reverse all collection items, in place
@@ -415,6 +440,10 @@ type
     function IndexOf(const value: T; customcompare: TDynArraySortCompare = nil): PtrInt;
     /// IList<> method to delete one item inside the collection from its value
     function Remove(const value: T): boolean;
+    /// IList<T> method to delete several matching values
+    function RemoveSeveral(const Values: array of T): PtrInt;
+    /// IList<T> method to delete all matching values
+    function RemoveAll(const Value: T): PtrInt;
     /// IList<T> method to search and add an item inside a sorted collection
     function AddSorted(const value: T; wasadded: PBoolean = nil): integer;
     /// IList<T> method to return a dynamic array of this collection items
@@ -582,6 +611,10 @@ type
     // to reduce the executable code size
     // - you can use e.g. Data.Keys/Data.Values or other advanced methods
     function Data: TSynDictionary;
+    /// remove several key/value pairs under a single write lock
+    // - returns the number deleted; missing/repeated keys ignored
+    // - for legacy loaded duplicate keys, removes one entry per matching key
+    function RemoveSeveral(const Keys: array of TKey): PtrInt;
   end;
 
   /// how TIKeyValue<TKey, TValue>.Create() will handle its storage
@@ -620,7 +653,6 @@ type
   protected
     fData: TSynDictionary;
     fOptions: TKeyValueOptions;
-    fHasTimeout, fHasLock: boolean; // internal flags
     function GetKeyTypeInfo: PRttiInfo;
     function GetValueTypeInfo: PRttiInfo;
     procedure AddOne(key, value: pointer);
@@ -703,6 +735,8 @@ type
       const defaultValue: TValue): TValue;
     /// IKeyValue<> method to remove a key/value pair
     function Remove(const key: TKey): boolean;
+    /// IKeyValue<> method to remove several key/value pairs
+    function RemoveSeveral(const Keys: array of TKey): PtrInt;
     /// IKeyValue<> method to search a key/value, then delete the pair
     function Extract(const key: TKey; var value: TValue): boolean;
     /// IKeyValue<> method to search for a key/value pair from a key
@@ -954,10 +988,55 @@ end;
 
 function TIListParent.Delete(ndx: PtrInt): boolean;
 begin
-  if fHasher <> nil then
-    EIList.RaiseUtf8('%.Delete(%) is not allowed  with ' +
-      'loCreateUniqueIndex: use Remove()', [self, ndx]);
-  result := fDynArray.Delete(ndx);
+  if fHasher = nil then
+    result := fDynArray.Delete(ndx)
+  else
+    result := DeleteRange(ndx, 1) <> 0;
+end;
+
+function TIListParent.DeleteNeedRehash(DeleteCount: PtrInt): boolean;
+begin
+  result := (fHasher <> nil) and
+            (DeleteCount > 1) and
+            (DeleteCount < fCount) and
+            (Int64(DeleteCount) * 10 > fCount); // rehash if more than 10%
+end;
+
+function TIListParent.DeleteRange(Index, DeleteCount: PtrInt): PtrInt;
+begin
+  result := DynArrayDeleteRange(@fDynArray, Index, DeleteCount, fHasher,
+              DeleteNeedRehash(DeleteCount));
+end;
+
+function TIListParent.DeleteSeveral(Indexes: PIntegerArray;
+  DeleteCount: PtrInt): PtrInt;
+var
+  i, previous, ndx: PtrInt;
+begin
+  result := 0;
+  if (Indexes = nil) or
+     (DeleteCount <= 0) or
+     (DeleteCount > fCount) then
+    exit;
+  previous := -1;
+  for i := 0 to DeleteCount - 1 do
+  begin
+    ndx := Indexes[i];
+    if (ndx <= previous) or
+       (ndx >= fCount) then
+      exit;
+    previous := ndx;
+  end;
+  result := DynArrayDeleteSeveral(@fDynArray, Indexes, DeleteCount, fHasher,
+    DeleteNeedRehash(DeleteCount));
+end;
+
+function TIListParent.DeleteSeveral(const Indexes: array of integer): PtrInt;
+begin
+  if high(Indexes) < 0 then
+    result := 0
+  else
+    result := DeleteSeveral(pointer(@Indexes[0]), length(Indexes));
 end;
 
 function TIListParent.DoPop(var dest; opt: TListPop): boolean;
@@ -988,6 +1067,69 @@ begin
     ndx := fDynArray.Find(value);
   result := (ndx >= 0) and
             fDynArray.Delete(ndx);
+end;
+
+function TIListParent.DoRemoveSeveral(Values: pointer; ValueCount: PtrInt): PtrInt;
+var
+  i, ndx, siz: PtrInt;
+  n: integer;
+  P: PAnsiChar;
+  indexes: TIntegerDynArray;
+begin
+  result := 0;
+  if (Values = nil) or
+     (ValueCount <= 0) or
+     (fCount = 0) then
+    exit;
+  if ValueCount = 1 then
+  begin
+    ndx := DoFind(Values^, nil); // fast path
+    if ndx >= 0 then
+      result := DeleteRange(ndx, 1);
+    exit;
+  end;
+  P := Values;
+  siz := fDynArray.ItemSize;
+  n := 0;
+  for i := 1 to ValueCount do
+  begin
+    ndx := DoFind(P^, nil);
+    if ndx >= 0 then
+      AddInteger(indexes, n, ndx);
+    inc(P, siz);
+  end;
+  if n = 0 then
+    exit;
+  n := DeduplicateInteger(pointer(indexes), n);
+  result := DeleteSeveral(pointer(indexes), n);
+end;
+
+function TIListParent.DoRemoveAll(const Value): PtrInt;
+var
+  i: PtrInt;
+  n: integer;
+  indexes: TIntegerDynArray;
+begin
+  result := 0;
+  if fCount = 0 then
+    exit;
+  if fHasher <> nil then
+  begin
+    i := DoFind(Value, nil);
+    if i >= 0 then
+      result := DeleteRange(i, 1);
+  end
+  else if Assigned(fDynArray.Compare) then
+    result := fDynArray.FindAndDeleteAll(Value, nil, MaxInt)
+  else
+  begin
+    // as with IndexOf(), support RTTI comparison if no Comparer is assigned
+    n := 0;
+    for i := 0 to fCount - 1 do
+      if fDynArray.ItemEquals(fDynArray.ItemPtr(i), @Value, false) then
+        AddInteger(indexes, n, i);
+    result := DeleteSeveral(pointer(indexes), n);
+  end;
 end;
 
 function TIListParent.DoAdd(const value; var added: boolean): PtrInt;
@@ -1092,14 +1234,17 @@ begin
 end;
 
 procedure TIListParent.SetCount(value: PtrInt);
-var
-  forcehash: boolean;
 begin
-  forcehash := (fHasher <> nil) and
-               (value < fCount);
-  fDynArray.Count := value; // will resize the dynamic array
-  if forcehash then
-    fHasher^.ForceReHash;
+  if value < 0 then
+    EIList.RaiseUtf8('%.Count=% is negative', [self, value]);
+  if (fHasher <> nil) and
+     (value > fCount) then
+    EIList.RaiseUtf8('%.Count increase is not allowed with loCreateUniqueIndex: ' +
+      'use Capacity and Add()', [self]);
+  if value < fCount then
+    DeleteRange(value, fCount - value)
+  else
+    fDynArray.Count := value;
 end;
 
 function TIListParent.GetCapacity: PtrInt;
@@ -1108,14 +1253,12 @@ begin
 end;
 
 procedure TIListParent.SetCapacity(value: PtrInt);
-var
-  forcehash: boolean;
 begin
-  forcehash := (fHasher <> nil) and
-               (value < fCount);
-  fDynArray.Capacity := value; // don't change Count, just dynamic array length
-  if forcehash then
-    fHasher^.ForceReHash;
+  if value < 0 then
+    EIList.RaiseUtf8('%.Capacity=% is negative', [self, value]);
+  if value < fCount then
+    DeleteRange(value, fCount - value);
+  fDynArray.Capacity := value; // exact capacity, if not already resized
 end;
 
 procedure TIListParent.Clear;
@@ -1194,8 +1337,17 @@ begin
 end;
 
 function TIListParent.TryFromJson(const Json: RawJson): boolean;
+var
+  duplicates: integer;
 begin
   result := fDynArray.LoadFromJson(Json);
+  if fHasher = nil then
+    exit;
+  fHasher^.ForceReHash(@duplicates);
+  if duplicates = 0 then
+    exit;
+  Clear; // do not leave duplicate items without a hash entry
+  result := false;
 end;
 
 function TIListParent.ToBinary: RawByteString;
@@ -1204,8 +1356,17 @@ begin
 end;
 
 function TIListParent.TryFromBinary(const Binary: RawByteString): boolean;
+var
+  duplicates: integer;
 begin
   result := fDynArray.LoadFromBinary(Binary);
+  if fHasher = nil then
+    exit;
+  fHasher^.ForceReHash(@duplicates);
+  if duplicates = 0 then
+    exit;
+  Clear; // do not leave duplicate items without a hash entry
+  result := false;
 end;
 
 function TIListParent.Data: PDynArray;
@@ -1324,6 +1485,16 @@ begin
   result := DoRemove(value);
 end;
 
+function TIList<T>.RemoveSeveral(const Values: array of T): PtrInt;
+begin
+  result := DoRemoveSeveral(pointer(@Values[0]), length(Values));
+end;
+
+function TIList<T>.RemoveAll(const Value: T): PtrInt;
+begin
+  result := DoRemoveAll(Value);
+end;
+
 function TIList<T>.AddSorted(const value: T; wasadded: PBoolean): integer;
 begin
   result := DoAddSorted(value, wasadded);
@@ -1365,8 +1536,8 @@ begin
     result := false;
 end;
 
-function TIKeyValueEnumerator<TKey, TValue>.
-  GetEnumerator: TIKeyValueEnumerator<TKey, TValue>;
+function TIKeyValueEnumerator<TKey, TValue>.GetEnumerator:
+           TIKeyValueEnumerator<TKey, TValue>;
 begin
   result := self;
 end;
@@ -1389,7 +1560,6 @@ begin
      EIKeyValue.RaiseUtf8('%.Create: % should be an array of TValue',
        [self, aContext.ValueArrayTypeInfo^.Name^]);
   // initialize the associated dictionary
-  fHasTimeout := aContext.Timeout <> 0;
   fData := TSynDictionary.Create(
     aContext.KeyArrayTypeInfo, aContext.ValueArrayTypeInfo,
     kvoKeyCaseInsensitive in fOptions, aContext.Timeout, aContext.Compress,
@@ -1398,7 +1568,6 @@ begin
     fData.ThreadUse := uNoLock // not thread-safe by default
   else if not (kvoThreadCriticalSection in fOptions) then
     fData.ThreadUse := uRWLock;
-  fHasLock := fData.ThreadUse <> uNoLock;
   if kvoKeyNoFinalize in fOptions then
     fData.Keys.NoFinalize := true; // force weak references
   if kvoValueNoFinalize in fOptions then
@@ -1455,7 +1624,7 @@ begin
     fData.Values.ItemClear(value)
   else
   begin
-    if fHasLock then
+    if fData.HasLock then
       fData.Safe.ReadUnLock; // as expected by TIKeyValue<TKey, TValue>.GetItem
     EIKeyValue.RaiseUtf8('%.GetItem: key not found', [self]);
   end;
@@ -1479,7 +1648,6 @@ end;
 procedure TIKeyValueParent.SetTimeOutSeconds(value: cardinal);
 begin
   fData.TimeOutSeconds := value;
-  fHasTimeout := value <> 0;
 end;
 
 function TIKeyValueParent.DeleteDeprecated: integer;
@@ -1524,13 +1692,13 @@ end;
 
 procedure TIKeyValueParent.ReadLock;
 begin
-  if fHasLock then
+  if fData.HasLock then
     fData.Safe.ReadLock;
 end;
 
 procedure TIKeyValueParent.ReadUnLock;
 begin
-  if fHasLock then
+  if fData.HasLock then
     fData.Safe.ReadUnLock;
 end;
 
@@ -1540,21 +1708,21 @@ end;
 function TIKeyValue<TKey, TValue>.GetItem(const key: TKey): TValue;
 {$ifdef SMALLGENERICS}
 begin
-  if not fData.FindAndCopy(key, result, fHasTimeout) then
+  if not fData.FindAndCopy(key, result, {updatetimeout=}true) then
     GetDefaultOrRaise(@result)
 end;
 {$else}
 var
   ndx: PtrInt; // slightly more verbose but faster than plain FindAndCopy
 begin
-  if fHasLock then
+  if fData.HasLock then
     fData.Safe.ReadLock;
-  ndx := fData.Find(key, fHasTimeout);
+  ndx := fData.Find(key, {updatetimeout=}true);
   if ndx < 0 then
     GetDefaultOrUnlockAndRaise(@result) // may ReadUnLock and raise EIKeyValue
   else
     result := TArray<TValue>(fData.Values.Value^)[ndx]; // more efficient
-  if fHasLock then
+  if fData.HasLock then
     fData.Safe.ReadUnLock;
 end;
 {$endif SMALLGENERICS}
@@ -1591,15 +1759,15 @@ function TIKeyValue<TKey, TValue>.TryGetValue(const key: TKey;
   var value: TValue): boolean;
 {$ifdef SMALLGENERICS}
 begin
-  result := fData.FindAndCopy(key, value, fHasTimeout);
+  result := fData.FindAndCopy(key, value, {updatetimeout=}true);
 end;
 {$else}
 var
   ndx: PtrInt;
 begin
-  if fHasLock then
+  if fData.HasLock then
     fData.Safe.ReadLock;
-  ndx := fData.Find(key, fHasTimeout);
+  ndx := fData.Find(key, {updatetimeout=}true);
   if ndx >= 0 then
   begin
     value := TArray<TValue>(fData.Values.Value^)[ndx];
@@ -1607,7 +1775,7 @@ begin
   end
   else
     result := false;
-  if fHasLock then
+  if fData.HasLock then
     fData.Safe.ReadUnLock;
 end;
 {$endif SMALLGENERICS}
@@ -1616,7 +1784,7 @@ function TIKeyValue<TKey, TValue>.GetValueOrDefault(const key: TKey;
   const defaultValue: TValue): TValue;
 begin
   {$ifdef SMALLGENERICS}
-  if not fData.FindAndCopy(key, result, fHasTimeout) then
+  if not fData.FindAndCopy(key, result, {updatetimeout=}true) then
   {$else}
   if not TryGetValue(key, result{%H-}) then
   {$endif SMALLGENERICS}
@@ -1628,8 +1796,12 @@ begin
   result := fData.Delete(key) >= 0;
 end;
 
-function TIKeyValue<TKey, TValue>.Extract(const key: TKey;
-  var value: TValue): boolean;
+function TIKeyValue<TKey, TValue>.RemoveSeveral(const Keys: array of TKey): PtrInt;
+begin
+  result := fData.DeleteSeveral(pointer(@Keys[0]), length(Keys));
+end;
+
+function TIKeyValue<TKey, TValue>.Extract(const key: TKey; var value: TValue): boolean;
 begin
   result := fData.FindAndExtract(key, value);
 end;
@@ -1655,7 +1827,7 @@ end;
 
 function TIKeyValue<TKey, TValue>.FindKeyIndex(const key: TKey): PtrInt;
 begin
-  result := fData.Find(key, fHasTimeout);
+  result := fData.Find(key, {updatetimeout=}true);
 end;
 
 
