@@ -138,6 +138,7 @@ type
   protected
     procedure Setup; override;
     procedure TDocVariantDepth;
+    function CompareRow(const V1, V2: variant): PtrInt;
     procedure MustacheTranslate(var English: string);
     procedure MustacheHelper(const Value: variant; out Result: variant);
     procedure XmlWalk(var p: TXmlParser; kind: TXmlToken;
@@ -1171,6 +1172,15 @@ begin
   html := mustache.RenderJson('{}', nil, TSynMustache.HelpersGetStandardList);
   check((html <> '') and
         (TextToGuid(@html[2], @Guid) <> nil));
+  CheckEqual(TSynMustache.Parse('{{Upper name}} {{Lower name}}').
+    Render(_ObjFast(['name', 'Test']), nil, TSynMustache.HelpersGetStandardList),
+    'TEST test');
+  CheckEqual(TSynMustache.Parse('{{Upper Lower name}}').
+    Render(_ObjFast(['name', 'Test']), nil, TSynMustache.HelpersGetStandardList),
+    'TEST');
+  CheckEqual(TSynMustache.Parse('{{Upper name}} {{Lower name}} {{Upper name}}').
+    Render(_ObjFast(['name', 'Test']), nil, TSynMustache.HelpersGetStandardList),
+    'TEST test TEST');
   Rtti.RegisterFromText([
     TypeInfo(TMustacheColors), __TMustacheColors,
     TypeInfo(TMustacheLOR), __TMustacheLOR]);
@@ -3221,6 +3231,9 @@ var
     check(IsValidJson(U, {strict=}true), 'strict1');
     J := RecordSaveJson(agg, TypeInfo(TAggregate));
     CheckEqual(J, U);
+    for i := 1 to length(U) - 1 do
+      Check(not RecordLoadJson(agg2, copy(U, 1, i), TypeInfo(TAggregate)),
+        'truncated');
     Finalize(agg2);
     Check(RecordLoadJsonInPlace(agg2, UniqueRawUtf8(U), TypeInfo(TAggregate)) <> nil);
     J := RecordSaveJson(agg2, TypeInfo(TAggregate));
@@ -3475,6 +3488,10 @@ var
     CheckEqual(GNest.SomeField, 'toto');
     CheckEqual(GNest.NestedObject2.FieldString, 'nested1');
     CheckEqual(GNest.NestedObject2.NestedObject.FieldString, 'nested2');
+    U := ObjectToJson(GNest);
+    Check(ObjectLoadJson(GNest, U));
+    for i := 1 to length(U) - 1 do
+      Check(not ObjectLoadJson(GNest, copy(U, 1, i)), 'truncated');
     GNest.Free;
     G3 := TDtoObject2.Create;
     U := ObjectToIni(G3);
@@ -3564,7 +3581,7 @@ var
          '[Server]'#13#10 +
          'Port = 809'#13#10 +
          'ThreadCount = 7'#13#10;
-    for i := 1 to 6 do
+    for i := 1 to 7 do
     begin
       ps := TMySettings.Create;
       try
@@ -3635,6 +3652,8 @@ var
           5:
             j := ObjectToIni(ps, 'Main', [], 0,
               [ifClassValue, ifMultiLineSections]);
+          6:
+            j := ObjectToIni(ps); // [Main] with default [Url#0] [Url#1]
         end;
       finally
         ps.Free;
@@ -3807,6 +3826,46 @@ var
     TestGetJsonField(s, v, true, false, ',', 'x');
   end;
 
+  procedure TestSingleNumber(var Value; const Json: RawUtf8; Info: PRttiInfo);
+  begin
+    Check(LoadJson(Value, Json, Info), 'LoadJson');
+    CheckEqual(SaveJson(Value, Info), Json, 'SaveJson');
+  end;
+
+  procedure SingleNumbers;
+  var
+    i32: integer;
+    i64: Int64;
+    dbl: double;
+    cur: currency;
+    enum: TSimpleEnum;
+    flags: TEnumSet;
+    ints: TIntegerDynArray;
+  begin
+    // a number alone is a valid JSON text, e.g. the body of a HTTP response
+    TestGetJsonField('12', '12', false, false, #0, #0);
+    TestGetJsonField(' -1.2e3', '-1.2e3', false, false, #0, #0);
+    TestGetJsonField('192.168.0.1', '', false, true, #0, #0); // not a number
+    i32 := 0;
+    TestSingleNumber(i32, '42', TypeInfo(integer));
+    i64 := 0;
+    TestSingleNumber(i64, '-9007199254740993', TypeInfo(Int64));
+    dbl := 0;
+    TestSingleNumber(dbl, '19.5', TypeInfo(double));
+    cur := 0;
+    TestSingleNumber(cur, '19.99', TypeInfo(currency));
+    enum := low(enum);
+    TestSingleNumber(enum, '1', TypeInfo(TSimpleEnum));
+    flags := [];
+    TestSingleNumber(flags, '3', TypeInfo(TEnumSet));
+    // those truncated contents are still refused
+    Check(not DynArrayLoadJson(ints, '[1,2,3', TypeInfo(TIntegerDynArray)));
+    CheckEqual(length(ints), 0);
+    Check(not RecordLoadJson(Cache, '{"ID":1', TypeInfo(TEntry)));
+    U := '{"one":1';
+    Check(JsonDecode(UniqueRawUtf8(U), ['one'], @V) = nil);
+  end;
+
   procedure TestJsonArrayAsCsv(const json, expected: RawUtf8);
   var
     tmp: RawUtf8;
@@ -3891,6 +3950,7 @@ begin
   TestGetJsonField('12],', '12', false, false, ']', ',');
   TestGetJsonField('1.2],', '1.2', false, false, ']', ',');
   TestGetJsonField('1.2  ],', '1.2', false, false, ']', ',');
+  SingleNumbers;
   TestGetJsonField('"123"},false', '123', true, false, '}', ',');
   TestGetJsonField('"1\\3"},false', '1\3', true, false, '}', ',');
   TestGetJsonField('"1\r\n"},false', '1'#13#10, true, false, '}', ',');
@@ -3976,6 +4036,15 @@ begin
     mormot.core.text.HexToBin('eaaf8deaaf8d'), true, false, ',', 'x');
   // Unicode zero surrounded by regular characters
   TestGetJsonField('"a\u0000b\u0000c",x', 'a?b?c', true, false, ',', 'x');
+  // jsonNoEscapeUnicode should keep \u0022 and \u005c escaped
+  J := '{"size\u0022":"12\u0022 x","path":"C:\u005ctemp\u005Cnotes"}';
+  U := JsonReformat(J, jsonNoEscapeUnicode);
+  Check(IsValidJson(U, {strict=}true));
+  CheckEqual(U, '{"size\"":"12\" x","path":"C:\\temp\\notes"}');
+  CheckEqual(JsonReformat(U, jsonNoEscapeUnicode), U);
+  CheckEqual(JsonReformat('["\u005cu0041","\\u0041","\u0041\u000a"]',
+    jsonNoEscapeUnicode), '["\\u0041","\\u0041","A\u000a"]');
+  CheckEqual(JsonUnicodeUnEscape('12\u0022 C:\u005c'), '12" C:\', 'raw text');
   // Validate high-level JSON functions
   Check(GotoEndOfJsonString(PUtf8Char(PAnsiChar('"toto"'))) = '"');
   Check(GotoEndOfJsonString(PUtf8Char(PAnsiChar('"toto",'))) = '",');
@@ -6072,7 +6141,7 @@ end;
 
 procedure TTestCoreProcess._IDocAny;
 var
-  l, l2, l3: IDocList;
+  l, l2, l3, l4: IDocList;
   i, n, num: integer;
   d, d2, d3: IDocDict;
   darr: IDocDicts;
@@ -6556,6 +6625,17 @@ begin
   d.Sort; // sort by key names
   CheckEqual(d.Json, '{"one":1,"three":[5,6,7,"huit"],"two":2}');
   CheckEqual(d.I['two'], 2); // faster O(log(n)) lookup after Sort
+  d.Update(DocDict(['four', 4]));
+  Check(d.Exists('four'), 'update dict');
+  d.Sort;
+  d.Update(['five', 5]);
+  Check(d.Exists('five'), 'update array');
+  d.Sort;
+  d.Merge(DocDict(['six', 6]));
+  Check(d.Exists('six'), 'merge');
+  d.Sort;
+  d.Json := '{"z":1,"a":2}';
+  Check(d.Exists('a'), 'json');
   CheckEqual(l2.Json, '[{"a":0,"b":20},{},{"a":2,"b":22}]', 'd copy');
   l3 := l2.Reduce(['a', 'b']);
   CheckEqual(l3.Json, '[{"a":0,"b":20},{"a":2,"b":22}]');
@@ -6580,6 +6660,11 @@ begin
   l3.Extend(['tobeignored']);
   CheckEqual(l3.Json, '[{"b":20},{"b":22},"tobeignored"]');
   CheckEqual(l2.Json, '[{"a":0,"b":20},{"a":2,"b":22},{"b":20},{"b":22}]');
+  l4 := DocList;
+  l4.Extend(l3); // should not share its values, even if void
+  l4.Reverse;
+  CheckEqual(l4.Json, '["tobeignored",{"b":22},{"b":20}]');
+  CheckEqual(l3.Json, '[{"b":20},{"b":22},"tobeignored"]');
   CheckEqual(DocDict('{a:3,b:1,c:4}').Reduce(['b']).Json, '{"b":1}');
   CheckEqual(DocDict('{a:3,b:1,c:4}').Reduce(['c', 'b']).Json, '{"c":4,"b":1}');
   CheckEqual(DocDict('{a:3,b:1,c:4}').Reduce(['d', 'a']).Json, '{"a":3}');
@@ -6665,6 +6750,16 @@ begin
   d.Update(d2, {onlymissing=}true);
   CheckEqual(d.Json, '{"name":"Mustermann","address":{"city":"Musterstadt",' +
     '"street":"Lindenallee"},"surname":"Max"}');
+  d := d3.Copy;
+  d.Value^.AddOrUpdateFrom(d2.AsVariant, {onlymissing=}true);
+  CheckEqual(d.Json, '{"name":"Mustermann","address":{"city":"Musterstadt",' +
+    '"street":"Lindenallee"},"surname":"Max"}');
+  d := DocDict;
+  d.Update(d2); // should not share its values, even if void
+  d.U['surname'] := 'Tom';
+  d.Sort;
+  CheckEqual(d.Json, '{"address":{"postal_code":"12345"},"surname":"Tom"}');
+  CheckEqual(d2.Json, '{"surname":"Max","address":{"postal_code":"12345"}}');
   one := _Json('{postal_code:"12345"}');
   d := d3.Copy;
   d.Update('address', one);
@@ -7937,6 +8032,11 @@ type
     df56, df57, df58, df59, df60, df61, df62, df63);
   TDocWideFlags = set of TDocWideFlag;
 
+function TTestCoreProcess.CompareRow(const V1, V2: variant): PtrInt;
+begin
+  result := VariantCompare(V1, V2);
+end;
+
 procedure TTestCoreProcess._TDocVariant;
 
   procedure CheckBulkDelete;
@@ -8041,6 +8141,94 @@ procedure TTestCoreProcess._TDocVariant;
       doc.Clear;
       copydoc.Clear;
     end;
+  end;
+
+  procedure CheckSharedNames;
+  var
+    doc: TDocVariantData;
+    v1, v2: variant;
+    i: PtrInt;
+
+    procedure CheckCopy(const Expected: RawUtf8);
+    begin
+      CheckEqual(_Safe(v2)^.ToJson, Expected);
+      CheckEqual(_Safe(v1)^.ToJson, '{"p.c":3,"p.a":1,"p.b":2}', 'source');
+      v2 := v1;
+    end;
+
+    procedure CheckInPlace(const Expected: RawUtf8);
+    begin
+      CheckEqual(_Safe(v1)^.ToJson, Expected);
+      CheckEqual(_Safe(v2)^.ToJson, Expected);
+      Check(pointer(_Safe(v1)^.Names) = pointer(_Safe(v2)^.Names), 'names');
+      Check(pointer(_Safe(v1)^.Values) = pointer(_Safe(v2)^.Values), 'values');
+    end;
+
+  begin
+    // a copy by value shares Names[] with its source, but not Values[]
+    v1 := _Json('{"p.c":3,"p.a":1,"p.b":2}');
+    v2 := v1;
+    _Safe(v2)^.SortByName;
+    CheckCopy('{"p.a":1,"p.b":2,"p.c":3}');
+    _Safe(v2)^.SortByValue(nil, {reversed=}true);
+    CheckCopy('{"p.c":3,"p.b":2,"p.a":1}');
+    _Safe(v2)^.SortByRow(CompareRow);
+    CheckCopy('{"p.a":1,"p.b":2,"p.c":3}');
+    _Safe(v2)^.Reverse;
+    CheckCopy('{"p.b":2,"p.a":1,"p.c":3}');
+    CheckEqual(_Safe(v2)^.Rename(TRawUtf8DynArrayFrom(['p.a']),
+      TRawUtf8DynArrayFrom(['p.d'])), 1);
+    CheckCopy('{"p.c":3,"p.d":1,"p.b":2}');
+    Check(_Safe(v2)^.FlattenAsNestedObject('p'));
+    CheckCopy('{"p":{"c":3,"a":1,"b":2}}');
+    // Values[] may also be shared, but not with the source
+    doc.InitArrayFromObjectValues(v2);
+    _Safe(v2)^.SortByName;
+    CheckCopy('{"p.a":1,"p.b":2,"p.c":3}');
+    doc.Clear;
+    // copies by reference share both, so are modified in-place
+    v1 := _JsonFast('{"p.c":3,"p.a":1,"p.b":2}');
+    v2 := v1;
+    _Safe(v2)^.SortByName;
+    CheckInPlace('{"p.a":1,"p.b":2,"p.c":3}');
+    _Safe(v2)^.SortByValue(nil, {reversed=}true);
+    CheckInPlace('{"p.c":3,"p.b":2,"p.a":1}');
+    _Safe(v2)^.Reverse;
+    CheckInPlace('{"p.a":1,"p.b":2,"p.c":3}');
+    CheckEqual(_Safe(v2)^.Rename(TRawUtf8DynArrayFrom(['p.a']),
+      TRawUtf8DynArrayFrom(['p.d'])), 1);
+    CheckInPlace('{"p.d":1,"p.b":2,"p.c":3}');
+    Check(_Safe(v2)^.FlattenAsNestedObject('p'));
+    CheckEqual(_Safe(v2)^.ToJson, '{"p":{"d":1,"b":2,"c":3}}');
+    CheckEqual(_Safe(v1)^.ToJson, '{"p.d":1,"p.b":2,"p.c":3}');
+    // Names[] are also shared between all rows of a resultset
+    Check(doc.InitArrayFromResults(
+      '[{"b":2,"a":1},{"b":4,"a":3},{"b":6,"a":5}]', JSON_FAST));
+    v2 := doc.Values[1]; // by reference
+    _Safe(v2)^.SortByName;
+    CheckEqual(_Safe(v2)^.ToJson, '{"a":3,"b":4}');
+    CheckEqual(doc.ToJson, '[{"b":2,"a":1},{"b":4,"a":3},{"b":6,"a":5}]');
+    for i := 0 to doc.Count - 1 do
+      _Safe(doc.Values[i])^.SortByName;
+    CheckEqual(doc.ToJson, '[{"a":1,"b":2},{"a":3,"b":4},{"a":5,"b":6}]');
+    // insert into a copy, with enough capacity in Names[]
+    doc.Clear;
+    doc.Init(JSON_[mDefault], dvObject);
+    for i := 1 to 5 do
+      doc.AddValue(SmallUInt32Utf8[i], i);
+    Check(doc.Delete('5'));
+    v1 := variant(doc);
+    v2 := v1;
+    CheckEqual(_Safe(v2)^.AddValue('0', 0, {owned=}false, {index=}0), 0);
+    CheckEqual(_Safe(v2)^.ToJson, '{"0":0,"1":1,"2":2,"3":3,"4":4}');
+    CheckEqual(_Safe(v1)^.ToJson, '{"1":1,"2":2,"3":3,"4":4}');
+    // GetNames from a copy should not truncate the Names[] of its source
+    v2 := variant(doc);
+    CheckEqual(RawUtf8ArrayToCsv(_Safe(v2)^.GetNames), '1,2,3,4');
+    if CheckEqual(length(doc.Names), doc.Capacity) then
+      doc.NewItem(pointer(SmallUInt32Utf8[6]), 1)^ := 6;
+    CheckEqual(doc.ToJson, '{"1":1,"2":2,"3":3,"4":4,"6":6}');
+    CheckEqual(_Safe(v2)^.ToJson, '{"1":1,"2":2,"3":3,"4":4}');
   end;
 
   procedure CheckSetFromBooleans;
@@ -8561,6 +8749,7 @@ var
 begin
   CheckSetFromBooleans;
   CheckBulkDelete;
+  CheckSharedNames;
   Check(GetBoolean('true'));
   Check(GetBoolean('TRue'));
   Check(GetBoolean('yes'));
@@ -9059,6 +9248,7 @@ begin
   check(not Doc.FlattenAsNestedObject('wrong'));
   CheckEqual(Doc.ToJson, '{"p.a1":5,"p.a2":"dfasdfa"}');
   check(Doc.FlattenAsNestedObject('p'));
+  check(Doc.Exists('p'));
   CheckEqual(Doc.ToJson, '{"p":{"a1":5,"a2":"dfasdfa"}}');
   check(not Doc.FlattenAsNestedObject('p'));
   Doc.Clear;
@@ -10600,7 +10790,7 @@ type
 
 const
   // golden cases, covering the I/O matrix of spec-yaml-support.md
-  GOLDEN: array[0..36] of TYamlGoldenCase = (
+  GOLDEN: array[0..46] of TYamlGoldenCase = (
     (Name: 'empty-flow-map';
      Yaml: '{}';
      ExpectedJson: '{}'),
@@ -10725,18 +10915,58 @@ const
      Yaml: 'k: |2'#10'      line1'#10'    line2';
      ExpectedJson: '{"k":"    line1\n  line2\n"}'),
     (Name: 'folded-explicit-indent';
-     // ">2" sibling of "|2" for folded style: same indent rule applies and
-     // line-break -> space folding still works. After stripping blockIndent=2,
-     // line1 is "    one" (4 spaces) and line2 is "  two" (2 spaces); folding
-     // injects a single space between them, yielding 3 spaces mid-output.
+     // ">2" sibling of "|2" for folded style: same indent rule applies. After
+     // stripping blockIndent=2, both lines still start with a space, so their
+     // line break is not folded (YAML 1.2 section 8.1.3)
      Yaml: 'k: >2'#10'      one'#10'    two';
-     ExpectedJson: '{"k":"    one   two\n"}'),
+     ExpectedJson: '{"k":"    one\n  two\n"}'),
     (Name: 'explicit-indent-varying-depth';
      // real GitHub REST octocat shape: content lines vary from deeper
      // to shallower but all >= parent+2; auto-detect would truncate at
      // the second line because its indent is less than the first line.
      Yaml: 'v: |2'#10'       A'#10'      B'#10'       C';
      ExpectedJson: '{"v":"     A\n    B\n     C\n"}'),
+    (Name: 'literal-blank-lines';
+     // n blank lines are n+1 line feeds: only a folded block drops the first
+     Yaml: 'k: |'#10'  a'#10#10'  b'#10#10#10'  c'#10#10'j: 1';
+     ExpectedJson: '{"k":"a\n\nb\n\n\nc\n","j":1}'),
+    (Name: 'block-trailing-spaces';
+     // e.g. two trailing spaces are a line break in Markdown
+     Yaml: 'k: |'#10'  a  '#10'  b '#10'j: >-  '#10'  c '#10'  d  '#10'i: 1  ';
+     ExpectedJson: '{"k":"a  \nb \n","j":"c  d  ","i":1}'),
+    (Name: 'literal-leading-blank-line';
+     Yaml: 'k: |'#10' '#10'  a'#10'j: 1';
+     ExpectedJson: '{"k":"\na\n","j":1}'),
+    (Name: 'literal-leading-hash';
+     // inside a block scalar, a # line is some content and not a comment
+     Yaml: 'run: |'#10'  #!/bin/sh'#10'  # first step'#10'  make'#10 +
+           '# comment'#10'text: >-'#10'  # Title'#10#10'  body';
+     ExpectedJson: '{"run":"#!/bin/sh\n# first step\nmake\n",' +
+       '"text":"# Title\nbody"}'),
+    (Name: 'literal-keep-chomp';
+     Yaml: 'k: |+'#10'  a'#10#10#10'j: |+'#10#10'i: 1';
+     ExpectedJson: '{"k":"a\n\n\n","j":"\n","i":1}'),
+    (Name: 'block-spaces-only-line';
+     // spaces after the block indentation are some content
+     Yaml: 'k: |'#10'  a'#10'    '#10'  b'#10' '#10 +
+           'j: >'#10'  c'#10'   '#10'  d';
+     ExpectedJson: '{"k":"a\n  \nb\n","j":"c\n \nd\n"}'),
+    (Name: 'folded-more-indented';
+     Yaml: 'k: >'#10'  usage:'#10'    get'#10'    set'#10'  see'#10'  below';
+     ExpectedJson: '{"k":"usage:\n  get\n  set\nsee below\n"}'),
+    (Name: 'folded-specification';
+     // YAML 1.2 examples 8.10 to 8.12
+     Yaml: 'k: >'#10#10' folded'#10' line'#10#10' next'#10' line'#10 +
+           '   * bullet'#10#10'   * list'#10'   * lines'#10#10 +
+           ' last'#10' line'#10#10'# Comment';
+     ExpectedJson: '{"k":"\nfolded line\nnext line\n  * bullet\n\n' +
+       '  * list\n  * lines\n\nlast line\n"}'),
+    (Name: 'empty-block';
+     Yaml: 'a: | # void'#10'b: >-'#10'c:'#10'  - |'#10'  - 1';
+     ExpectedJson: '{"a":"","b":"","c":["",1]}'),
+    (Name: 'empty-block-at-end';
+     Yaml: 'a: 1'#10'b: |';
+     ExpectedJson: '{"a":1,"b":""}'),
     (Name: 'nested-compact-seq-of-seq';
      // YAML 1.2 compact nested block-seq: "- - X" on one physical line
      // starts a new inner seq at (outer Indent + 2); following lines at
@@ -10764,7 +10994,7 @@ const
      ExpectedJson: '{"k":["it''s","x\"y"]}')
   );
 
-  ERRORS: array[0..21] of TYamlGoldenCase = (
+  ERRORS: array[0..22] of TYamlGoldenCase = (
     (Name: 'quoted-double-json-injection';
      Yaml: 'user: "x","admin":true,"y":"z"';
      ExpectedJson: ''),
@@ -10798,6 +11028,9 @@ const
     (Name: 'explicit-indent-zero';
      // YAML 1.2 §8.1.1.1 forbids 0 as an explicit indent indicator
      Yaml: 'k: |0'#10'  x';
+     ExpectedJson: ''),
+    (Name: 'block-scalar-unexpected-text';
+     Yaml: 'python: >=3.8'#10'os: linux';
      ExpectedJson: ''),
     // Embedded #0 is forbidden anywhere in the YAML input buffer
     (Name: 'nul-float';
@@ -10882,6 +11115,57 @@ begin
 end;
 
 procedure TTestCoreProcess.YamlRoundtrip;
+
+  procedure PlainScalars;
+  const
+    // plain scalars as YAML, and their expected JSON
+    PLAIN: array[0..8, boolean] of RawUtf8 = (
+      ('a: True'#10'b: FALSE'#10'c: [TRUE, False, Trueman, Falsely]',
+       '{"a":true,"b":false,"c":[true,false,"Trueman","Falsely"]}'),
+      ('What''s new: 3 # it''s new'#10'19" rack: don''t # "do"',
+       '{"What''s new":3,"19\" rack":"don''t"}'),
+      ('- user''s name: it''s me'#10'- "a: b" : ''c # d'' # e',
+       '[{"user''s name":"it''s me"},{"a: b":"c # d"}]'),
+      ('- say "hello: world"', '[{"say \"hello":"world\""}]'),
+      ('--- # comment'#10'a: ...'#10'b:'#10'  - ---'#10'  - ...',
+       '{"a":"...","b":["---","..."]}'),
+      // the text may start below its key
+      ('a:'#10'  one'#10'  two'#10'b: 1', '{"a":"one two","b":1}'),
+      ('a:'#10'  "one'#10'  two'#10'  three"'#10'b: 1',
+       '{"a":"one two three","b":1}'),
+      ('- a:'#10'    one, isn''t'#10'    it?'#10'-'#10'  two'#10'  three',
+       '[{"a":"one, isn''t it?"},"two three"]'),
+      ('one'#10'two', '"one two"'));
+    // texts which should be read back as such
+    TEXT: array[0..8] of RawUtf8 = (
+      'True', 'FALSE', 'C:', '^docs:', '...', '---', 'What''s up?', '19" rack',
+      'it''s # not');
+  var
+    i: PtrInt;
+    doc: TDocVariantData;
+    json, yaml: RawUtf8;
+  begin
+    for i := 0 to high(PLAIN) do
+    begin
+      CheckUtf8(TryYamlToJson(PLAIN[i, false], json), PLAIN[i, false]);
+      CheckEqual(json, PLAIN[i, true], PLAIN[i, false]);
+    end;
+    YamlExpectRaise(' for a second document', 'a: 1'#10'--- # next'#10'b: 2');
+    yaml := ' "a # b"  # c';
+    YamlStripLineComment(yaml);
+    CheckEqual(yaml, ' "a # b"');
+    for i := 0 to high(TEXT) do
+    begin
+      doc.InitObject([
+        TEXT[i], TEXT[i],
+        'list',  _ArrFast([TEXT[i], i])], JSON_FAST);
+      yaml := VariantToYaml(variant(doc));
+      CheckUtf8(TryYamlToJson(yaml, json), yaml);
+      CheckEqual(json, doc.ToJson, yaml);
+      doc.Clear;
+    end;
+  end;
+
 var
   i: PtrInt;
   doc1, doc2: TDocVariantData;
@@ -10905,6 +11189,7 @@ begin
     doc1.Clear;
     doc2.Clear;
   end;
+  PlainScalars;
 end;
 
 procedure TTestCoreProcess.YamlErrorCases;
@@ -11840,6 +12125,55 @@ type
       read fName write fName;
   end;
 
+  TIniRule = class(TSynPersistent)
+  protected
+    fName: RawUtf8;
+    fInfo: RawUtf8;
+  published
+    property Name: RawUtf8
+      read fName write fName;
+    property Info: RawUtf8
+      read fInfo write fInfo;
+  end;
+  TIniRuleObjArray = array of TIniRule;
+
+  TIniRoute = class(TSynAutoCreateFields)
+  protected
+    fName: RawUtf8;
+    fFirst: TIniRule;
+    fRules: TIniRuleObjArray;
+  published
+    property Name: RawUtf8
+      read fName write fName;
+    property First: TIniRule
+      read fFirst;
+    property Rules: TIniRuleObjArray
+      read fRules;
+  end;
+  TIniRouteObjArray = array of TIniRoute;
+
+  TIniRulesTest = class(TSynJsonFileSettings)
+  protected
+    fRules: TIniRuleObjArray;
+  published
+    property Rules: TIniRuleObjArray
+      read fRules;
+  end;
+
+  TIniRoutesTest = class(TIniRulesTest)
+  protected
+    fName: RawUtf8;
+    fRoutes: TIniRouteObjArray;
+    fDefault: TIniRoute;
+  published
+    property Name: RawUtf8
+      read fName write fName;
+    property Routes: TIniRouteObjArray
+      read fRoutes;
+    property Default: TIniRoute
+      read fDefault;
+  end;
+
 function TSettingsFileTest.AfterLoad(const aText: RawUtf8): boolean;
 begin
   if fRejectLoad then
@@ -11891,6 +12225,11 @@ const
         RejectLoad;
         Check(not a.SaveIfNeeded, 'malformed INI header');
         CheckEqual(StringFromFile(fn), '[Other]'#10'Name=keep'#10'[Main'#10'Port=81');
+        Check(FileFromString('[Name]'#10'a'#10'b'#10'[Main]'#10, fn));
+        a.fRejectLoad := true;
+        RejectLoad;
+        Check(not a.SaveIfNeeded, 'rejected with a void INI section');
+        a.fRejectLoad := false;
       end;
       if Ext = 'toml' then
         a.SettingsOptions := [fsoWriteIni, fsoWriteYaml, fsoWriteHjson];
@@ -11963,9 +12302,158 @@ const
     end;
   end;
 
+  procedure CheckIniArrays;
+  var
+    a: TIniRoutesTest;
+    b: TIniRulesTest;
+    fn: TFileName;
+    ini: RawUtf8;
+
+    procedure Load(const Expected: RawUtf8);
+    begin
+      a.Free;
+      a := TIniRoutesTest.Create;
+      Check(a.LoadFromFile(fn));
+      a.Name := TrimRight(a.Name); // as ObjectToIni() with multi-line text
+      CheckEqual(ObjectToJson(a, [woDontStoreVoid]), Expected);
+    end;
+
+    procedure SaveAndLoad(const Expected: RawUtf8);
+    begin
+      Check(a.SaveIfNeeded, 'save');
+      Check(not a.SaveIfNeeded, 'saved');
+      Load(Expected);
+      Check(not a.SaveIfNeeded, 'loaded');
+    end;
+
+    procedure AddRule(var Rules: TIniRuleObjArray; const Name: RawUtf8);
+    var
+      rule: TIniRule;
+    begin
+      rule := TIniRule.Create;
+      rule.Name := Name;
+      ObjArrayAdd(Rules, rule);
+    end;
+
+    procedure AddRoute(const Name: RawUtf8);
+    var
+      route: TIniRoute;
+    begin
+      route := TIniRoute.Create;
+      route.Name := Name;
+      ObjArrayAdd(a.fRoutes, route);
+    end;
+
+    function Entry(const Section, Name: RawUtf8): RawUtf8;
+    begin
+      result := FindIniEntry(RawUtf8FromFile(fn), Section, Name);
+    end;
+
+  begin
+    Rtti.RegisterObjArrays([
+      TypeInfo(TIniRuleObjArray), TIniRule,
+      TypeInfo(TIniRouteObjArray), TIniRoute]);
+    fn := TemporaryFileName(WorkDir, 'test-settings-arrays', 'ini');
+    a := nil;
+    b := nil;
+    try
+      // sections named by hand should be updated, not duplicated
+      Check(FileFromString('[Routes-my.name]'#10'Name=1'#10'[Main]'#10 +
+        '[Routes two]'#10'Name=2'#10'[Routes-notes]'#10'Text=keep'#10 +
+        '[Rules-main]'#10'Name=m'#10'[Default]'#10'Name=def'#10 +
+        '[Default.Rules-x]'#10'; comment'#10'Name=x'#10'Info='#10, fn));
+      Load('{"Rules":[{"Name":"m"}],"Routes":[{"Name":"1"},{"Name":"2"}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"x"}]}}');
+      a.Routes[1].Name := '2b';
+      a.Default.Rules[0].Name := 'y';
+      SaveAndLoad('{"Rules":[{"Name":"m"}],' +
+        '"Routes":[{"Name":"1"},{"Name":"2b"}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"y"}]}}');
+      CheckEqual(Entry('Routes two', 'Name'), '2b');
+      CheckEqual(GetSectionContent(RawUtf8FromFile(fn), 'Default.Rules-x'),
+        '; comment'#10'Name=y'#10'Info='#10);
+      // the items of a nested array are not items of the main array
+      ObjArrayClear(a.fRules);
+      AddRule(a.Routes[0].fRules, 'r1');
+      AddRule(a.Routes[0].fRules, 'r2');
+      SaveAndLoad(
+        '{"Routes":[{"Name":"1","Rules":[{"Name":"r1"},{"Name":"r2"}]},' +
+        '{"Name":"2b"}],"Default":{"Name":"def","Rules":[{"Name":"y"}]}}');
+      // removed items should not come back, nor their nested items
+      ObjArrayDelete(a.Routes[0].fRules, 0);
+      ObjArrayClear(a.Default.fRules);
+      SaveAndLoad('{"Routes":[{"Name":"1","Rules":[{"Name":"r2"}]},' +
+        '{"Name":"2b"}],"Default":{"Name":"def"}}');
+      ObjArrayDelete(a.fRoutes, 0);
+      AddRule(a.Routes[0].fRules, 'r3');
+      a.Routes[0].First.Name := 'c'#10'd'; // multi-line text in its own section
+      AddRule(a.Default.fRules, 'z');
+      SaveAndLoad('{"Routes":[{"Name":"2b","First":{"Name":"c\nd\n\n"},' +
+        '"Rules":[{"Name":"r3"}]}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"z"}]}}');
+      ObjArrayClear(a.fRoutes);
+      SaveAndLoad('{"Default":{"Name":"def","Rules":[{"Name":"z"}]}}');
+      AddRoute('new');
+      SaveAndLoad('{"Routes":[{"Name":"new"}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"z"}]}}');
+      CheckEqual(Entry('Routes-notes', 'Text'), 'keep');
+      // the nested object has its own Name, even if the main one is multi-line
+      a.Name := 'a'#10'b';
+      SaveAndLoad('{"Name":"a\nb","Routes":[{"Name":"new"}],' +
+        '"Default":{"Name":"def","Rules":[{"Name":"z"}]}}');
+      // [Default.Info] if [Default.First] is stored as First.Name=
+      a.Default.First.Info := 'e'#10'f';
+      Check(FileFromString(ObjectToIni(a, 'Main', [], 0,
+        [ifClassValue, ifMultiLineSections, ifArraySection]), fn));
+      Load('{"Name":"a\nb","Routes":[{"Name":"new"}],"Default":' +
+        '{"Name":"def","First":{"Info":"e\nf\n\n"},"Rules":[{"Name":"z"}]}}');
+      // inlined JSON is replaced by its own sections
+      Check(FileFromString(
+        '[Main]'#10'Routes=[{"Name":"6"},{"Name":"7"}]'#10, fn));
+      Load('{"Routes":[{"Name":"6"},{"Name":"7"}]}');
+      SaveAndLoad('{"Routes":[{"Name":"6"},{"Name":"7"}]}');
+      // keep any section which was not loaded: here [Default] is missing
+      Check(FileFromString('[Main]'#10'[Routes-one]'#10'Name=1'#10 +
+        '[Default.Rules-x]'#10'Name=x'#10'Info='#10, fn));
+      Load('{"Routes":[{"Name":"1"}]}');
+      a.Routes[0].Name := '1b';
+      Check(a.SaveIfNeeded);
+      a.Routes[0].Name := '1c';
+      SaveAndLoad('{"Routes":[{"Name":"1c"}],' +
+        '"Default":{"Rules":[{"Name":"x"}]}}');
+      // [Main] is void when there is only an array with no item
+      DeleteFile(fn);
+      b := TIniRulesTest.Create;
+      Check(not b.LoadFromFile(fn));
+      Check(b.SaveIfNeeded);
+      Check(b.LoadFromFile(fn), 'void');
+      Check(FileFromString(
+        RawUtf8FromFile(fn) + '[Other]'#10'Name=keep'#10, fn));
+      Check(b.LoadFromFile(fn), 'void with other sections');
+      AddRule(b.fRules, 'first');
+      Check(b.SaveIfNeeded);
+      ObjArrayClear(b.fRules);
+      Check(b.LoadFromFile(fn));
+      CheckEqual(ObjectToJson(b, [woDontStoreVoid]),
+        '{"Rules":[{"Name":"first"}]}');
+      CheckEqual(Entry('Other', 'Name'), 'keep');
+      Check(FileFromString('[Main]'#10'unknown=1'#10, fn));
+      Check(not b.LoadFromFile(fn), 'not void');
+    finally
+      b.Free;
+      a.Free;
+      DeleteFile(fn);
+    end;
+    ini := '[a]'#10'[b]'#10'c=1'#10;
+    Check(not DeleteSection(ini, 'a', {header=}false), 'already void');
+    Check(DeleteSection(ini, 'a'), 'void first section');
+    CheckEqual(ini, '[b]'#10'c=1'#10);
+  end;
+
 var
   s: TSettingsFileTest;
 begin
+  CheckIniArrays;
   // loading must not overwrite the original file
   CheckFile('json', BADJSON, GOODJSON);
   CheckFile('jsonc', BADJSON, GOODJSON);

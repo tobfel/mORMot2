@@ -3220,7 +3220,8 @@ type
     // e.g. to tune the default mapping made by this method
     function AutoMap: PRttiMap;
     /// map two fields by name
-    // - if any field A or B name is '', this field will be ignored
+    // - if any field A or B name is '', this field will be ignored by ToA/ToB
+    // - replace any previous mapping of those fields, e.g. as made by AutoMap
     // - returns self to continue manual calls to Map() in a fluent interface
     function Map(const A, B: RawUtf8): PRttiMap; overload;
     /// map fields by A,B pairs of names
@@ -6676,12 +6677,10 @@ var
 begin
   getter := TGetRttiInterface.Create;
   try
-    getter.AddMethodsFromTypeInfo(pointer(aTypeInfo));
-    // Level was incremented from the farthest ancestor: make it 0 for the
-    // methods of aTypeInfo itself, as documented for TRttiMethod
+    getter.AddMethodsFromTypeInfo(pointer(aTypeInfo));    
     m := pointer(getter.Definition.Methods);
-    for n := 1 to getter.MethodCount do
-    begin
+    for n := 1 to getter.MethodCount do 
+    begin // Level was incremented from the farthest ancestor
       m^.HierarchyLevel := getter.Level - m^.HierarchyLevel;
       inc(m);
     end;
@@ -7123,10 +7122,16 @@ end;
 
 function DynArrayNew(Dest: PPointer; Count, ItemSize: PtrInt): pointer;
 begin
-  result := AllocMem(Count * ItemSize +  SizeOf(TDynArrayRec));
-  PDynArrayRec(result)^.refCnt := 1;
-  PDynArrayRec(result)^.length := Count;
-  inc(PDynArrayRec(result));
+  if (Count < 0) or
+     (ItemSize <= 0) then
+    result := nil // paranoid - prefer GPF to wrong allocation
+  else
+  begin
+    result := AllocMem(Count * ItemSize +  SizeOf(TDynArrayRec));
+    PDynArrayRec(result)^.refCnt := 1;
+    PDynArrayRec(result)^.length := Count;
+    inc(PDynArrayRec(result));
+  end;
   Dest^ := result;
 end;
 
@@ -8164,9 +8169,9 @@ end;
 function TRttiCustomProp.GetValueText(Data: pointer): RawUtf8;
 begin
   if (Prop = nil) or
-     (OffsetSet >= 0) then
+     (OffsetGet >= 0) then
     // direct retrieve value from memory (classes and records)
-    Value.ValueGetText(PAnsiChar(Data) + OffsetSet, result)
+    Value.ValueGetText(PAnsiChar(Data) + OffsetGet, result)
   else
     // need a class property getter
     result := Prop.GetValueText(Data);
@@ -9496,12 +9501,12 @@ begin
   else
   case Parser of
     ptCurrency:
-      PInt64(Data)^ := StrToCurr64(pointer(Text)); // no temp Double conversion
+      PInt64(Data)^ := StrToCurr64Exp(pointer(Text)); // no temp Double
     ptRawUtf8:
       PRawUtf8(Data)^ := Text; // very common case
     ptGuid:
       if Text = '' then
-        FillZero(PHash128(@result)^)
+        FillZero(PHash128(Data)^)
       else
         result := RawUtf8ToGuid(Text, PGuid(Data)^);
     else if Cache.Kind = rkFloat then
@@ -10787,8 +10792,29 @@ begin
 end;
 
 function TRttiMap.Map(const A, B: RawUtf8): PRttiMap;
+var
+  ndxA, ndxB: PtrInt;
+  p: PRttiCustomProp;
 begin
-  result := _Map(aRtti.Props.FindIndex(A), bRtti.Props.FindIndex(B));
+  ndxA := aRtti.Props.FindIndex(A);
+  ndxB := bRtti.Props.FindIndex(B);
+  if (ndxA >= 0) and
+     ((ndxB >= 0) or
+      (B = '')) then
+  begin
+    p := a2b[ndxA];
+    if p <> nil then // reset the opposite direction, e.g. as set by AutoMap
+      b2a[(PtrUInt(p) - PtrUInt(bRtti.Props.List)) div SizeOf(p^)] := nil;
+  end;
+  if (ndxB >= 0) and
+     ((ndxA >= 0) or
+      (A = '')) then
+  begin
+    p := b2a[ndxB];
+    if p <> nil then
+      a2b[(PtrUInt(p) - PtrUInt(aRtti.Props.List)) div SizeOf(p^)] := nil;
+  end;
+  result := _Map(ndxA, ndxB);
 end;
 
 function TRttiMap.Map(const ABPairs: array of RawUtf8): PRttiMap;

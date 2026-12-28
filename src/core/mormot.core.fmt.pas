@@ -683,7 +683,7 @@ function TryYamlInt(p: PUtf8Char; out V: Int64): boolean;
 function IsYamlNumber(P: PUtf8Char): boolean;
 
 /// strip an unquoted trailing "# ..." YAML comment from a scalar fragment
-// - accounts for single/double quoted spans where # is literal
+// - # is literal within a scalar which starts with a single/double quote
 procedure YamlStripLineComment(var S: RawUtf8);
 
 /// emit some text as YAML string, with JSON-escaped double-quotes if needed
@@ -1206,7 +1206,7 @@ function GetSectionContent(const Content, SectionName: RawUtf8): RawUtf8;
 // - if EraseSectionHeader is TRUE (default), then the [Section] line is also
 // deleted together with its content lines
 // - return TRUE if something was changed in Content
-// - return FALSE if [Section] doesn't exist or is already void
+// - return FALSE if [Section] doesn't exist, or is void with its header kept
 function DeleteSection(var Content: RawUtf8; const SectionName: RawUtf8;
   EraseSectionHeader: boolean = true): boolean; overload;
 
@@ -1214,7 +1214,7 @@ function DeleteSection(var Content: RawUtf8; const SectionName: RawUtf8;
 // - if EraseSectionHeader is TRUE (default), then the [Section] line is also
 // deleted together with its content lines
 // - return TRUE if something was changed in Content
-// - return FALSE if [Section] doesn't exist or is already void
+// - return FALSE if [Section] doesn't exist, or is void with its header kept
 // - SectionFirstLine may have been obtained by FindSectionFirstLine() function above
 function DeleteSection(SectionFirstLine: PUtf8Char; var Content: RawUtf8;
   EraseSectionHeader: boolean = true): boolean; overload;
@@ -1293,7 +1293,8 @@ type
   // (e.g. [mainprop.nested]) with ifClassSection feature, and/or as
   // mainprop.nested.field = value with ifClassValue
   // - nested arrays (with ifArraySection) are stored as inlined JSON or within
-  // prefixed sections like [nested-xxx] with any not azAZ_09 as xxx separator
+  // prefixed sections like [nested-xxx] with any not azAZ_09 as xxx separator -
+  // ObjectToIni() would write them as [nested#0] [nested#1] ...
   // - ifMultiLineJsonArray would parse multi-line field=[val1,... JSON arrays
   // - ifClearValues will let IniToObject() call TRttiCustomProp.ClearValue()
   // on each property
@@ -1401,6 +1402,8 @@ type
     // - will use the INI format if it was used at loading, or fsoWriteIni is
     // set; with a non-empty section name, only serialized sections are updated
     // - standalone comments and unknown keys are kept in simple INI sections
+    // - [nested-xxx] array sections are updated in their loading order, or
+    // replaced by [nested#0] [nested#1] ... if the number of items did change
     // - will use the YAML format if it was used at loading, or fsoWriteYaml is set
     // - will use TOML if it was used at loading, or if fsoWriteToml is set
     // - writing format options should be mutually exclusive; loading TOML
@@ -3527,11 +3530,27 @@ end;
 
 type
   TYamlLine = record
-    Indent: PtrInt;   // count of leading space characters
-    Content: RawUtf8; // trimmed of leading spaces and trailing \r
+    Indent: integer;   // count of leading space characters
+    Trailing: integer; // count of trailing space characters
+    Content: RawUtf8;  // trimmed of leading/trailing spaces and trailing \r
   end;
   TYamlLines = array of TYamlLine;
   PYamlLine = ^TYamlLine;
+
+function YamlGotoEndQuoted(p: PUtf8Char): PUtf8Char;
+  {$ifdef HASINLINE} inline; {$endif}
+begin
+  // quotes delimit a scalar only if it starts with them: return the ending
+  // quote (or #0 if missing), or p itself for a plain scalar
+  case p^ of
+    '''':
+      result := GotoEndOfQuotedString(p); // escaped as ''
+    '"':
+      result := GotoEndOfJsonString(p);   // escaped as \"
+  else
+    result := p;
+  end;
+end;
 
 procedure YamlStripLineComment(var S: RawUtf8);
 var
@@ -3540,24 +3559,12 @@ var
 begin
   if S = '' then
     exit;
-  p := pointer(S);
+  p := YamlGotoEndQuoted(GotoNextNotSpaceSameLine(pointer(S)));
   cut := -1;
   repeat
     case p^ of
       #0:
         break;
-      '''':
-        begin
-          p := GotoEndOfQuotedString(p);
-          if p^ <> '''' then
-            exit;
-        end;
-      '"':
-        begin
-          p := GotoEndOfJsonString(p);
-          if p^ <> '"' then
-            exit;
-        end;
       '#':
         if (p = pointer(S)) or
            ((p - 1)^ in [' ', #9]) then
@@ -3584,6 +3591,19 @@ begin
   result := (PWord(p)^ = ord('~')) or
             ((PInteger(p)^ and $DFDFDFDF = NULL_HI) and
              (p[4] = #0));
+end;
+
+function IsYamlBoolean(p: PUtf8Char): boolean;
+  {$ifdef HASINLINE} inline; {$endif}
+var
+  c: integer;
+begin
+  // case-insensitive: YAML 1.2 has true True TRUE false False FALSE
+  c := PInteger(p)^ and $DFDFDFDF;
+  result := ((c = TRUE_HI) and
+             (p[4] = #0)) or
+            ((c = FALSE_HI) and
+             (PWord(p + 4)^ and $FFDF = ord('E')));
 end;
 
 function IsYamlNumber(P: PUtf8Char): boolean;
@@ -3714,22 +3734,12 @@ var
 begin
   p := pointer(S);
   if p <> nil then
+  begin
+    p := YamlGotoEndQuoted(p);
     repeat
       case p^ of
         #0:
           break;
-        '''':
-          begin
-            p := GotoEndOfQuotedString(p);
-            if p^ = #0 then
-              break;
-          end;
-        '"':
-          begin
-            p := GotoEndOfJsonString(p);
-            if p^ = #0 then
-              break;
-          end;
         '#':
           if (p = pointer(S)) or
              ((p - 1)^ in [' ', #9]) then
@@ -3743,6 +3753,7 @@ begin
       end;
       inc(p);
     until false;
+  end;
   result := -1;
 end;
 
@@ -3802,7 +3813,7 @@ function YamlMultiDocument(p: PUtf8Char): boolean;
   {$ifdef HASINLINE} inline; {$endif}
 var
   c: cardinal;
-begin // caller should have ensured length=3
+begin // caller should have ensured length >= 3
   c := PCardinal(p)^ and $ffffff;
   result := (c = ord('-') + ord('-') shl 8 + ord('-') shl 16) or
             (c = ord('.') + ord('.') shl 8 + ord('.') shl 16);
@@ -3904,10 +3915,7 @@ end;
 
 function TYamlToJson.SkipQuoted(LineIdx: integer; p: PUtf8Char): PUtf8Char;
 begin
-  if p^ = '''' then // p^ = " or ' at calling
-    result := GotoEndOfQuotedString(p)  // escaped as ''
-  else
-    result := GotoEndOfJsonString(p);   // escaped as \"
+  result := YamlGotoEndQuoted(p); // p^ = " or ' at calling
   if result^ <> p^ then
     ErrorFmt(LineIdx, 'missing ending % quote', [p^]);
   inc(result); // return the position after ending quote
@@ -3932,9 +3940,6 @@ begin
     '!':
       Error(LineIdx, 'explicit YAML tags (!...) are not supported');
   end;
-  if (PStrLen(p - _STRLEN)^ = 3) and
-     YamlMultiDocument(p) then
-    Error(LineIdx, 'multi-document streams are not supported');
 end;
 
 procedure TYamlToJson.EmitKey(const K: RawUtf8; LineIdx: integer);
@@ -3982,11 +3987,12 @@ begin
   CheckUnsupportedScalar(LineIdx, pointer(s));
   if IsYamlNull(pointer(s)) then
     fOut.AddNull
+  else if IsYamlBoolean(pointer(s)) then
+    fOut.Add(s[1] in ['t', 'T'])            // normalized True TRUE False FALSE
   else if TryYamlInt(pointer(s), ival) then
     fOut.Add(ival)                          // normalized 0x 0o integers
-  else if IsBooleanJson(pointer(s)) or
-          IsNumberJson(pointer(s)) then
-    fOut.AddString(s)                       // valid JSON number or boolean
+  else if IsNumberJson(pointer(s)) then
+    fOut.AddString(s)                       // valid JSON number
   else
     fOut.AddJsonString(s);                  // as JSON "string"
 end;
@@ -4007,95 +4013,60 @@ procedure TYamlToJson.EmitCollectBlockScalar(MinIndent, ExplicitIndent: integer;
   Folded, Chomp: AnsiChar);
 var
   blockIndent, blankRun: integer;
-  prevWasContent: boolean;
+  hasContent, spaced, prevSpaced: boolean;
   c: PYamlLine;
   buf: TSynTempAdder;
 begin
-  // skip leading blank lines; stop at the first non-blank line
-  c := SkipBlankLines;
+  // an explicit indent indicator is relative to the parent, i.e. MinIndent - 1
+  // - otherwise, blockIndent is detected from the first non-blank line
+  blockIndent := 0;
   if ExplicitIndent > 0 then
-  begin
-    // YAML 1.2 §8.1.1.1 explicit indent indicator: the content indent is
-    // fixed at parent_indent + ExplicitIndent, NOT auto-detected. MinIndent
-    // equals parent_indent + 1 at this point, so parent_indent = MinIndent-1
     blockIndent := MinIndent - 1 + ExplicitIndent;
-    // if the first non-blank line is shallower than blockIndent, the block is
-    // empty (blockIndent reset to -1 so the existing "empty block" path below
-    // takes over)
-    if (fIdx >= fCount) or
-       (c^.Indent < blockIndent) then
-      blockIndent := -1;
-  end
-  else
-  begin
-    // detect block indent from the first non-blank line whose indent >= MinIndent
-    blockIndent := -1;
-    if c^.Indent >= MinIndent then
-      blockIndent := c^.Indent;
-  end;
-  if blockIndent < 0 then
-    // empty block no chomping needed
-    exit;
   buf.Init;
   try
     blankRun := 0;
-    prevWasContent := false;
+    hasContent := false;
+    prevSpaced := false;
+    c := pointer(fLines);
+    inc(c, fIdx);
     while fIdx < fCount do
     begin
-      if c^.Content = '' then
-      begin
-        inc(blankRun);
-        inc(fIdx);
-        inc(c);
-        continue;
-      end;
-      if c^.Indent < blockIndent then
-        break;
-      // block content line: strip blockIndent prefix
-      if prevWasContent then
-        if blankRun = 0 then
-          buf.AddDirect(folded)
-        else
-          // preserve blank-line runs literally as \n * blankRun
-          buf.AddChars(#10, blankRun)
+      if (c^.Content = '') and
+         ((blockIndent = 0) or
+          (c^.Indent <= blockIndent)) then // additional spaces are some content
+        inc(blankRun)
       else
-        // leading blanks before first content: keep them
+      begin
+        if blockIndent = 0 then
+          blockIndent := MaxPtrInt(c^.Indent, MinIndent);
+        if c^.Indent < blockIndent then
+          break; // end of block - or an empty block
+        // fold the line break, unless literal or next to a more indented line
+        spaced := (Folded <> ' ') or
+                  (c^.Indent > blockIndent);
+        if hasContent then
+          if spaced or
+             prevSpaced then
+            inc(blankRun)
+          else if blankRun = 0 then
+            buf.AddDirect(' ');
         buf.AddChars(#10, blankRun);
-      buf.AddChars(' ', c^.Indent - blockIndent);
-      buf.Add(c^.Content);
-      prevWasContent := true;
-      blankRun := 0;
+        buf.AddChars(' ', c^.Indent - blockIndent);
+        buf.Add(c^.Content);
+        buf.AddChars(' ', c^.Trailing);
+        hasContent := true;
+        prevSpaced := spaced;
+        blankRun := 0;
+      end;
       inc(fIdx);
       inc(c);
     end;
-    // apply chomping to the trailing content
-    case Chomp of
-      '-':
-        // strip all trailing newlines
-        while (buf.Store.added > 0) and
-              (PUtf8Char(buf.Buffer)[buf.Store.added - 1] in [#13, #10]) do
-          dec(buf.Store.added);
-      '+':
-        // keep trailing newlines exactly; ensure at least one
-        if (buf.Store.added = 0) or
-           not (PUtf8Char(buf.Buffer)[buf.Store.added - 1] in [#13, #10]) then
-        begin
-          PUtf8Char(buf.Buffer)[buf.Store.added] := #10; // append
-          inc(buf.Store.added);
-        end;
-      else
-        // clip: collapse trailing newlines to a single one
-        while (buf.Store.added >= 2) and
-              (PUtf8Char(buf.Buffer)[buf.Store.added - 1] = #10) and
-              (PUtf8Char(buf.Buffer)[buf.Store.added - 2] = #10) do
-          dec(buf.Store.added);
-        if (buf.Store.added <= 0) or
-           (PUtf8Char(buf.Buffer)[buf.Store.added - 1] <> #10) then
-         begin
-           PUtf8Char(buf.Buffer)[buf.Store.added] := #10; // append
-           inc(buf.Store.added);
-         end;
-    end;
+    // apply chomping to the trailing line breaks
+    if Chomp = '+' then
+      buf.AddChars(#10, blankRun + ord(hasContent)) // keep them all
+    else if hasContent and
+            (Chomp <> '-') then
+      buf.AddDirect(#10);                           // clip to a single one
     fOut.AddJsonStringBuffer(buf.Buffer, buf.Store.added);
   finally
     buf.Store.Done; // almost never any allocation
@@ -4131,7 +4102,11 @@ begin
         else
           Error(fIdx, 'malformed block-scalar header (double indent indicator)');
     else
-      break; // #32 #9 '#' or unexpected
+      if GotoNextNotSpaceSameLine(PUtf8Char(pointer(rest)) + i - 1)^ in
+           [#0, '#'] then
+        break // ignore any comment
+      else
+        Error(fIdx, 'unexpected text in block-scalar header');
     end;
   inc(fIdx); // advance past the key-line marker
   EmitCollectBlockScalar(BaseIndent + 1, explicitIndent, folded, chomp);
@@ -4770,14 +4745,15 @@ begin
         EmitBlockScalar(c^.Content, fLines[fIdx].Indent)
       else if c^.Content[1] in ['"', ''''] then
       begin
-        inc(fIdx);
         MergeMultilineQuoted(c^.Content, lineIdx); // merge in-place
+        inc(fIdx); // consume the quoted-scalar close line
         EmitScalarFragment(c^.Content, lineIdx);
       end
       else
       begin
-        EmitScalarFragment(c^.Content, lineIdx);
         inc(fIdx);
+        FoldPlainScalar(c^.Content, c^.Indent - 1); // fold in-place
+        EmitScalarFragment(c^.Content, lineIdx);
       end;
     end;
   finally
@@ -4829,16 +4805,20 @@ begin
       // col 0; inside indented content (block scalars, etc.) they're literal
       if lineStart^ = '%' then
         Error(fCount, 'YAML directives (%YAML / %TAG ...) are not supported')
-      else if len = 3 then
-        if YamlMultiDocument(lineStart) then
-           if fCount = 0 then
-             len := 0 // tolerate a single leading "---" marker
-           else
-             Error(fCount, 'multi-document streams are not supported');
+      else if (len >= 3) and
+              YamlMultiDocument(lineStart) and
+              (GotoNextNotSpaceSameLine(lineStart + 3)^ in
+                [#0, #10, #13, '#']) then
+        if fCount = 0 then
+          len := 0 // tolerate a single leading "---" marker (and its comment)
+        else
+          Error(fCount, 'multi-document streams are not supported');
     // store trimmed content
+    c^.Trailing := len;
     while (len > 0) and
           (lineStart[len - 1] = ' ') do
       dec(len); // trim right
+    dec(c^.Trailing, len);
     FastSetString(c^.Content, lineStart, len);
     inc(fCount);
     // ignore a single CRLF/LF and go to next line
@@ -5131,12 +5111,12 @@ begin
       // leading chars that need quoting
       (P^ in [' ', #9, '!', '&', '*', '>', '|', '%', '@', '`', '"', '''',
               '#', '-', '?', ':', '{', '[', '}', ']', ',']) or
-      // trailing whitespace triggers quotes
-      (P[L - 1] in [' ', #9]) or
+      // trailing whitespace or key separator triggers quotes
+      (P[L - 1] in [' ', #9, ':']) or
       // reserved plain-scalar forms: null, bool, numbers - must be quoted
       // to preserve string type on round-trip
       IsYamlNull(P) or
-      IsBooleanJson(P) or
+      IsYamlBoolean(P) or
       IsYamlNumber(P) or
       // quick scan for chars that require escape
       YamlSpecialChars(P) then
@@ -8786,15 +8766,18 @@ begin
   result := false;
   PEnd := SectionFirstLine;
   if EraseSectionHeader then // erase [Section] header line
-    while (PtrUInt(SectionFirstLine) > PtrUInt(Content)) and
-          (SectionFirstLine^ <> '[') do
-      dec(SectionFirstLine);
+    while PtrUInt(SectionFirstLine) > PtrUInt(Content) do
+    begin
+      dec(SectionFirstLine); // the next [Section] may be just after the header
+      if SectionFirstLine^ = '[' then
+        break;
+    end;
   while (PEnd <> nil) and
         (PEnd^ <> '[') do
     PEnd := GotoNextLine(PEnd);
-  IndexBegin := SectionFirstLine - pointer(Content);
-  if IndexBegin = 0 then
+  if PEnd = SectionFirstLine then
     exit; // no modification
+  IndexBegin := SectionFirstLine - pointer(Content);
   if PEnd = nil then
     SetLength(Content, IndexBegin)
   else
@@ -9044,12 +9027,73 @@ begin
     result := IdemPChar(GotoNextNotSpaceSameLine(p + 11), 'UPGRADE');
 end;
 
+// recognize e.g. [name#0.sub#1] as an item of the sub[] array of [name#0]
+function IsIniSubArray(P, PEnd: PUtf8Char; Item: TRttiCustom): boolean;
+var
+  sub: PRttiCustomProp;
+  len: PtrInt;
+begin
+  result := true;
+  repeat
+    P := PosChar(P, PEnd - P, '.');
+    if P = nil then
+      break;
+    inc(P);
+    len := 0;
+    while tcIdentifier in TEXT_CHARS[P[len]] do
+      inc(len);
+    sub := Item.Props.Find(P, len);
+    if (sub <> nil) and
+       (rcfObjArray in sub^.Value.Flags) then
+      exit;
+  until false;
+  result := false;
+end;
+
+// create the next array item from its [name-xxx] or [name xxx] section
+// - returns nil once P has reached the end of Ini
+function IniToNextItem(const Ini: RawUtf8; var P: PUtf8Char;
+  UpperName: PAnsiChar; Item: TRttiCustom; Options: PDocVariantOptions;
+  Level: integer; Features: TIniFeatures; out Section: RawUtf8): TObject;
+var
+  start, sep, stop: PUtf8Char;
+  len: PtrInt;
+begin
+  len := StrLen(UpperName);
+  while P <> nil do
+  begin
+    start := P + 1;
+    sep := start + len;
+    if (P^ = '[') and
+       IdemPChar2(@NormToUpperAnsi7, start, UpperName) and
+       not (tcIdentifier in TEXT_CHARS[sep^]) then // not azAZ_09
+    begin
+      stop := PosChar(sep, ']');
+      if (stop <> nil) and
+         not IsIniSubArray(sep, stop, Item) then
+      begin
+        FastSetString(Section, start, stop);
+        result := Item.ClassNewInstance;
+        if IniToObject(Ini, result, Section, Options, Level,
+             Features - [ifClassSection] + [ifClassValue]) then
+        begin
+          P := GotoNextLine(P);
+          exit;
+        end;
+        result.Free;
+      end;
+    end;
+    P := GotoNextLine(P);
+  end;
+  result := nil;
+end;
+
 function IniToObject(const Ini: RawUtf8; Instance: TObject;
   const SectionName: RawUtf8; DocVariantOptions: PDocVariantOptions;
   Level: integer; Features: TIniFeatures): boolean;
 var
   r: TRttiCustom;
-  i, uplen: PtrInt;
+  i: PtrInt;
   p: PRttiCustomProp;
   section, sectionend, nested, nestedend: PUtf8Char;
   obj: TObject;
@@ -9066,7 +9110,6 @@ var
       inc(result);
     end;
     result := UpperCopy255(result, p^.Name);
-    uplen := result - PAnsiChar(@up);
     nested := pointer(Ini);
   end;
 
@@ -9078,6 +9121,11 @@ var
   begin
     result := false;
     v := FindIniNameValue(section, @up, #0, sectionend);
+    if (v = #0) and
+       (obj <> Instance) and
+       (ifClassSection in Features) and
+       (r.Props.Find(p^.Name) <> nil) then
+      exit; // [p.Name] sections belong to the property of Instance itself
     if (ifMultiLineSections in Features) and
        (v = #0) and
        (rcfMultiLineStrings in p^.Value.Flags) then // strings or array of RawUtf8
@@ -9123,31 +9171,13 @@ var
     begin
       FillUp(p)^ := #0;
       repeat
-        if nested^ = '[' then
-        begin
-          inc(nested);
-          if IdemPChar2(@NormToUpperAnsi7, nested, @up) and
-             not (tcIdentifier in TEXT_CHARS[nested[uplen]]) then // not azAZ_09
-          begin
-            nestedend := PosChar(nested, ']');
-            if nestedend <> nil then
-            begin
-              FastSetString(n, nested, nestedend);
-              item := p^.Value.ArrayRtti.ClassNewInstance;
-              if item <> nil then
-                if IniToObject(Ini, item, n, DocVariantOptions, Level + 1,
-                     Features - [ifClassSection] + [ifClassValue]) then
-                begin
-                  PtrArrayAdd(PPointer(@PByteArray(obj)[p^.OffsetSet])^, item);
-                  result := true;
-                end
-                else
-                  item.Free;
-            end;
-          end;
-        end;
-        nested := GotoNextLine(nested);
-      until nested = nil;
+        item := IniToNextItem(Ini, nested, @up, p^.Value.ArrayRtti,
+          DocVariantOptions, Level + 1, Features, n);
+        if item = nil then
+          break;
+        PtrArrayAdd(PPointer(@PByteArray(obj)[p^.OffsetSet])^, item);
+        result := true;
+      until false;
     end;
   end;
 
@@ -9251,26 +9281,32 @@ begin
   U := TrimChar(U, [#13]); // normalize #13#10 into #10 as ObjectToIni()
 end;
 
+// Loaded is the INI content which filled Instance, or '' if none
+// - MergeSections/DeleteSections are the sections to be updated/removed from it
 function ObjectToIniInternal(const Instance: TObject; const SectionName: RawUtf8;
   Options: TTextWriterWriteObjectOptions; Level: integer; Features: TIniFeatures;
-  MergeSections: PRawUtf8DynArray): RawUtf8;
+  Loaded: RawUtf8; MergeSections, DeleteSections: PRawUtf8DynArray): RawUtf8;
 var
   W: TTextWriter;
   tmp: TTextWriterStackBuffer; // 8KB work buffer on stack
   nested: TRawUtf8DynArray;
   nestedcount, i: integer;
   merge: boolean;
+  old: PUtf8Char;
+  up: TByteToAnsiChar;
 
   procedure WriteClassInMainSection(obj: TObject; feat: TIniFeatures;
     const prefix: RawUtf8);
   var
-    i, a: PtrInt;
+    i, a, count: PtrInt;
     v64: Int64;
     arr: PPointer;
     o: TObject;
     r: TRttiCustom;
     p: PRttiCustomProp;
     s: RawUtf8;
+    names: TRawUtf8DynArray;
+    namescount: integer;
 
     function FullSectionName: RawUtf8;
     begin
@@ -9305,7 +9341,7 @@ var
                 begin
                   merge := false; // old inline fields may shadow the nested section
                   s := ObjectToIniInternal(o, FullSectionName, Options, Level + 1,
-                    feat, MergeSections);
+                    feat, Loaded, MergeSections, DeleteSections);
                   if s <> '' then
                     AddRawUtf8(nested, nestedcount, s);
                 end
@@ -9355,19 +9391,39 @@ var
             begin
               merge := false; // remove any old inline array value
               arr := PPointer(PAnsiChar(obj) + p^.OffsetGet)^;
+              count := 0;
               if arr <> nil then
-                for a := 0 to PDALen(PAnsiChar(arr) - _DALEN)^ + (_DAOFF - 1) do
-                begin
-                  s := SectionName;  // e.g. [section.propnam#0]
-                  if s <> '' then
-                    Append(s, '.');
-                  s := ObjectToIniInternal(arr^, Make([s, p.Name, '#', a]),
-                    Options - [woHumanReadableEnumSetAsComment],
-                    Level + 1, feat - [ifClassSection] + [ifClassValue], MergeSections);
-                  if s <> '' then
-                    AddRawUtf8(nested, nestedcount, s);
-                  inc(arr);
-                end;
+                count := PDALen(PAnsiChar(arr) - _DALEN)^ + _DAOFF;
+              // retrieve the sections used by IniToObject() for this array
+              namescount := 0;
+              old := pointer(Loaded);
+              UpperCopy255(@up, FullSectionName)^ := #0;
+              repeat
+                o := IniToNextItem(Loaded, old, @up, p^.Value.ArrayRtti,
+                  nil, Level + 1, feat, s);
+                if o = nil then
+                  break;
+                o.Free;
+                AddRawUtf8(names, namescount, s);
+              until false;
+              if namescount <> count then
+              begin
+                for a := 0 to namescount - 1 do
+                  AddRawUtf8(DeleteSections^, names[a]);
+                SetLength(names, count);
+                for a := 0 to count - 1 do
+                  Make([FullSectionName, '#', a], names[a]); // [propname#0]
+              end;
+              for a := 0 to count - 1 do
+              begin
+                s := ObjectToIniInternal(arr^, names[a],
+                  Options - [woHumanReadableEnumSetAsComment], Level + 1,
+                  feat - [ifClassSection] + [ifClassValue],
+                  Loaded, MergeSections, DeleteSections);
+                if s <> '' then
+                  AddRawUtf8(nested, nestedcount, s);
+                inc(arr);
+              end;
             end
             else
             begin
@@ -9386,6 +9442,14 @@ begin
   FastAssignNew(result);
   if Instance = nil then
     exit;
+  if (Loaded <> '') and
+     (SectionName <> '') then
+  begin
+    old := pointer(Loaded);
+    PWord(UpperCopy255(@up, SectionName))^ := ord(']');
+    if not FindSectionFirstLine(old, @up) then
+      Loaded := ''; // IniToObject() did not read anything from this section
+  end;
   nestedcount := 0;
   merge := true;
   W := DefaultJsonWriter.CreateOwnedStream(tmp);
@@ -9410,7 +9474,8 @@ end;
 function ObjectToIni(const Instance: TObject; const SectionName: RawUtf8;
   Options: TTextWriterWriteObjectOptions; Level: integer; Features: TIniFeatures): RawUtf8;
 begin
-  result := ObjectToIniInternal(Instance, SectionName, Options, Level, Features, nil);
+  result := ObjectToIniInternal(
+    Instance, SectionName, Options, Level, Features, '', nil, nil);
 end;
 
 
@@ -9438,9 +9503,20 @@ begin
 end;
 
 function TSynJsonFileSettings.LoadFromIniText(const aIni, aSectionName: RawUtf8): boolean;
+var
+  p, pend: PUtf8Char;
+  up: TByteToAnsiChar;
 begin
   fSectionName := aSectionName; // to be used when writing
   result := IniToObject(aIni, self, aSectionName, @JSON_[mFastFloat], 0, fIniOptions);
+  if not result then
+  begin
+    // a void section is also valid, e.g. as saved from arrays with no item
+    p := pointer(aIni);
+    PWord(UpperCopy255(@up, aSectionName))^ := ord(']');
+    result := FindSectionFirstLine(p, @up, @pend) and
+              (p = pend);
+  end;
   if not result then
     exit;
   include(fSettingsOptions, fsoWriteIni); // save back as INI
@@ -9612,9 +9688,11 @@ end;
 
 function TSynJsonFileSettings.SaveIfNeeded: boolean;
 var
-  saved, current, merged, line, section, values: RawUtf8;
-  mergeSections: TRawUtf8DynArray;
+  saved, current, merged, line, section, values, own: RawUtf8;
+  mergeSections, deleteSections: TRawUtf8DynArray;
+  i: PtrInt;
   p: PUtf8Char;
+  up: TByteToAnsiChar;
   opt: TTextWriterWriteObjectOptions;
 begin
   result := false;
@@ -9628,7 +9706,8 @@ begin
        [fsoNoEnumsComment, fsoWriteYaml, fsoWriteIni, fsoWriteToml] <> [] then
     exclude(opt, woHumanReadableEnumSetAsComment);
   if fsoWriteIni in fSettingsOptions then
-    saved := ObjectToIniInternal(self, fSectionName, opt, 0, fIniOptions, @mergeSections)
+    saved := ObjectToIniInternal(self, fSectionName, opt, 0, fIniOptions,
+      fCurrentContent, @mergeSections, @deleteSections)
   else
   begin
     saved := ObjectToJson(self, opt);
@@ -9639,6 +9718,7 @@ begin
     else if fsoWriteHjson in fSettingsOptions then
       saved := JsonReformat(saved, jsonH); // very human friendly
   end;
+  own := saved; // without the other INI sections of the file
   if (fsoWriteIni in fSettingsOptions) and
      (fSectionName <> '') then
   begin
@@ -9646,6 +9726,15 @@ begin
     if current <> '' then
     begin
       merged := current;
+      for i := 0 to high(deleteSections) do
+      begin
+        DeleteSection(merged, deleteSections[i]);
+        PWord(UpperCopy255(@up, deleteSections[i]))^ := ord('.');
+        repeat // delete also [name.sub] and [name.sub#0]
+          p := pointer(merged);
+        until not FindSectionFirstLine(p, @up) or
+              not DeleteSection(p, merged);
+      end;
       p := pointer(saved);
       while p <> nil do
       begin
@@ -9680,7 +9769,7 @@ begin
   result := FileFromString(saved, fFileName);
   if not result then
     exit;
-  fCurrentContent := saved;
+  fCurrentContent := own;
   fCurrentHash := DefaultHashTrim(saved);
 end;
 

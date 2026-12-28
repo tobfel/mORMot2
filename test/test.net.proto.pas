@@ -245,7 +245,8 @@ type
     procedure DoHttpAsyncPort(Sender: TObject);
     procedure DoAcmeHttpPort(Sender: TObject);
     procedure DoAcmeCredential;
-    /// ending a streamed response must not block the producer thread
+    /// a client closing a silent streamed response must be noticed, and ending
+    // a streamed response must not block the producer thread
     procedure DoHttpAsyncChunkedClose(Sender: TObject);
     {$ifdef USE_OPENSSL}
     /// validate TNetTlsContext.Groups and the negotiated group over OpenSSL
@@ -327,6 +328,8 @@ type
     procedure DoDHCPStaticRemoval;
     procedure DoDHCPSharedLeaseLifecycle;
     procedure DoDHCPPersistentHolds;
+    procedure DoDHCPDnsScript;
+    procedure DoDHCPRemoveLease;
   published
     {$ifdef USEWININET}
     {$ifdef USEHTTPSYS}
@@ -1596,6 +1599,34 @@ begin
     Check(not IsReservedKeyWord(key));
     Check(not IsReservedKeyWord(UInt32ToUtf8(i)));
   end;
+  // the default value of a boolean parameter
+  oa := TOpenApiParser.Create('Lookup', OPENAPI_CONCISE);
+  try
+    oa.ParseJson('{"openapi":"3.0.1","info":{"title":"Herd","version":"1"},' +
+      '"paths":{"/lookup":{"get":{"parameters":[' +
+      '{"name":"alive","in":"query","schema":{"type":"boolean",' +
+      '"default":true}},' +
+      '{"name":"all","in":"query","schema":{' +
+      '"$ref":"#/components/schemas/Flag"}},' +
+      '{"name":"any","in":"query","schema":{"default":false,' +
+      '"allOf":[{"$ref":"#/components/schemas/Flag"}]}},' +
+      '{"name":"both","in":"query","schema":{' +
+      '"allOf":[{"$ref":"#/components/schemas/Flag"}]}},' +
+      '{"name":"full","in":"query","schema":{"type":"boolean"}},' +
+      '{"name":"brief","in":"query","required":true,' +
+      '"schema":{"type":"boolean","default":true}}],' +
+      '"responses":{"204":{"description":"Done"}}}}},' +
+      '"components":{"schemas":{"Flag":{"type":"boolean","default":true}}}}');
+    client := oa.GenerateClientUnit;
+    Check(PosEx('Alive: boolean = true', client) <> 0, 'schema');
+    Check(PosEx('All: boolean = true', client) <> 0, '$ref');
+    Check(PosEx('Any: boolean = false', client) <> 0, 'allOf');
+    Check(PosEx('Both: boolean = true', client) <> 0, 'allOf $ref');
+    Check(PosEx('Full: boolean = false', client) <> 0, 'no default');
+    Check(PosEx('Brief: boolean;', client) <> 0, 'required');
+  finally
+    oa.Free;
+  end;
   SetLength(api, length(OpenApiName));
   for i := 0 to high(OpenApiName) do
     if OpenApiName[i] <> '' then
@@ -1649,6 +1680,27 @@ begin
       end;
       NotifyTestSpeed('%', [OpenApiName[i]], 0, length(dto) + length(client), @timer);
     end;
+  // deduplicate only inlined types with the very same simple fields
+  oa := TOpenApiParser.Create('Report', [opoDtoNoReduceNested]);
+  try
+    oa.ParseJson('{"openapi":"3.0.0","info":{"title":"Report","version":"1"},' +
+      '"paths":{},"components":{"schemas":{"Report":{"type":"object",' +
+      '"properties":{"done":{"type":"object","properties":{' +
+      '"description":{"type":"string"}}},"target":{"type":"object",' +
+      '"properties":{"address":{"type":"string"}}},' +
+      '"next":{"type":"object","properties":{' +
+      '"description":{"type":"string"}}},' +
+      '"owner":{"type":"object","properties":{' +
+      '"user_id":{"type":"string"}}},' +
+      '"author":{"type":"object","properties":{' +
+      '"userId":{"type":"string"}}}}}}}}');
+    dto := oa.GenerateDtoUnit;
+    CheckEqual(CountOccurrences('Description: RawUtf8;', dto), 1, 'same');
+    CheckEqual(CountOccurrences('Address: RawUtf8;', dto), 1, 'other');
+    CheckEqual(CountOccurrences('UserId: RawUtf8;', dto), 2, 'JSON names');
+  finally
+    oa.Free;
+  end;
   // YAML dispatch smoke test: TOpenApiParser must produce identical output
   // for a YAML spec and its JSON counterpart when consumed via ParseYaml/
   // ParseFile. Covers the spec-approved invariant behind mopenapi's .yaml
@@ -2863,11 +2915,18 @@ end;
 type
   THttpAsyncChunkedRegression = class
   public
+    Server: THttpAsyncServer;
     Ready: TSynEvent;
     Handle: TConnectionAsyncHandle;
     constructor Create;
     destructor Destroy; override;
     function OnRequest(Ctxt: THttpServerRequestAbstract): cardinal;
+    // send a request and wait for its OnRequest
+    function Request(Client: TCrtSocket): boolean;
+    // retry on acrBackpressure, or until Expected is returned, for 5 seconds
+    function Start: THttpAsyncChunkResult;
+    function Chunk(const Data: RawByteString): THttpAsyncChunkResult;
+    function Pending(Expected: PtrInt): PtrInt;
   end;
 
 constructor THttpAsyncChunkedRegression.Create;
@@ -2888,6 +2947,53 @@ begin
   Handle := (Ctxt as THttpServerRequest).AsyncHandle;
   Ready.SetEvent;
   result := HTTP_ASYNCRESPONSE;
+end;
+
+function THttpAsyncChunkedRegression.Request(Client: TCrtSocket): boolean;
+begin
+  Ready.ResetEvent;
+  Client.SndLow('GET /stream HTTP/1.1'#13#10'Host: 127.0.0.1'#13#10#13#10);
+  result := Ready.WaitFor(5000);
+end;
+
+function THttpAsyncChunkedRegression.Start: THttpAsyncChunkResult;
+var
+  endtix: Int64;
+begin
+  endtix := GetTickCount64 + 5000;
+  repeat
+    result := Server.AsyncResponseStart(Handle, HTTP_SUCCESS, TEXT_CONTENT_TYPE);
+    if result <> acrBackpressure then
+      break;
+    SleepHiRes(1);
+  until GetTickCount64 > endtix;
+end;
+
+function THttpAsyncChunkedRegression.Chunk(
+  const Data: RawByteString): THttpAsyncChunkResult;
+var
+  endtix: Int64;
+begin
+  endtix := GetTickCount64 + 5000;
+  repeat
+    result := Server.AsyncResponseChunk(Handle, pointer(Data), length(Data));
+    if result <> acrBackpressure then
+      break;
+    SleepHiRes(1);
+  until GetTickCount64 > endtix;
+end;
+
+function THttpAsyncChunkedRegression.Pending(Expected: PtrInt): PtrInt;
+var
+  endtix: Int64;
+begin
+  endtix := GetTickCount64 + 5000;
+  repeat
+    result := Server.AsyncResponsePending(Handle); // -2 if busy
+    if result = Expected then
+      break;
+    SleepHiRes(1);
+  until GetTickCount64 > endtix;
 end;
 
 // bytes not yet acknowledged by the peer, i.e. what a lingering close() waits for
@@ -2934,11 +3040,12 @@ var
   sock: TNetSocket;
   addr: TNetAddr;
   conn: TAsyncConnection;
+  line: RawUtf8;
   data, raw: RawByteString;
   r: THttpAsyncChunkResult;
   pending: PtrInt;
-  unacked, sndbuf: integer;
-  start, endtix, ms: Int64;
+  i, unacked, sndbuf: integer;
+  start, ms: Int64;
   res: TNetResult;
   last: boolean;
 begin
@@ -2949,8 +3056,42 @@ begin
     srv := THttpAsyncServer.Create('127.0.0.1:0', nil, nil, 'asyncchunked', 1);
     srv.OnRequest := ctx.OnRequest;
     srv.WaitStarted(10);
-    // a tiny client receive buffer, set before connect() to limit its window:
-    // the client won't read anything until AsyncResponseEnd() returned
+    ctx.Server := srv;
+    // a producer waiting for its own source writes nothing for a while: it polls
+    // AsyncResponsePending() to know that the client is gone, so the server has
+    // to notice a closed peer of an open stream without any write
+    client := TCrtSocket.Open('127.0.0.1', srv.Sock.Port, nlTcp, 5000);
+    if not Check(ctx.Request(client), 'silent request') or
+       CheckFailed(ctx.Start = acrAccepted, 'silent start') then
+      exit;
+    // 1. the stream stays open while its client reads: once the first chunk
+    // was received, a second one is still accepted and delivered
+    data := 'silent';
+    for i := 1 to 2 do
+    begin
+      if CheckFailed(ctx.Chunk(data) = acrAccepted, 'silent chunk') then
+        exit;
+      if i = 1 then
+        repeat
+          client.SockRecvLn(line); // response headers
+        until line = '';
+      client.SockRecvLn(line); // chunk size
+      client.SockRecvLn(line); // chunk data
+      CheckEqual(line, 'silent', 'silent data');
+    end;
+    CheckEqual(ctx.Pending(0), 0, 'silent stream is open');
+    // 2. the client goes away, and the server writes nothing from now on
+    FreeAndNil(client);
+    start := GetTickCount64;
+    pending := ctx.Pending(-1);
+    CheckUtf8(pending = -1, 'silent close not seen after %ms (pending=%)',
+      [GetTickCount64 - start, pending]);
+    // 3. the stream is over for its producer
+    CheckEqual(ord(ctx.Chunk(data)), ord(acrClosed), 'silent chunk after close');
+    // AsyncResponseEnd() closes the connection from the producer thread: check
+    // it with a second client, which has a tiny receive buffer, set before
+    // connect() to limit its window, and which won't read anything until
+    // AsyncResponseEnd() returned
     if CheckFailed(addr.SetFrom('127.0.0.1', srv.Sock.Port,
          nlTcp) = nrOk, 'chunked addr') then
       exit;
@@ -2966,8 +3107,7 @@ begin
     client := TCrtSocket.Create(5000);
     client.OpenBind('127.0.0.1', srv.Sock.Port, {bind=}false,
       {tls=}false, nlTcp, sock);
-    client.SndLow('GET /stream HTTP/1.1'#13#10'Host: 127.0.0.1'#13#10#13#10);
-    if not Check(ctx.Ready.WaitFor(5000), 'chunked request') then
+    if not Check(ctx.Request(client), 'chunked request') then
       exit;
     // a large server send buffer, so that the whole payload and the last chunk
     // fit in it: AsyncResponseEnd() can then send it and close() by itself
@@ -2988,35 +3128,15 @@ begin
          [sndbuf]) then
       exit;
     {$endif OSLINUX}
-    endtix := GetTickCount64 + 5000;
-    repeat
-      r := srv.AsyncResponseStart(ctx.Handle, HTTP_SUCCESS, TEXT_CONTENT_TYPE);
-      if r <> acrBackpressure then
-        break;
-      SleepHiRes(1);
-    until GetTickCount64 > endtix;
-    if CheckFailed(r = acrAccepted, 'chunked start') then
+    if CheckFailed(ctx.Start = acrAccepted, 'chunked start') then
       exit;
     // 1. the payload goes into the server socket buffer, not to the client
     SetLength(data, PAYLOAD);
     FillCharFast(pointer(data)^, PAYLOAD, ord('x'));
-    endtix := GetTickCount64 + 5000;
-    repeat
-      r := srv.AsyncResponseChunk(ctx.Handle, pointer(data), PAYLOAD);
-      if r <> acrBackpressure then
-        break;
-      SleepHiRes(1);
-    until GetTickCount64 > endtix;
-    if CheckFailed(r = acrAccepted, 'chunked data') then
+    if CheckFailed(ctx.Chunk(data) = acrAccepted, 'chunked data') then
       exit;
-    repeat
-      pending := srv.AsyncResponsePending(ctx.Handle); // -2 if busy
-      if pending = 0 then
-        break;
-      SleepHiRes(1);
-    until GetTickCount64 > endtix;
     // 2. AsyncResponseEnd() must close() by itself while data is not acknowledged
-    if CheckFailed(pending = 0, 'chunked payload in socket buffer') then
+    if CheckFailed(ctx.Pending(0) = 0, 'chunked payload in socket buffer') then
       exit;
     unacked := UnackedBytes(conn.Socket); // conn is still registered here
     {$ifdef OSLINUX}
@@ -5712,6 +5832,221 @@ begin
   end;
 end;
 
+type
+  // store the DDNS commands, instead of running the script in the background
+  TDhcpProcessHook = class(TDhcpProcess)
+  protected
+    function OnBackgroundExecute(
+      const ctx: TOnDhcpBackgroundExecute): boolean; override;
+  public
+    Commands: RawUtf8;
+  end;
+
+function TDhcpProcessHook.OnBackgroundExecute(
+  const ctx: TOnDhcpBackgroundExecute): boolean;
+begin
+  Append(Commands, StringToUtf8(ctx.cmd), #10);
+  result := true;
+end;
+
+procedure TNetworkProtocols.DoDHCPDnsScript;
+const
+  IP = '192.168.1.10';
+  MAC: TNetMac = ($02, $11, $22, $33, $44, $55);
+var
+  server: TDhcpProcessHook;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  d: TDhcpState;
+  f: PAnsiChar;
+  script: RawUtf8;
+begin
+  server := TDhcpProcessHook.Create;
+  settings := TDhcpServerSettings.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.DynDnsScript := Executable.ProgramFileName; // any existing file
+    script := StringToUtf8(scope.DynDnsScript);
+    scope.Main.Min := IP;
+    scope.Main.Max := '192.168.1.11';
+    server.Setup(settings);
+    FillCharFast(d, SizeOf(d), 0);
+    d.BootTix32 := GetUptimeSec;
+    // validate the exact command lines, with the default DynDnsTrustSecs
+    f := d.ClientNew(dmtRequest, MAC);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP));
+    DhcpAddOptionShort(f, doHostName, 'host');
+    DhcpAddOptionU(f, doFqdn, UnescapeHex('\00\00\00host.test'));
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtAck);
+    CheckEqual(server.Commands,
+      script + ' IPV4 add 192.168.1.10 02:11:22:33:44:55 host.test'#10, 'add');
+    server.Commands := '';
+    d.ClientFlush(d.ClientNew(dmtRelease, MAC));
+    d.Recv.ciaddr := ToIP4(IP);
+    CheckEqual(server.ComputeResponse(d), 0);
+    CheckEqual(server.Commands,
+      script + ' IPV4 delete 192.168.1.10 02:11:22:33:44:55'#10, 'delete');
+  finally
+    server.Free;
+    settings.Free;
+  end;
+end;
+
+procedure TNetworkProtocols.DoDHCPRemoveLease;
+const
+  IP1 = '192.168.1.10';
+  IP2 = '192.168.1.11';
+  IP3 = '192.168.1.12';
+  IP4 = '192.168.1.13';
+  SUBIP = '192.168.1.14'; // in a secondary pool
+  MAC2: TNetMac = ($02, 0, 0, 0, 0, 2);
+  MAC3: TNetMac = ($02, 0, 0, 0, 0, 3);
+  SUBMAC: TNetMac = ($02, 0, 0, 0, 0, 4);
+var
+  server: TDhcpProcessHook;
+  settings: TDhcpServerSettings;
+  scope: TDhcpScopeSettings;
+  sub: TDhcpPoolSettings;
+  s: PDhcpScope;
+  pool: PDhcpPool;
+  p: PDhcpLease;
+  d: TDhcpState;
+  f: PAnsiChar;
+  sequence: cardinal;
+  txt1, txt2: RawUtf8;
+
+  procedure Request(const mac: TNetMac; const ip: RawUtf8;
+    const host: ShortString = '');
+  begin
+    f := d.ClientNew(dmtRequest, mac);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(ip));
+    if host <> '' then
+      DhcpAddOptionShort(f, doHostName, host);
+    d.ClientFlush(f);
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtAck, 'ACK');
+    CheckEqual(IP4ToText(@d.Send.yiaddr), ip);
+  end;
+
+begin
+  server := TDhcpProcessHook.Create;
+  settings := TDhcpServerSettings.Create;
+  try
+    scope := settings.AddScope(TDhcpScopeSettings.Create);
+    scope.DynDnsScript := Executable.ProgramFileName; // any existing file
+    scope.Main.Min := IP1;
+    scope.Main.Max := '192.168.1.15';
+    sub := scope.AddPool;
+    sub.Min := SUBIP;
+    sub.Max := '192.168.1.15';
+    sub.Mac := MacToText(@SUBMAC);
+    scope.LeaseTimeSeconds := 120;
+    scope.DeclineTimeSeconds := 300;
+    txt1 := MacToText(@DHCP_SETUP_MAC);
+    txt2 := MacToText(@MAC2);
+    scope.Main.Static := CsvToRawUtf8DynArray(txt1 + '=' + IP1 + ',' + txt2 + '=' + IP2);
+    server.Setup(settings);
+    s := @server.Scope[0];
+    pool := @s^.Main;
+    FillCharFast(d, SizeOf(d), 0);
+    d.BootTix32 := GetUptimeSec;
+    // nothing to remove: no persistence notification
+    sequence := server.ModifSequence;
+    Check(not server.RemoveLease(IP1), 'no lease');
+    Check(not server.RemoveLease('192.168.2.10'), 'other subnet');
+    Check(not server.RemoveLease('not an ip'), 'invalid ip');
+    CheckEqual(server.ModifSequence, sequence, 'not dirty');
+    // swap the reserved addresses of two clients with active leases
+    Request(DHCP_SETUP_MAC, IP1);
+    Request(MAC2, IP2);
+    Check(server.RemoveStatic(IP1));
+    Check(server.RemoveStatic(IP2));
+    Check(not server.AddStatic(txt2 + '=' + IP1), 'hold blocks the swap');
+    Check(PosEx('# hold ', server.SaveToText) <> 0, 'hold persisted');
+    sequence := server.ModifSequence;
+    Check(server.RemoveLease(IP1), 'remove hold 1');
+    Check(server.ModifSequence <> sequence, 'dirty');
+    sequence := server.ModifSequence;
+    Check(s^.RemoveLease(ToIP4(IP2)), 'remove hold 2');
+    Check(server.ModifSequence <> sequence, 'scope level dirty');
+    Check(pool^.FindIp4(ToIP4(IP1)) = nil);
+    Check(pool^.FindIp4(ToIP4(IP2)) = nil);
+    CheckEqual(PosEx('# hold ', server.SaveToText), 0, 'hold not persisted');
+    Check(server.AddStatic(txt2 + '=' + IP1), 'swap 1');
+    Check(server.AddStatic(txt1 + '=' + IP2), 'swap 2');
+    Request(DHCP_SETUP_MAC, IP2);
+    Request(MAC2, IP1);
+    // the reservation is kept, but its MAC binding is no longer held
+    Check(server.RemoveLease(IP2), 'active static lease');
+    Check(pool^.IsStaticIP(ToIP4(IP2)), 'reservation kept');
+    Check(not server.RemoveLease(IP2), 'static lease already removed');
+    Check(server.RemoveStatic(IP2));
+    Check(pool^.FindIp4(ToIP4(IP2)) = nil, 'no hold after RemoveLease');
+    // pending OFFER of a dynamic address
+    d.ClientFlush(d.ClientNew(dmtDiscover, MAC3));
+    Check(server.ComputeResponse(d) > 0);
+    Check(d.SendType = dmtOffer);
+    p := pool^.FindIp4(d.Send.yiaddr);
+    if CheckFailed(p <> nil, 'OFFER') then
+      exit;
+    Check(p^.State = lsReserved);
+    Check(server.RemoveLease(IP4ToText(@d.Send.yiaddr)), 'remove OFFER');
+    Check(pool^.FindIp4(d.Send.yiaddr) = nil);
+    // acknowledged dynamic lease, without then with a DDNS registration
+    Request(MAC3, IP3);
+    p := pool^.FindIp4(ToIP4(IP3));
+    if CheckFailed(p <> nil, 'dynamic ACK') then
+      exit;
+    Check(p^.State = lsAck);
+    Check(server.RemoveLease(IP3), 'remove ACK');
+    Check(pool^.FindIp4(ToIP4(IP3)) = nil);
+    CheckEqual(server.Commands, '', 'no DDNS command');
+    Request(MAC3, IP3, 'host');
+    p := pool^.FindIp4(ToIP4(IP3));
+    if CheckFailed(p <> nil, 'DDNS ACK') then
+      exit;
+    Check(p^.State = lsAckDdns);
+    server.Commands := ''; // only check the RemoveLease() notification
+    Check(server.RemoveLease(IP3), 'remove DDNS ACK');
+    CheckEqual(server.Commands, StringToUtf8(scope.DynDnsScript) +
+      ' IPV4 delete 192.168.1.12 02:00:00:00:00:03'#10, 'DDNS delete');
+    Check(pool^.FindIp4(ToIP4(IP3)) = nil);
+    // DECLINE quarantine
+    Request(MAC3, IP4);
+    f := d.ClientNew(dmtDecline, MAC3);
+    DhcpAddOption32(f, doRequestedAddress, ToIP4(IP4));
+    DhcpAddOption32(f, doServerIdentifier, ToIP4('192.168.1.1'));
+    d.ClientFlush(f);
+    CheckEqual(server.ComputeResponse(d), 0);
+    p := pool^.FindIp4(ToIP4(IP4));
+    if CheckFailed(p <> nil, 'DECLINE hold') then
+      exit;
+    Check(p^.State = lsUnavailable);
+    Check(server.RemoveLease(IP4), 'remove DECLINE hold');
+    Check(pool^.FindIp4(ToIP4(IP4)) = nil);
+    Request(MAC3, IP4);
+    // lease of a secondary pool
+    Request(SUBMAC, SUBIP);
+    Check(s^.FindPool(ToIP4(SUBIP)) <> pool);
+    Check(s^.FindPool(ToIP4(SUBIP))^.FindIp4(ToIP4(SUBIP)) <> nil, 'sub ACK');
+    CheckEqual(server.Count, 2, 'main + sub');
+    Check(server.RemoveLease(SUBIP), 'remove sub ACK');
+    Check(s^.FindPool(ToIP4(SUBIP))^.FindIp4(ToIP4(SUBIP)) = nil);
+    Check(pool^.FindIp4(ToIP4(IP4)) <> nil, 'main lease kept');
+    CheckEqual(server.Count, 1, 'main only');
+    // the free entries have IP 0, so it is rejected even if the subnet matches
+    s^.Subnet.ip := 0;
+    s^.Subnet.mask := 0;
+    Check(not s^.RemoveLease(0), 'free entries');
+    CheckEqual(server.Count, 1, 'free entries not reused twice');
+  finally
+    server.Free;
+    settings.Free;
+  end;
+end;
+
 procedure TNetworkProtocols.DoDHCPPersistentHolds;
 const
   IP1 = '192.168.1.10';
@@ -5987,6 +6322,8 @@ begin
   DoDHCPStaticRemoval;
   DoDHCPSharedLeaseLifecycle;
   DoDHCPPersistentHolds;
+  DoDHCPDnsScript;
+  DoDHCPRemoveLease;
   Run(DoDhcpServerShutdown, self, 'DHCPShutdown', true, false);
   rnd := ThreadRandom; // use the TLecuyer of this thread
   // validate some DHCP protocol definitions
@@ -9004,6 +9341,37 @@ var
   req: THttpServerRequest;
   bak: boolean;
 
+  procedure CheckGzipLimit;
+  var
+    enc: THttpSocketCompressRec;
+    http: THttpRequestContext;
+  begin
+    CheckEqual(MaximumAllowedContentLengthDefault, 64 shl 20, 'maxContent');
+    FillCharFast(http, SizeOf(http), 0);
+    http.ResetZero;
+    enc.Func := CompressGZip;
+    enc.Name := 'gzip';
+    http.ContentEncoding := @enc;
+    http.Content := RawUtf8OfChar('x', 64);
+    CompressGZip(http.Content, true);
+    Check(length(http.Content) < 63, 'gzip<63');
+    http.ContentMaxSize := 63; // small test, no costly allocation
+    try
+      try
+        http.UncompressData;
+        Check(false, 'gzip must respect the inflated size limit');
+      except
+        on E: ESizeOverflow do
+          Check(true);
+      end;
+      http.ContentMaxSize := 64;
+      http.UncompressData;
+      CheckEqual(http.ContentLength, 64);
+    finally
+      http.Reset;
+    end;
+  end;
+
   procedure CheckFileStatus(const Headers: RawUtf8; Status: integer);
   var
     outheaders: RawUtf8;
@@ -9178,6 +9546,7 @@ var
   end;
 
 begin
+  CheckGzipLimit;
   // validate method names and HTTP status codes or schemes
   Check(ToMethod('') = mNone);
   Check(ToMethod('toto') = mNone);
@@ -20588,17 +20957,20 @@ var
 begin
   {$ifdef OSWINDOWS}
   python := FileSearch('python.exe', GetSystemEnvString('PATH'));
-  if FileSize(python) = 0 then
-    python := ''; // e.g. the Microsoft Store alias stub in WindowsApps
+  if FileSize(python) <= 0 then
+    python := ''; // ignore Microsoft Store alias stubs
   {$else}
   python := POSIX_PYTHON;
   {$endif OSWINDOWS}
-  if not FileIsExecutable(python) then
+  if not FileIsExecutable(python) or
+     (TrimU(RunRedirect(MakeString(['"', python, '" -I -S -c "print(1234567)"']),
+       @exitcode, nil, 3000)) <> '1234567') or
+     (exitcode <> 0) then
   begin
-    AddConsole('HttpCgi skipped: Python 3 interpreter not found');
+    AddConsole('HttpCgi skipped: no working Python 3 interpreter');
     exit;
   end;
-  dir := EnsureDirectoryExists(TempDir + 'cgi scripts');
+  dir := EnsureDirectoryExists(TempDir + 'cgi-scripts');
   scriptfile := dir + 'test.py';
   FileFromString(SCRIPT, scriptfile);
   Check(FileFromString(SCRIPT, scriptfile));

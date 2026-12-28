@@ -18,7 +18,9 @@ program mormot2tests;
 uses
   {$I ..\src\mormot.uses.inc} // follow FPC_X64MM or FPC_LIBCMM conditionals
   {$ifdef UNIX}
+  {$ifndef OSFREEBSD} // FPC RTL uses iconv_open but should be __bsd_iconv_open
   cwstring, // needed as fallback if ICU is not available
+  {$endif OSFREEBSD}
   {$endif UNIX}
   classes,
   sysutils,
@@ -83,6 +85,7 @@ uses
   test.orm.extdb           in '.\test.orm.extdb.pas',
   test.db.duckdb           in '.\test.db.duckdb.pas',
   test.db.oracle           in '.\test.db.oracle.pas',
+  test.db.postgres         in '.\test.db.postgres.pas',
   test.orm.threads         in '.\test.orm.threads.pas',
   test.orm.network         in '.\test.orm.network.pas',
   test.soa.core            in '.\test.soa.core.pas',
@@ -124,6 +127,7 @@ begin
     Param('oraclemb',     'an Oracle AL32UTF8 database #server for charset tests');
     Param('oracleusr',    'the Oracle #user for --oraclesb/--oraclemb');
     Param('oraclepwd',    'the Oracle #password for --oraclesb/--oraclemb');
+    Param('postgres',     'a PostgreSQL #conninfo string or URI for db tests');
     Option('fullthreads', 'force extensive test.core.threads coverage');
     Option('wsheartbeatwire', 'run real-time WebSocket heartbeat integration tests');
     Param('ntp',          'a NTP/SNTP #server name/IP instead of time.google.com');
@@ -193,6 +197,7 @@ begin
     TTestDuckDB,
     TTestQuack,
     TTestOracleCharset,
+    TTestPostgres,
     TTestClientServerAccess,
     TTestMultiThreadProcess
   ]);

@@ -2596,6 +2596,14 @@ const
   SERVERDEFAULTMONITORLEVELS: TRestServerMonitorLevels =
     [mlUri, mlTables, mlMethods, mlInterfaces, mlSQLite3];
 
+var
+  /// the default TRestServer.Options set by TRestServer.Create
+  // - breaking change: since mORMot 2.5, weak remote ORM access is disabled,
+  // so to re-enable the previous unsafe behavior, set before TRestServer.Create:
+  // ! exclude(RestServerOptionsDefault, rsoNoTableURI);
+  RestServerOptionsDefault: TRestServerOptions = [
+    rsoNoTableURI];
+
 
 function ToText(res: TOnAuthenticationFailedReason): PShortString; overload;
 function ToText(n: TRestNode): PShortString; overload;
@@ -3212,11 +3220,15 @@ begin
         // special behavior to handle transactions at writing
         endtix := TickCount64 + ms;
         while true do
-          if exec.Safe^.TryLockMS(ms, @fServer.fShutdownRequested, fTix64) then
+        begin
+          if not exec.Safe^.TryLockMS(ms,
+              @fServer.fShutdownRequested, fTix64) then
+          begin
+            TimeOut;
+            exit;
+          end;
           try
-            current := TRestOrm(fServer.fOrmInstance).TransactionActiveSession;
-            if (current = 0) or
-               (current = Session) then
+            if TRestOrm(fServer.fOrmInstance).TransactionCanWrite(Session, current) then
             begin
               // avoiding transaction mixups
               if exec.Mode = amLocked then
@@ -3228,20 +3240,19 @@ begin
             end;
             // if we reached here, there is a transaction on another session
             fTix64 := GetTickCount64; // update TickCount64 cache
-            ms := endtix - fTix64;
-            if ms <= 0 then
+            if (fTix64 >= endtix) or
+               fServer.fShutdownRequested then
             begin
               TimeOut; // we were not able to acquire the transaction
               exit;
             end;
+            ms := endtix - fTix64;
           finally
             exec.Safe^.UnLock;
-          end
-        else
-          begin
-            TimeOut;
-            exit;
           end;
+          // wait outside the write mutex, so the owner can commit/rollback
+          TRestOrm(fServer.fOrmInstance).WaitForTransactionChange(current, ms);
+        end;
         method := ExecuteOrmWrite;
       end;
   else
@@ -3698,7 +3709,7 @@ end;
 procedure TRestServerUriContext.OrmGetNoTable(params: PUtf8Char);
 var
   sqlfields, sql: RawUtf8;
-  sqlisselect: boolean;
+  sqlisselect, strict: boolean;
   tableindexes: TIntegerDynArray;
   opt: TOrmWriterOptions;
   i: PtrInt;
@@ -3729,8 +3740,26 @@ begin
   fStaticOrm := nil;
   if sqlisselect then
   begin
-    tableindexes := Server.fModel.GetTableIndexesFromSqlSelect(sql);
-    if tableindexes = nil then
+    if IdemPCharSep(SqlBegin(pointer(sql)), 'SELECT|WITH|') >= 0 then
+    begin
+      strict := not (reSql in fCall^.RestAccessRights^.AllowRemoteExecute);
+      if strict and
+         not IsSimpleSqlSelect(pointer(sql)) then
+      begin
+        fCall^.OutStatus := HTTP_NOTALLOWED;
+        exit;
+      end;
+      tableindexes := Server.fModel.GetTableIndexesFromSqlSelect(sql, strict);
+      if strict and
+         (tableindexes = nil) and
+         (PosSelectTable(pointer(sql)) <> nil) then
+      begin
+        // An unknown/ambiguous FROM is not a SELECT without a table.
+        fCall^.OutStatus := HTTP_NOTALLOWED;
+        exit;
+      end;
+    end;
+    if tableindexes = nil then // e.g. EXPLAIN, PRAGMA or VACUUM
     begin
       // check permission for SELECT without any known table
       if not (reSqlSelectWithoutTable in
@@ -3858,6 +3887,24 @@ var
   opt: TOrmWriterOptions;
   P: PUtf8Char;
   i, j, L: PtrInt;
+
+  function CheckSql: boolean;
+  var
+    ndx: TIntegerDynArray;
+  begin
+    result := reSql in fCall^.RestAccessRights^.AllowRemoteExecute;
+    if result then
+      exit;
+    if IsSimpleSqlSelect(pointer(sql)) then
+    begin
+      ndx := Server.fModel.GetTableIndexesFromSqlSelect(sql, {strict=}true);
+      result := (length(ndx) = 1) and
+                (ndx[0] = TableIndex);
+    end;
+    if not result then
+      fCall^.OutStatus := HTTP_NOTALLOWED;
+  end;
+
 begin
   // GET ModelRoot/TableName with 'select=..&where=' or YUI paging
   totalrowcount := 0;
@@ -3914,6 +3961,8 @@ begin
         end;
         Server.fModel.TableProps[TableIndex].SqlFromSelectWhere(
           'Count(*)', wherecount, sql);
+        if not CheckSql then
+          exit;
         resultlist := TRestOrmServer(Server.fOrmInstance).
           ExecuteList([Table], sql);
         if resultlist <> nil then
@@ -3931,6 +3980,8 @@ begin
   // execute the select/where request on this table
   Server.fModel.TableProps[TableIndex].SqlFromSelectWhere(
     select, TrimU(where), sql);
+  if not CheckSql then
+    exit;
   fCall^.OutBody := TRestOrmServer(Server.fOrmInstance).
     InternalListRawUtf8(TableIndex, sql);
   if fCall^.OutBody = '' then
@@ -6482,8 +6533,9 @@ begin
   fPublishedMethodAuthIndex := -1;
   fPublishedMethodBatchIndex := -1;
   // setup default mORMot authentication schemes (if specified)
+  fOptions := RestServerOptionsDefault; // roNoTableURI (no remote ORM) by default
   if fModel.TablesMax < 0 then // before AuthenticationRegister() User+Group add
-    fOptions := [rsoNoTableURI, rsoNoInternalState]; // no table/state to send
+    fOptions := fOptions + [rsoNoTableURI, rsoNoInternalState];
   if aHandleUserAuthentication then
   begin
     AuthenticationRegister(TRestServerAuthenticationDefault);
@@ -6510,9 +6562,8 @@ begin
   ServiceMethodRegisterPublishedMethods('', self);
   fPublishedMethodTimestampIndex := ServiceMethodRegister(
     'timestamp', Timestamp, true, [mGET]);
-  if not (rsoNoTableURI in fOptions) then
-    fPublishedMethodBatchIndex := ServiceMethodRegister(
-      'batch', Batch, false, [mPUT, mPOST]);
+  fPublishedMethodBatchIndex := ServiceMethodRegister(
+    'batch', Batch, false, [mPUT, mPOST]);
   ServiceMethodRegister(
     'cacheflush', CacheFlush, false, [mGET, mPOST]); // for ORM and callbacks
   fPublishedMethodStatIndex := ServiceMethodRegister(
@@ -7273,6 +7324,9 @@ begin
     // method-based services
     for j := 0 to high(fPublishedMethod) do
     begin
+      if (j = fPublishedMethodBatchIndex) and
+         (rsoNoTableURI in fOptions) then
+        continue; // no remote ORM access
       sm := @fPublishedMethod[j];
       n := sm^.Name;
       if n[1] = '_' then
@@ -8376,11 +8430,17 @@ var
   res: TInt64DynArray;
   i: PtrInt;
 begin
+  if rsoNoTableURI in fOptions then // paranoid check (done at routing level)
+  begin
+    Ctxt.Error('Remote ORM disabled', HTTP_NOTALLOWED);
+    exit;
+  end;
   if not (Ctxt.Method in [mPUT, mPOST]) then
   begin
     Ctxt.Error('PUT/POST only', HTTP_NOTALLOWED);
     exit;
   end;
+  Ctxt.Command := execOrmWrite; // enforce per-table ORM access rights
   try
     TRestOrmServer(fOrmInstance).EngineBatchSend(
       Ctxt.Table, Ctxt.Call.InBody, TIDDynArray(res), 0);

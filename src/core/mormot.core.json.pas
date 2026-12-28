@@ -905,7 +905,10 @@ type
     /// append a UTF-8 encoded JSON buffer without any \u#### Unicode escape
     // - i.e. \u#### patterns will be converted into pure UTF-8 output
     // - as used for jsonNoEscapeUnicode transformation
-    procedure AddNoJsonEscapeForcedNoUnicode(P: PUtf8Char; Len: PtrInt);
+    // - \u0022 and \u005c are written as \" and \\ to keep the JSON valid,
+    // unless RawText is true, as needed by JsonUnicodeUnEscape()
+    procedure AddNoJsonEscapeForcedNoUnicode(P: PUtf8Char; Len: PtrInt;
+      RawText: boolean = false);
     /// append an open array constant value as UTF-8, according to the specified format
     // - "" won't be added for string values, but they may be escaped, depending
     // on the supplied Escape parameter - so if you use twJsonEscape the Format
@@ -1621,6 +1624,8 @@ type
   // (as generated e.g. via the woInt64AsHex option)
   // - by default, double values won't be stored as variant values, unless
   // jpoAllowDouble is set - see also dvoAllowDoubleValue in TDocVariantOptions
+  // - jpoRejectBinaryMagic disables base-64 encoded arrays deserialization with
+  // a JSON_BASE64_MAGIC_QUOTE_C marker - could be unsafe from untrusted clients
   // - jpoObjectListClassNameGlobalFindClass would also search for "ClassName":
   // TObjectList serialized field with the global Classes.FindClass() function
   // - null will release any class instance, unless jpoNullDontReleaseObjectInstance
@@ -1639,6 +1644,7 @@ type
     jpoSetterNoCreate,
     jpoAllowInt64Hex,
     jpoAllowDouble,
+    jpoRejectBinaryMagic,
     jpoObjectListClassNameGlobalFindClass,
     jpoNullDontReleaseObjectInstance,
     jpoClearValues,
@@ -2114,7 +2120,7 @@ function ObjectToJsonFile(Value: TObject; const JsonFile: TFileName;
 // - complex values (e.g. dynamic array properties) will be returned as
 // TDocVariant after JSON conversion
 function GetValueObject(Instance: TObject; const Path: RawUtf8;
-  out Value: variant): boolean;
+  var Value: variant): boolean;
 
 /// unserialize most kind of content as JSON, using its RTTI, as saved by
 // TJsonWriter.AddRecordJson / RecordSaveJson
@@ -2627,7 +2633,7 @@ begin
       if esc then
         AddNoJsonEscapeForcedUnicode(pointer(s), length(s))
       else
-        AddNoJsonEscapeForcedNoUnicode(pointer(s), length(s));
+        AddNoJsonEscapeForcedNoUnicode(pointer(s), length(s), {RawText=}true);
       SetText(result);
     finally
       Free;
@@ -3995,8 +4001,6 @@ begin // see http://www.ietf.org/rfc/rfc4627.txt - with extensions
           if c = '.' then
             inc(ValueLen);
         until not (jcDigitFloatChar in tab[c]); // -+.eE0123456789
-        if c = #0 then
-          exit; // a JSON number value should be followed by , } or ]
         if ValueLen > 1 then
           goto ident2; // e.g. 192.168.0.0/24
         ValueLen := P - Value;
@@ -7657,7 +7661,8 @@ nxt:  if Len = 0 then
     until false;
 end;
 
-procedure TJsonWriter.AddNoJsonEscapeForcedNoUnicode(P: PUtf8Char; Len: PtrInt);
+procedure TJsonWriter.AddNoJsonEscapeForcedNoUnicode(P: PUtf8Char; Len: PtrInt;
+  RawText: boolean);
 var
   P2: PUtf8Char;
 begin
@@ -7694,6 +7699,13 @@ begin
       inc(B);
       P := JsonUnicodeEscapeToUtf8(B, P); // decode up to two UTF-16 surrogates
       dec(B);
+      if (B^ in ['"', '\']) and
+         not RawText then
+      begin
+        B[1] := B^; // decoded \u0022 or \u005c should still be escaped
+        B^ := '\';
+        inc(B);
+      end;
       dec(Len, P - P2);
     until Len <= 0;
 end;
@@ -8078,9 +8090,7 @@ var
 begin
   if not Valid then
     exit;
-  P := Json;
-  if P^ <> #0 then
-    P := mormot.core.json.ParseEndOfObject(P, Get.EndOfObject);
+  P := mormot.core.json.ParseEndOfObject(Json, Get.EndOfObject);
   Json := P;
   Valid := P <> nil;
 end;
@@ -8252,7 +8262,7 @@ end;
 procedure _JL_Currency(Data: PInt64; var Ctxt: TJsonParserContext);
 begin
   if Ctxt.ParseNext then
-    Data^ := StrToCurr64(Ctxt.Value);
+    Data^ := StrToCurr64Exp(Ctxt.Value);
 end;
 
 procedure _JL_Double(Data: PDouble; var Ctxt: TJsonParserContext);
@@ -8685,6 +8695,9 @@ any:      if not Ctxt.GetJsonFieldName then
         (jpoIgnoreUnknownProperty in Ctxt.Options)) then
       goto any;
     Ctxt.Info := root; // restore
+    if (Ctxt.EndOfObject = #0) and
+       (root.Props.Count <> 0) then
+      goto no; // truncated input with no closing }
   end
   else // {}
     Ctxt.Json := j + 1;
@@ -8790,12 +8803,13 @@ begin
     exit;
   if PCardinal(Ctxt.Json)^ = JSON_BASE64_MAGIC_QUOTE_C then
     // raw RTTI binary layout with a single Base64 encoded item
-    Ctxt.Valid := Ctxt.ParseNext and
-              (Ctxt.EndOfObject = ']') and
-              (Ctxt.Value <> nil) and
-              (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
-              BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
-                Data, Ctxt.Info.Info, {uri=}false, [rkArray], {withcrc=}false)
+    Ctxt.Valid := not (jpoRejectBinaryMagic in Ctxt.Options) and
+      Ctxt.ParseNext and
+      (Ctxt.EndOfObject = ']') and
+      (Ctxt.Value <> nil) and
+      (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
+      BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
+        Data, Ctxt.Info.Info, {uri=}false, [rkArray], {withcrc=}false)
   else
   begin
     // efficient load of all JSON items
@@ -8955,12 +8969,13 @@ begin
     exit
   else if PCardinal(Ctxt.Json)^ = JSON_BASE64_MAGIC_QUOTE_C then
     // raw RTTI binary layout with a single Base64 encoded item
-    Ctxt.Valid := Ctxt.ParseNext and
-              (Ctxt.EndOfObject = ']') and
-              (Ctxt.Value <> nil) and
-              (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
-              BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
-                Data, Ctxt.Info.Info, {uri=}false, [rkDynArray], {withcrc=}false)
+    Ctxt.Valid := not (jpoRejectBinaryMagic in Ctxt.Options) and
+      Ctxt.ParseNext and
+      (Ctxt.EndOfObject = ']') and
+      (Ctxt.Value <> nil) and
+      (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
+      BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
+        Data, Ctxt.Info.Info, {uri=}false, [rkDynArray], {withcrc=}false)
   else
   begin
     // efficient load of all JSON items
@@ -10835,11 +10850,12 @@ begin
       TRttiJsonLoad(fJsonLoad)(Data, ctxt)
     else
       // try if binary serialization was used
-      ctxt.Valid := ctxt.ParseNext and
-            (Ctxt.Value <> nil) and
-            (PCardinal(Ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
-            BinaryLoadBase64(pointer(Ctxt.Value + 3), Ctxt.ValueLen - 3,
-              Data, Ctxt.Info.Info, {uri=}false, rkAllTypes, {withcrc=}false);
+      ctxt.Valid := not (jpoRejectBinaryMagic in ctxt.Options) and
+        ctxt.ParseNext and
+        (ctxt.Value <> nil) and
+        (PCardinal(ctxt.Value)^ and $ffffff = JSON_BASE64_MAGIC_C) and
+        BinaryLoadBase64(pointer(ctxt.Value + 3), ctxt.ValueLen - 3,
+          Data, ctxt.Info.Info, {uri=}false, rkAllTypes, {withcrc=}false);
     if ctxt.Valid then
       Json := ctxt.Json
     else
@@ -11626,10 +11642,11 @@ begin // we keep woHumanReadable in Options for proper comment and set generatio
 end;
 
 function GetValueObject(Instance: TObject; const Path: RawUtf8;
-  out Value: variant): boolean;
+  var Value: variant): boolean;
 var
   p: PRttiCustomProp;
 begin
+  VarClear(Value);
   result := GetInstanceByPath(Instance, Path, p);
   if result then
     p^.GetValueVariant(Instance, TVarData(Value), @JSON_[mFastFloat]);

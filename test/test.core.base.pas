@@ -833,6 +833,21 @@ begin
 end;
 
 procedure TTestCoreBase.Curr64;
+
+  procedure CheckDouble(const d: double; expected: Int64);
+  var
+    c: currency;
+  begin
+    DoubleToCurrency(d, c);
+    CheckEqual(PInt64(@c)^, expected, 'out');
+    DoubleToCurrency(d, PCurrency(@c));
+    CheckEqual(PInt64(@c)^, expected, 'pointer');
+    c := DoubleToCurrency(d);
+    CheckEqual(PInt64(@c)^, expected, 'function');
+    Check(VariantToCurrency(d, c));
+    CheckEqual(PInt64(@c)^, expected, 'variant');
+  end;
+
 var
   tmp: string[63];
   i, err: Integer;
@@ -840,6 +855,32 @@ var
   V2: TSynExtended;
   i64: Int64;
   v: RawUtf8;
+  arr: TCurrencyDynArray;
+const
+  // numbers with an exponent, as written from a double, and their currency
+  EXPTXT: array[0..28] of RawUtf8 = (
+    '1.23456789E7', '1.0E7', '5.0E-4', '-5.0E-4', '1e-05', '1E+2', '0E5', '12E',
+    '.5E1', ' - 1.5e0',
+    '1.2345678901199999E9', '-1.2345678901199999e+9', '12345E-2',
+    '1.2345678901234499999999E9', '1.23456789003125E9', '-1.23456789003125E9',
+    '1.23456789003124999E9', '3.0000000000003003E11', '-9.2233720368547758E14',
+    '1E15', '-1E300', '5.551115123125783e-17', '9.223372036854775807E14',
+    '-9.223372036854775808E14', '9.2233720368547758075E14',
+    '-9.2233720368547758085E14', '-9223.372036854775809E11',
+    '-1.2345678901234567895E14', '-0.49999E-4');
+  EXPVAL: array[0..28] of Int64 = (
+    123456789000, 100000000000, 5, -5, 0, 1000000, 0, 120000,
+    50000, -15000,
+    12345678901200, -12345678901200, 1234500,
+    12345678901234, 12345678900313, -12345678900313,
+    12345678900312, 3000000000000300, -9223372036854775800,
+    MAX_INT64, MIN_INT64, 0, MAX_INT64,
+    MIN_INT64, MAX_INT64,
+    MIN_INT64, MIN_INT64,
+    -1234567890123456790, 0);
+  DECTXT: array[0..11] of RawUtf8 = (
+    '', '-', '.', '0', '12', '-12.', '+.5', ' - 0.0123', '1.2345', '-1.99999',
+    '1.2345678', '12 EUR');
 begin
   Check(TruncTo2Digits(1) = 1);
   Check(TruncTo2Digits(1.05) = 1.05);
@@ -889,6 +930,22 @@ begin
   Check(StrToCurr64(pointer(Curr64ToStr(12345600))) = 12345600);
   Check(StrToCurr64(pointer(Curr64ToStr(12345670))) = 12345670);
   Check(StrToCurr64(pointer(Curr64ToStr(12345678))) = 12345678);
+  for i := 0 to high(EXPTXT) do
+    CheckEqual(StrToCurr64Exp(pointer(EXPTXT[i])), EXPVAL[i], EXPTXT[i]);
+  for i := 0 to high(DECTXT) do // same as StrToCurr64() with no exponent
+    CheckEqual(StrToCurr64Exp(pointer(DECTXT[i])),
+      StrToCurr64(pointer(DECTXT[i])), DECTXT[i]);
+  Check(DynArrayLoadJson(arr, '[1.23456789E7,"5.0E-4",-1.5,null]',
+    TypeInfo(TCurrencyDynArray)));
+  if CheckEqual(length(arr), 4) then
+  begin
+    CheckEqual(PInt64(@arr[0])^, 123456789000, 'json number');
+    CheckEqual(PInt64(@arr[1])^, 5, 'json string');
+    CheckEqual(PInt64(@arr[2])^, -15000);
+    CheckEqual(PInt64(@arr[3])^, 0);
+  end;
+  Check(Rtti.RegisterType(TypeInfo(currency)).ValueSetText(@V1, '1.0E7'));
+  CheckEqual(PInt64(@V1)^, 100000000000, 'ValueSetText');
   tmp[0] := AnsiChar(Curr64ToPChar(1, @tmp[1]));
   Check(tmp = '0.0001');
   tmp[0] := AnsiChar(Curr64ToPChar(12, @tmp[1]));
@@ -897,6 +954,22 @@ begin
   Check(tmp = '0.0123');
   tmp[0] := AnsiChar(Curr64ToPChar(1234, @tmp[1]));
   Check(tmp = '0.1234');
+  for i := -5000 to 5000 do
+  begin
+    CheckDouble(i / 100, i * 100); // 19.99 * 10000 = 199899.99999999997
+    i64 := Int64(i) * 1234567;     // 4 decimals, up to +/- 617283.5
+    CheckDouble(i64 / 10000, i64);
+    CheckDouble((i * 10 - 4) / 100000, i); // 5 decimals
+    CheckDouble((i * 10 + 4) / 100000, i);
+  end;
+  CheckDouble(1234567.891249, 12345678912);
+  CheckDouble(1234567.891251, 12345678913);
+  CheckDouble(-1234567.891249, -12345678912);
+  CheckDouble(-1234567.891251, -12345678913);
+  CheckDouble(0.03125, 312); // exact half = round to even, as x87 does
+  CheckDouble(0.09375, 938);
+  CheckDouble(-0.03125, -312);
+  CheckDouble(-0.09375, -938);
   for i := 0 to 5000 do
   begin
     if i < 500 then
@@ -913,6 +986,7 @@ begin
     CheckSame(V1, V2, 1E-4);
     i64 := StrToCurr64(pointer(v));
     CheckEqual(PInt64(@V1)^, i64);
+    CheckEqual(StrToCurr64Exp(pointer(v)), i64);
   end;
 end;
 
@@ -1333,11 +1407,12 @@ end;
 
 procedure TTestCoreBase.Files;
 var
-  src, dst, bak: TFileName;
+  src, dst, bak, lnk: TFileName;
 begin
   src := TemporaryFileName(WorkDir, 'replace-file-test');
   dst := src + '.dst';
   bak := dst + '.bak';
+  lnk := src + '.lnk';
   try
     Check(FileFromString('old', dst));
     Check(FileFromString('new', src));
@@ -1356,7 +1431,26 @@ begin
       Check(not AppendToFile('lost', dst, 1));
       Check(StringFromFile(dst) = 'next'); // failed rotation must not truncate
     end;
+    Check(not FileIsSymLink(''));
+    Check(not FileIsSymLink(lnk), 'missing');
+    Check(not FileIsSymLink(dst), 'regular file');
+    Check(not FileIsSymLink(WorkDir), 'folder');
+    if FileSymLink(lnk, dst) then // may need specific priviledges on Windows
+    begin
+      Check(FileIsSymLink(lnk), 'link');
+      Check(not FileIsSymLink(dst), 'target');
+      Check(StringFromFile(lnk) = 'next');
+      Check(DeleteFile(dst));
+      Check(FileIsSymLink(lnk), 'dangling link');
+    end
+    else
+      {$ifdef OSPOSIX}
+      Check(false, 'FileSymLink');
+      {$else}
+      AddConsole('FileSymLink not allowed');
+      {$endif OSPOSIX}
   finally
+    DeleteFile(lnk);
     RemoveDir(bak);
     DeleteFile(bak);
     DeleteFile(dst);
@@ -2833,6 +2927,38 @@ const
     CheckHash(D.SaveTo, $55A23EC0, 'test64k');
   end;
 
+  procedure TestBinaryArrayBounds;
+  var
+    a: TRawUtf8DynArray;
+    b: TIntegerDynArray;
+
+    procedure CheckCount(var value; info: PRttiInfo; count: cardinal);
+    var
+      original, binary, tmp: RawByteString;
+      buf: array[0..4] of byte;
+    begin
+      original := DynArraySave(value, info); // one item, one-byte count
+      Check(BinaryLoad(@value, original, info, [rkDynArray]));
+      ToVarUInt32(count, @buf[0]);
+      FastSetRawByteString(tmp, @buf, ToVarUInt32Length(count));
+      binary := copy(original, 1, 2) + tmp + copy(original, 4, MaxInt);
+      try
+        BinaryLoad(@value, binary, info, [rkDynArray]);
+        Check(false, 'invalid binary array count');
+      except
+        on E: EFastReader do
+          Check(DynArraySave(value, info) = original, 'reject before allocation');
+      end;
+    end;
+
+  begin
+    SetLength(a, 1); // empty string occupies just one encoded byte
+    CheckCount(a, TypeInfo(TRawUtf8DynArray), 2);
+    CheckCount(a, TypeInfo(TRawUtf8DynArray), cardinal(MaxInt) + 1);
+    SetLength(b, 1);
+    CheckCount(b, TypeInfo(TIntegerDynArray), 2);
+  end;
+
   procedure TestCities;
   var
     i: PtrInt;
@@ -2875,6 +3001,7 @@ begin
   h := TypeInfoToHash(TypeInfo(TAmountIDynArray));
   Check(h=$4051BAC,'TypeInfoToHash(TAmountIDynArray)');
   }
+  TestBinaryArrayBounds;
   Check(not IsRawUtf8DynArray(nil), 'IsRawUtf8DynArray0');
   Check(IsRawUtf8DynArray(TypeInfo(TRawUtf8DynArray)), 'IsRawUtf8DynArray1');
   Check(IsRawUtf8DynArray(TypeInfo(TRawUtf8DynArray1)), 'IsRawUtf8DynArray11');
@@ -3072,6 +3199,21 @@ begin
     Check(AI[i] = i);
   for i := 0 to 1999 do
     Check(AI[i + 50001] = 49000 - i);
+  AI2P.Init(TypeInfo(TIntegerDynArray), AI2, @count);
+  for i := 1 to 5 do
+    Check(AI2P.Add(i) = i - 1);
+  Check(AI2P.Capacity = 2000); // external count is less than length(AI2)
+  AIP.Clear;
+  AIP.AddDynArray(@AI2P, 2);
+  AIP.AddDynArray(@AI2P, 5);
+  AIP.AddDynArray(@AI2P, 6);
+  AIP.AddDynArray(@AI2P, 0, 0);
+  CheckEqual(AIP.SaveToJson, '[3,4,5]');
+  AIP.AddDynArray(@AI2P, 3, 10);
+  AIP.AddDynArray(@AI2P, 1, 2);
+  AIP.AddDynArray(@AI2P, -1); // = all items
+  CheckEqual(AIP.SaveToJson, '[3,4,5,4,5,2,3,1,2,3,4,5]');
+  CheckEqual(AIP.AddArray(AI2, -1), length(AI2));
   // validate TSynValidates (an array of classes is an array of PtrInt)
   AVP.Init(TypeInfo(TSynValidates), AV);
   for i := 0 to 1000 do
@@ -3866,6 +4008,9 @@ type
     fYearOfBirth: Int64;
     fYearOfDeath: integer;
     fEnum: TEnum;
+    fCaption: RawUtf8;
+    function GetCaption: RawUtf8;
+    procedure SetCaption(const Value: RawUtf8);
     function GetEnum: TEnum;
     procedure SetEnum(const Value: TEnum);
   published // properties are in another order
@@ -3879,6 +4024,10 @@ type
       read fYearOfDeath write fYearOfDeath;
     property Enum: TEnum
       read GetEnum write SetEnum;
+    property Caption: RawUtf8
+      read GetCaption write fCaption;
+    property OwnCaption: RawUtf8
+      read fCaption write SetCaption;
   end;
 
   TPeopleR = packed record
@@ -3909,6 +4058,18 @@ type
      Nome: RawUtf8;
      Cpf: RawUtf8;
    end;
+
+function TPeople2.GetCaption: RawUtf8;
+begin
+  result := fCaption;
+  if result = '' then
+    result := fLastName; // default value
+end;
+
+procedure TPeople2.SetCaption(const Value: RawUtf8);
+begin
+  fCaption := Value;
+end;
 
 function TPeople2.GetEnum: TEnum;
 begin
@@ -4037,6 +4198,21 @@ begin
     CheckEqual(o1.LastName, o2.LastName);
     CheckEqual(o1.YearOfBirth, o2.YearOfBirth);
     CheckEqual(o1.YearOfDeath, o2.YearOfDeath);
+    // TRttiFilter on a property with a getter and a direct field write
+    fo := TRttiFilter.Create(TPeople2);
+    try
+      fo.AddClass('Caption', [TSynValidateNonVoidText, TSynFilterUpperCase]);
+      CheckEqual(o2.Caption, 'titi');
+      Check(fo.Validate(o2) = '', 'getter validate');
+      fo.Filter(o2);
+      CheckEqual(o2.Caption, 'TITI', 'getter filter');
+      CheckEqual(o2.LastName, 'titi');
+      // and the reverse: a direct field read and a setter
+      CheckEqual(Rtti.RegisterClass(o2).Props.Find('OwnCaption')^.
+        GetValueText(o2), 'TITI', 'setter');
+    finally
+      fo.Free;
+    end;
     // TRecordPeople <--> TOrmPeople record/class mapping
     p.YearOfBirth := -1;
     CheckEqual(p.YearOfBirth, -1);
@@ -4111,6 +4287,43 @@ begin
     CheckEqual(r.YearOfBirth, o2.YearOfBirth);
     CheckEqual(r.Unused, 0);
     Check(r.Enum = e4);
+    // Map() should replace what AutoMap defined, in both directions
+    m.Init(TPeople2, TypeInfo(TPeopleR)).AutoMap.Map('LastName', 'FirstName');
+    r.LastName := 'keep';
+    m.ToB(o2, @r);
+    CheckEqual(r.FirstName, 'titi', 'map1');
+    CheckEqual(r.LastName, 'keep', 'map2');
+    CheckEqual(m.Compare(o2, @r), 0, 'map3');
+    m.Init(TPeople2, TypeInfo(TPeopleR)).AutoMap.Map('FirstName', 'LastName');
+    r.LastName := 'new';
+    r.FirstName := 'keep';
+    m.ToA(o2, @r);
+    Check(o2.FirstName = 'new', 'map4');
+    CheckEqual(o2.LastName, 'titi', 'map5');
+    CheckEqual(m.Compare(o2, @r), 0, 'map6');
+    m.Init(TPeople2, TypeInfo(TPeopleR)).AutoMap.Map([
+      'LastName', '',            // ignored
+      '',         'YearOfBirth']);
+    r.LastName := 'keep';
+    r.YearOfBirth := 1;
+    m.ToB(o2, @r);
+    CheckEqual(r.LastName, 'keep', 'map7');
+    CheckEqual(r.YearOfBirth, 1, 'map8');
+    m.ToA(o2, @r);
+    CheckEqual(o2.LastName, 'titi', 'map9');
+    CheckEqual(o2.YearOfBirth, 1926, 'map10');
+    CheckEqual(m.Compare(o2, @r), 0, 'map11');
+    // an unknown name should not remove the mapping of the other direction
+    m.Init(TPeople2, TypeInfo(TPeopleR)).AutoMap.Map([
+      'RowID',    'YearOfBirth',
+      'LastName', 'Unknown']);
+    m.ToB(o2, @r);
+    CheckEqual(r.YearOfBirth, 1926, 'map12');
+    r.LastName := 'titi';
+    o2.LastName := '';
+    m.ToA(o2, @r);
+    CheckEqual(o2.LastName, 'titi', 'map13');
+    o2.FirstName := 'toto';
     // TPeople2 <--> TPeopleR class/record custom fields mapping with TRttiMap
     m.Init(TPeople2, TypeInfo(TPeopleR)).Map([
       'firstName',   'lastname', // inverted
@@ -4397,6 +4610,7 @@ var
   g, g2: TGuid;
   h, h2: THash512Rec;
   pt: TRttiParserType;
+  rc: TRttiCustom;
 const
   Guid: TGuid = '{c9a646d3-9c61-4cb7-bfcd-ee2522c8f633}';
 begin
@@ -4414,6 +4628,12 @@ begin
   Check(IsEqualGuid(g2, Guid));
   Check(GuidToString(Guid) = '{C9A646D3-9C61-4CB7-BFCD-EE2522C8F633}');
   Check(IsEqualGuid(RawUtf8ToGuid(s), Guid));
+  // oldest Delphi can't compile TypeInfo(TGuid) -> use PT_INFO[ptGuid]
+  rc := Rtti.RegisterType(PT_INFO[ptGuid]);
+  Check(rc.ValueSetText(@g, s));
+  Check(IsEqualGuid(g, Guid));
+  Check(rc.ValueSetText(@g, ''), 'void');
+  Check(IsNullGuid(g));
   Check(TrimGuid(s));
   CheckEqual(s, 'c9a646d39c614cb7bfcdee2522c8f633');
   FillZero(g);
@@ -6393,6 +6613,37 @@ begin
     check(match.Match('abxcy123d'));
     check(not match.Match('abcyd'));
     check(not match.Match('abxcyde'));
+    match.Prepare('?', false, reuse);
+    check(match.Match('a'));
+    check(not match.Match(''));
+    check(not match.Match('ab'));
+    match.Prepare('*.[ch]', false, reuse);
+    check(match.Match('.c'));
+    check(match.Match('a.c'));
+    check(match.Match('ab.cd.h'));
+    check(not match.Match('ls'));
+    check(not match.Match('c'));
+    check(not match.Match('a.o'));
+    check(not match.Match('a.cc'));
+    match.Prepare('disk*[0-9]', false, reuse);
+    check(match.Match('disk1'));
+    check(match.Match('disk12'));
+    check(match.Match('disk a1'));
+    check(not match.Match('disk'));
+    check(not match.Match('disk1a'));
+    match.Prepare('[a-z]*~', false, reuse);
+    check(match.Match('a~'));
+    check(match.Match('a.pas~'));
+    check(not match.Match('a'));
+    check(not match.Match('a.pas'));
+    match.Prepare('[0-9]*?', false, reuse);
+    check(match.Match('12'));
+    check(match.Match('123'));
+    check(not match.Match('1'));
+    match.Prepare('[0-9]**', false, reuse);
+    check(match.Match('1'));
+    check(match.Match('12'));
+    check(not match.Match('a1'));
     match.Prepare(
       '************************************************' +
       '************************************************' +
@@ -6481,6 +6732,14 @@ begin
         ['2', '57 2 3 4 1', '2 3', '41', '4 3', '3 5"7', '1 4 57', '1 4 6']);
     Test('1 - ( 4 & ( 5* + 6* ) )', ['1', '1 2 3', '2 1', '1 4', '1 57', '1 6'],
         ['2', '57 2 3 4 1', '2 3', '41', '4 3', '3 5"7', '1 4 57', '1 4 6']);
+    Test('ab+cD*', ['ab', 'x ab', 'cD', 'cDe'], ['AB', 'x Ab', 'cd', 'CDE']);
+  finally
+    s.Free;
+  end;
+  s := TExprParserMatch.Create({casesensitive=}false);
+  try
+    Test('ab+cD*', ['ab', 'x ab', 'cD', 'cDe', 'AB', 'x Ab', 'cd', 'CDE'],
+                   ['abc', 'c', 'x']);
   finally
     s.Free;
   end;
@@ -11552,6 +11811,18 @@ procedure TTestCoreBase.Iso8601DateAndTime;
     CheckUtf8(not noTime, S);
   end;
 
+  procedure TestNumber(const Number, Expected: RawUtf8);
+  var
+    dt: TDateTimeDynArray;
+  begin
+    CheckEqual(DateTimeToIso8601Text(UnixTimeAnyToDateTime(Number)), Expected);
+    // the main use case is a TDateTime stored as a number in some JSON
+    CheckUtf8(DynArrayLoadJson(dt, Join(['[', Number, ']']),
+      TypeInfo(TDateTimeDynArray)), Number);
+    if CheckEqual(length(dt), 1, Number) then
+      CheckEqual(DateTimeToIso8601Text(dt[0]), Expected, Number);
+  end;
+
 var
   i: integer;
   D, D2: TDateTime;
@@ -11805,6 +12076,25 @@ begin
       true, 'T', true), '2026-01-01T12:00:23.123');
   CheckEqual(DateTimeToIso8601(Iso8601ToDateTime('2026-01-01T12:00:23.123456Z'),
       true, 'T', true), '2026-01-01T12:00:23.123');
+  // TDateTime from a JSON number: days, Unix seconds or Unix milliseconds
+  TestNumber('null', '');
+  TestNumber('42005', '2015-01-01');
+  TestNumber('42005.5', '2015-01-01T12:00:00');
+  TestNumber('1767225600', '2026-01-01');
+  TestNumber('1767225600000', '2026-01-01');
+  TestNumber('1420070400', '2015-01-01');
+  TestNumber('1420070400000', '2015-01-01');
+  TestNumber('631152000', '1990-01-01');
+  TestNumber('631152000000', '1990-01-01');
+  // each unit is recognized up to year 9999
+  CheckEqual(DateTimeToUnixTime(DATETIME_MAXIMAL + 1) - 1, UNIXTIME_MAXIMAL);
+  CheckEqual(DateTimeToUnixMSTime(DATETIME_MAXIMAL + 1) - 1,
+    UNIXTIMEMS_MAXIMAL);
+  TestNumber('2958465', '9999-12-31');
+  TestNumber('2958466', '1970-02-04T05:47:46');
+  TestNumber('253402300799', '9999-12-31T23:59:59');
+  TestNumber('253402300800', '1978-01-11T21:31:40');
+  TestNumber('253402300799999', '9999-12-31T23:59:59');
 end;
 
 {$R ..\src\mormot.tz.res} // validate our Win11-generated resource file

@@ -1519,10 +1519,16 @@ var
 
 /// convert a string into its INTEGER Curr64 (value*10000) representation
 // - this type is compatible with currency memory mapping with PInt64(@Curr)^
-// - fast conversion, using only integer operations
+// - using only integer ops: use StrToCurr64Exp() for the scientific notation
 // - if NoDecimal is defined, will be set to TRUE if there is no decimal, AND
 // the returned value will be an Int64 (not a PInt64(@Curr)^)
 function StrToCurr64(P: PUtf8Char; NoDecimal: PBoolean = nil): Int64;
+
+/// convert a string with an optional exponent into its INTEGER Curr64 value
+// - e.g. '1.23456789E7', as written from a double, returns 123456789000 whereas
+// StrToCurr64() ignores the exponent and returns 12345 (i.e. 1.2345 as currency)
+// - result is rounded to 4 decimals, or set to the closest limit if out of range
+function StrToCurr64Exp(P: PUtf8Char): Int64;
 
 /// convert a string into its currency representation
 // - will call StrToCurr64()
@@ -7224,6 +7230,107 @@ begin
     result := -result;
 end;
 
+function ExpToCurr64(P, E: PUtf8Char): Int64;
+var
+  D: PUtf8Char;
+  n, c: PtrInt;
+  minus: boolean;
+begin
+  // use the decimal digits: a double may be wrong by 0.0001 above 1E11
+  n := GetInteger(E + 1) + 4; // currency has 4 decimals
+  minus := P^ = '-';
+  D := P;
+  while (D <> E) and
+        (D^ <> '.') do
+  begin
+    if D^ in ['0' .. '9'] then
+      inc(n);
+    inc(D);
+  end;
+  // read n digits, then round to the nearest according to the following one
+  result := 0; // as negative, since -MIN_INT64 > MAX_INT64
+  while (n >= 0) and
+        ((P <> E) or
+         (result <> 0)) do
+  begin
+    c := 0; // after the last digit
+    if P <> E then
+    begin
+      c := ord(P^) - ord('0');
+      inc(P);
+      if PtrUInt(c) > 9 then
+        continue; // ignore sign and decimal point
+    end;
+    if n = 0 then
+    begin
+      if (c >= 5) and
+         (result <> MIN_INT64) then
+        dec(result);
+    end
+    else if result < ord(c > 8) - MAX_INT64_DIV10 then
+    begin
+      result := MIN_INT64; // out of range
+      break;
+    end
+    else
+      result := result * 10 - c;
+    dec(n);
+  end;
+  if not minus then
+    if result = MIN_INT64 then
+      result := MAX_INT64
+    else
+      result := -result;
+end;
+
+function StrToCurr64Exp(P: PUtf8Char): Int64;
+const
+  SCALE: array[0..4] of cardinal = (1, 10, 100, 1000, CURR_RES);
+var
+  S: PUtf8Char;
+  c, n: cardinal;
+begin
+  result := 0;
+  if P = nil then
+    exit;
+  while P^ in [#1 .. ' '] do
+    inc(P);
+  S := P;
+  if P^ in ['-', '+'] then
+    repeat
+      inc(P)
+    until P^ <> ' ';
+  repeat
+    c := byte(P^) - 48;
+    if c > 9 then
+      break;
+    result := result {$ifdef HASSLOWMUL64} shl 3 + result + result {$else} * 10 {$endif};
+    inc(result, c);
+    inc(P);
+  until false;
+  n := 4; // currency has 4 decimals
+  if P^ = '.' then
+    repeat
+      inc(P);
+      c := byte(P^) - 48;
+      if c > 9 then
+        break;
+      if n = 0 then
+        continue; // truncate as StrToCurr64(), but search for the exponent
+      result := result {$ifdef HASSLOWMUL64} shl 3 + result + result {$else} * 10 {$endif};
+      inc(result, c);
+      dec(n);
+    until false;
+  if P^ in ['E', 'e'] then
+  begin
+    result := ExpToCurr64(S, P);
+    exit;
+  end;
+  result := result * SCALE[n];
+  if S^ = '-' then
+    result := -result;
+end;
+
 function StrToCurrency(P: PUtf8Char): currency;
 var
   curr: currency; // safer with a transient local value
@@ -9411,7 +9518,7 @@ n:    if vfNullAsVoid in Flags then
       PtrIntToTempUtf8(vd^.VInteger, Res);
     varLongWord,
     varOleUInt:
-      QWordToTempUtf8(vd^.VInt64, Res);  // seldom called
+      QWordToTempUtf8(cardinal(vd^.VInteger), Res);  // seldom called
     varInt64:
       {$ifdef CPU64}
       PtrIntToTempUtf8(vd^.VInt64, Res);

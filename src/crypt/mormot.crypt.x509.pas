@@ -1265,6 +1265,26 @@ function X509IssueKemCsr(const Csr: RawByteString; const Signer, Authority: ICry
   const Trust: ICryptStore; ExpireDays: integer = 365;
   ValidDays: integer = 0): ICryptCert;
 
+/// encrypt id-data into a DER CMS AuthEnvelopedData with one ML-KEM recipient
+// - RFC 9629 / RFC 9936, HKDF-SHA256, AES Key Wrap, AES-128/256-GCM
+// - Recipient must be an already validated/trusted ML-KEM certificate; this
+// helper checks key usage, not trust or dates, and does not authenticate sender
+// - returns '' on failure; provider exceptions may propagate
+function X509CmsKemEncrypt(Recipient: TX509; const Message: RawByteString;
+  KeyBits: integer = 256): RawByteString;
+
+/// decrypt the supported DER CMS AuthEnvelopedData profile with an ML-KEM key
+// - Key must be associated with Recipient, e.g. from a hardware key provider
+// - accepts issuerAndSerialNumber or subjectKeyIdentifier, optional ukm,
+// AES-128/256-GCM with 12-byte nonce and 12..16 byte tag, no attributes
+// - KeyBits = 0 accepts either content cipher; otherwise requires exact match
+// - returns false and no plaintext on validation/authentication failure;
+// provider exceptions may propagate; true also supports empty plaintext
+// - Message and Cms must be distinct variables
+function X509CmsKemDecrypt(Recipient: TX509; const Key: ICryptPrivateKey;
+  const Cms: RawByteString; out Message: RawByteString;
+  KeyBits: integer = 0): boolean;
+
 /// could be called once additional CryptPublicKey[] / CryptPrivateKey[]
 // factories have been defined
 // - is called once in this unit initialization section to register the already
@@ -1300,6 +1320,9 @@ type
     // may be nil or a TCryptPrivateKeyRsa, TCryptPrivateKeyEcc,
     // TCryptPrivateKeyOpenSsl, TCryptPrivateKeyPkcs11 or TCryptPrivateKeyCng
     fPrivateKey: ICryptPrivateKey;
+    // retrieve the actual subject key factory for a provider-backed certificate
+    // - caa is the selected signature algorithm, irrelevant for a KEM key
+    function ResolveCertAlgo(caa: TCryptAsymAlgo): TCryptCertAlgo;
     // overriden to use a faster search with no temporary memory allocation
     class procedure InternalFind(Cert: PICryptCert; const Value: RawByteString;
       Method: TCryptCertComparer; Count, MaxCount: integer;
@@ -1395,6 +1418,15 @@ begin
   result := TXAttr(FindPropName(@XA_TEXT[succ(low(TXAttrOs))], Rdn, high(TXAttrOs)) + 1);
 end;
 
+var
+  // fast OID binary comparison search - initialized at unit startup
+  XE_OID_ASN:  array[TXExtension] of TAsnObject;
+  XCE_OID_ASN: array[TXCrlExtension] of TAsnObject;
+  XKU_OID_ASN: array[TXExtendedKeyUsage] of TAsnObject;
+  // some other pre-computed ASN.1 constants
+  XSA_OBJ_ASN, XSA_SEQ_ASN: array[TXSignatureAlgorithm] of TAsnObject;
+  PKCS9_EXTREQ_ASN, STATEMENT_OF_POSSESSION_ASN: TAsnObject;
+
 function XsaToSeq(xsa: TXSignatureAlgorithm): TAsnObject;
 begin
   case xsa of
@@ -1403,7 +1435,7 @@ begin
                       Asn(ASN1_OBJID, [])]); // e.g. for fUnsignedCrl
     xsaSha256Rsa .. xsaSha512Rsa:
       result := Asn(ASN1_SEQ, [
-                  AsnOid(pointer(ASN1_OID_SIGNATURE[xsa])),
+                  XSA_OBJ_ASN[xsa],
                   ASN1_NULL_VALUE // optional parameters
                 ]);
     xsaSha256RsaPss .. xsaSha512RsaPss:
@@ -1413,14 +1445,14 @@ begin
           AsnOid(pointer(CKA_OID[ckaRsaPss])),
           Asn(ASN1_SEQ, [ // RSASSA-PSS-params - see RFC 8017 A.2.3
             Asn(ASN1_CTC0, [Asn(ASN1_SEQ, [ // HashAlgorithm
-                              AsnOid(pointer(ASN1_OID_SIGNATURE[xsa])),
+                              XSA_OBJ_ASN[xsa],
                               ASN1_NULL_VALUE
                               ])
                            ]),
             Asn(ASN1_CTC1, [Asn(ASN1_SEQ, [ // MaskGenAlgorithm
                               AsnOid(ASN1_OID_PKCS1_MGF),
                               Asn(ASN1_SEQ, [
-                                AsnOid(pointer(ASN1_OID_SIGNATURE[xsa])),
+                                XSA_OBJ_ASN[xsa],
                                 ASN1_NULL_VALUE
                               ])
                             ])
@@ -1429,9 +1461,7 @@ begin
           ])
         ]);
     xsaSha256Ecc256 .. xsaMlDsa87: // with no parameters
-      result := Asn(ASN1_SEQ, [
-                  AsnOid(pointer(ASN1_OID_SIGNATURE[xsa]))
-                ]);
+      result := XSA_SEQ_ASN[xsa];
   end;
 end;
 
@@ -1497,13 +1527,6 @@ begin
   xka := CKA_TO_XKA[OidToCka(oid, oid2)];
   result := xka <> xkaNone;
 end;
-
-var
-  // fast OID binary comparison search - initialized at unit startup
-  XE_OID_ASN:  array[TXExtension] of TAsnObject;
-  XCE_OID_ASN: array[TXCrlExtension] of TAsnObject;
-  XKU_OID_ASN: array[TXExtendedKeyUsage] of TAsnObject;
-  PKCS9_EXTREQ_ASN, STATEMENT_OF_POSSESSION_ASN: TAsnObject;
 
 function OidToXa(bin: pointer; len: PtrInt): TXAttr;
 begin
@@ -3011,7 +3034,7 @@ begin
 end;
 
 // read an entire TLV while keeping the parent bounds and original signed bytes
-function CsrNext(var inp: TAsnBuffer; out buf: TAsnBuffer;
+function X509NextDer(var inp: TAsnBuffer; out buf: TAsnBuffer;
   var der: RawByteString): integer;
 var
   p: pointer;
@@ -3053,7 +3076,7 @@ begin
     if CsrOidEquals(oid, PKCS9_EXTREQ_ASN) then
     begin
       if (exts <> '') or
-         (CsrNext(vals, val, exts) <> ASN1_SEQ) or
+         (X509NextDer(vals, val, exts) <> ASN1_SEQ) or
          (vals.Len <> 0) then
         exit;
     end
@@ -3062,14 +3085,14 @@ begin
       if (issuerSerial <> '') or
          (AsnNextDer(vals, statement) <> ASN1_SEQ) or
          (vals.Len <> 0) or
-         (CsrNext(statement, identifier, issuerSerial) <> ASN1_SEQ) or
+         (X509NextDer(statement, identifier, issuerSerial) <> ASN1_SEQ) or
          (AsnNextDer(identifier, name) <> ASN1_SEQ) or
          (AsnNextDer(identifier, serial) <> ASN1_INT) or
          (serial.Len = 0) or
          (identifier.Len <> 0) then
         exit;
       if statement.Len <> 0 then
-        if (CsrNext(statement, val, embedded) <> ASN1_SEQ) or
+        if (X509NextDer(statement, val, embedded) <> ASN1_SEQ) or
            (statement.Len <> 0) then
           exit;
     end
@@ -3101,14 +3124,14 @@ begin
   inp.Len := length(der);
   if (AsnNextDer(inp, root) <> ASN1_SEQ) or
      (inp.Len <> 0) or
-     (CsrNext(root, info, nfo) <> ASN1_SEQ) or
+     (X509NextDer(root, info, nfo) <> ASN1_SEQ) or
      (AsnNextDer(info, val) <> ASN1_INT) or
      (val.Len <> 1) or
      (PByte(val.Data)^ <> 0) or
-     (CsrNext(info, val, raw) <> ASN1_SEQ) or
+     (X509NextDer(info, val, raw) <> ASN1_SEQ) or
      not x.Signed.Subject.FromAsn(raw) or
-     (CsrNext(info, spki, pk) <> ASN1_SEQ) or
-     (CsrNext(spki, alg, raw) <> ASN1_SEQ) or
+     (X509NextDer(info, spki, pk) <> ASN1_SEQ) or
+     (X509NextDer(spki, alg, raw) <> ASN1_SEQ) or
      (AsnNextDer(spki, bits) <> ASN1_BITSTR) or
      (bits.Len = 0) or
      (PAnsiChar(bits.Data)[-1] <> #0) or
@@ -3134,7 +3157,7 @@ begin
       exit;
   if (identifier <> '') <> kem then
     exit; // never treat a possession statement as ordinary proof of possession
-  if (CsrNext(root, alg, sa) <> ASN1_SEQ) or
+  if (X509NextDer(root, alg, sa) <> ASN1_SEQ) or
      (AsnNextDer(root, bits) <> ASN1_BITSTR) or
      (bits.Len = 0) or
      (PAnsiChar(bits.Data)[-1] <> #0) or
@@ -3150,7 +3173,7 @@ begin
      ((xsa in [xsaSha256RsaPss .. xsaSha512RsaPss]) or
       ((sa <> XsaToSeq(xsa)) and
        not ((xsa in [xsaSha256Rsa .. xsaSha512Rsa]) and
-            (sa = AsnSeq(AsnOid(pointer(ASN1_OID_SIGNATURE[xsa]))))))) then
+            (sa = XSA_SEQ_ASN[xsa])))) then
     exit;
   FastSetRawByteString(sig, bits.Data, bits.Len);
   if exts <> '' then
@@ -3211,8 +3234,8 @@ begin
   end;
 end;
 
-// RFC 9883 identifies the signer by issuer Name and certificate serial number
-function CsrIssuerSerial(x: TX509): RawByteString;
+// issuerAndSerialNumber as used by RFC 9883 and CMS
+function X509IssuerSerial(x: TX509): RawByteString;
 begin
   result := Asn(ASN1_SEQ, [
               x.Signed.Issuer.ToBinary,
@@ -3270,7 +3293,7 @@ begin
     if not AsnDecChunk(der) or
        ((embedded <> '') and (embedded <> der)) or
        not auth.LoadFromDer(der) or
-       (CsrIssuerSerial(auth) <> identifier) or
+       (X509IssuerSerial(auth) <> identifier) or
        not CsrSigningUsage(auth, usage) or
        not auth.Signed.IsValidDate or
        (x.Signed.Subject.CompareBinary(auth.Signed.Subject) <> 0) or
@@ -4243,6 +4266,52 @@ begin
 end;
 
 
+{ RFC 9629 / RFC 9936 CMS ML-KEM AuthEnvelopedData }
+
+function X509CmsKemEncrypt(Recipient: TX509; const Message: RawByteString;
+  KeyBits: integer): RawByteString;
+var
+  cka: TCryptKeyAlgo;
+  key: ICryptPublicKey;
+begin
+  FastAssignNew(result);
+  if (Recipient = nil) or
+     not Recipient.HasUsage(cuKeyEncipherment) or
+     (Recipient.Signed.SerialNumber = '') then
+    exit;
+  cka := XKA_TO_CKA[Recipient.Signed.SubjectPublicKeyAlgorithm];
+  if not (cka in CKA_MLKEM) then
+    exit;
+  key := Recipient.PublicKey;
+  if (key <> nil) and
+     (key.KeyAlgo = cka) then
+    result := CmsKemEncrypt(key, X509IssuerSerial(Recipient), Message, KeyBits);
+end;
+
+function X509CmsKemDecrypt(Recipient: TX509; const Key: ICryptPrivateKey;
+  const Cms: RawByteString; out Message: RawByteString; KeyBits: integer): boolean;
+var
+  cka: TCryptKeyAlgo;
+  rid: RawByteString;
+begin
+  result := false;
+  FastAssignNew(Message);
+  if (Recipient = nil) or
+     (Key = nil) or
+     not Recipient.HasUsage(cuKeyEncipherment) then
+    exit;
+  cka := XKA_TO_CKA[Recipient.Signed.SubjectPublicKeyAlgorithm];
+  if not (cka in CKA_MLKEM) or
+     (Key.KeyAlgo <> cka) or
+     (Key.ToSubjectPublicKey <> Recipient.Signed.SubjectPublicKey) then
+    exit;
+  if Recipient.Signed.SerialNumber <> '' then
+    rid := X509IssuerSerial(Recipient);
+  result := CmsKemDecrypt(Key, rid, Recipient.Signed.fRawSubjectKeyIdentifier,
+    Cms, Message, KeyBits);
+end;
+
+
 function X509CreateKemCsr(const Key: ICryptPrivateKey; const Signer: ICryptCert;
   IncludeSigner: boolean): RawUtf8;
 var
@@ -4279,7 +4348,7 @@ begin
     statement := Asn(ASN1_SEQ, [
                    AsnTyped(STATEMENT_OF_POSSESSION_ASN, ASN1_OBJID),
                    Asn(ASN1_SETOF, [
-                     Asn(ASN1_SEQ, [CsrIssuerSerial(x), cert])])]);
+                     Asn(ASN1_SEQ, [X509IssuerSerial(x), cert])])]);
     AddExt(ext, xeBasicConstraints, OID_SEQUENCE_EMPTY, {critical=}true);
     AddExt(ext, xeKeyUsage, OID_KU_KEYENCIPHERMENT, {critical=}true);
     if x.Signed.ExtensionRaw[xeSubjectAlternativeName] <> '' then
@@ -4677,6 +4746,23 @@ begin
   result := fPrivateKey <> nil;
 end;
 
+function TCryptCertX509Abstract.ResolveCertAlgo(
+  caa: TCryptAsymAlgo): TCryptCertAlgo;
+var
+  cka: TCryptKeyAlgo;
+begin
+  if fX509 <> nil then
+  begin
+    cka := XKA_TO_CKA[fX509.Signed.SubjectPublicKeyAlgorithm];
+    if cka in CKA_MLKEM then
+    begin
+      result := CryptCertX509Kem[cka];
+      exit;
+    end;
+  end;
+  result := CryptCertX509[caa];
+end;
+
 function TCryptCertX509Abstract.GetPrivateKey: RawByteString;
 begin
   if fPrivateKey = nil then
@@ -4731,7 +4817,17 @@ end;
 
 function TCryptCertX509Abstract.Encrypt(const Message: RawByteString;
   const Cipher: RawUtf8): RawByteString;
+var
+  bits: integer;
 begin
+  if IsKem then
+  begin
+    FastAssignNew(result);
+    bits := CmsKemCipherBits(Cipher);
+    if bits <> 0 then
+      result := X509CmsKemEncrypt(fX509, Message, bits);
+    exit;
+  end;
   if (fX509.HasUsage(cuDataEncipherment) or
       fX509.HasUsage(cuEncipherOnly)) and
      (fX509.PublicKey <> nil) then
@@ -4742,7 +4838,17 @@ end;
 
 function TCryptCertX509Abstract.Decrypt(const Message: RawByteString;
   const Cipher: RawUtf8): RawByteString;
+var
+  bits: integer;
 begin
+  if IsKem then
+  begin
+    FastAssignNew(result);
+    bits := CmsKemCipherBits(Cipher);
+    if bits <> 0 then
+      X509CmsKemDecrypt(fX509, fPrivateKey, Message, result, bits);
+    exit;
+  end;
   if (fPrivateKey <> nil) and
      (fX509.HasUsage(cuDataEncipherment) or
       fX509.HasUsage(cuDecipherOnly)) then
@@ -5703,7 +5809,7 @@ var
   o: TXExtension;
   c: TXCrlExtension;
   k: TXExtendedKeyUsage;
-  xsa: TXSignatureAlgorithm;
+  x: TXSignatureAlgorithm;
   caa: TCryptAsymAlgo;
 begin
   for o := succ(low(o)) to high(o) do
@@ -5712,6 +5818,8 @@ begin
     AsnEncOidVar(XCE_OID[c], XCE_OID_ASN[c]);
   for k := succ(low(k)) to high(k) do
     AsnEncOidVar(XKU_OID[k], XKU_OID_ASN[k]);
+  for x := succ(low(x)) to high(x) do
+    AsnOidSeq(pointer(ASN1_OID_SIGNATURE[x]), XSA_OBJ_ASN[x], XSA_SEQ_ASN[x]);
   AsnEncOidVar(ASN1_OID_PKCS9_EXTREQ, PKCS9_EXTREQ_ASN);
   AsnEncOidVar(ASN1_OID_STATEMENT_OF_POSSESSION, STATEMENT_OF_POSSESSION_ASN);
   // register this unit to our high-level cryptographic catalog
@@ -5724,11 +5832,11 @@ begin
   // 'x509-ps512' and 'x509-es256' certificates
   // - may be overriden by the faster mormot.crypt.openssl if included
   // - but still accessible from CryptCertX509[] global factories
-  for xsa := succ(low(xsa)) to high(xsa) do
-    if CryptPublicKey[XKA_TO_CKA[XSA_TO_XKA[xsa]]] <> nil then
+  for x := succ(low(x)) to high(x) do
+    if CryptPublicKey[XKA_TO_CKA[XSA_TO_XKA[x]]] <> nil then
     begin
-      caa := XSA_TO_CAA[xsa];
-      CryptCertX509[caa] := TCryptCertAlgoX509.Create(xsa, '');
+      caa := XSA_TO_CAA[x];
+      CryptCertX509[caa] := TCryptCertAlgoX509.Create(x, '');
       if CryptCert[caa] = nil then
         CryptCert[caa] := CryptCertX509[caa];
     end;

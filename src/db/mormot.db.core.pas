@@ -885,17 +885,26 @@ function SqlBegin(P: PUtf8Char): PUtf8Char;
 /// add a condition to a SQL WHERE clause, with an ' and ' if where is not void
 procedure SqlAddWhereAnd(var where: RawUtf8; const condition: RawUtf8);
 
-/// returns PosI(' FROM ', SQL) + 6 if found
+/// returns the position of the table name(s) after the first FROM of the SQL
+// - ignoring any comment or quoted text, and returning nil if there is no FROM
 function PosSelectTable(Sql: PUtf8Char): PUtf8Char;
 
 /// return true if the parameter is void or begin with a 'SELECT' SQL statement
 // - used to avoid code injection and to check if the cache must be flushed
 // - VACUUM, PRAGMA, or EXPLAIN statements also return true, since they won't
 // change the data content
-// - WITH recursive statement expect no INSERT/UPDATE/DELETE pattern in the SQL
+// - WITH recursive statement expect no INSERT/UPDATE/DELETE/REPLACE INTO in the
+// SQL, but in its comments or quoted text
 // - if P^ is a SELECT and SelectFields is set to a variable, it would
 // contain the field names, from SELECT ...field names... FROM
 function IsSelect(Sql: PUtf8Char; SelectFields: PRawUtf8 = nil): boolean;
+
+/// returns true for a simple SELECT statement without nested queries,
+// compound SELECT, explicit JOIN or Common Table Expressions
+// - conservative hardening of remote ORM access
+// - not intended as a full SQL syntax or security validator, but to quickly
+// validate e.g. TRestServerUriContext.OrmGetTable/OrmGetNoTable inputs
+function IsSimpleSqlSelect(Sql: PUtf8Char): boolean;
 
 /// check if the SQL is a cacheable Data Manipulation Language (DML) statement
 // - i.e. is SELECT, INSERT, UPDATE, DELETE with ? parameter(s), or a
@@ -2504,31 +2513,45 @@ const
   _FROM32 = ord('F') + ord('R') shl 8 + ord('O') shl 16 + ord('M') shl 24;
   _WHER32 = ord('W') + ord('H') shl 8 + ord('E') shl 16 + ord('R') shl 24;
 
-function PosSelectTable(Sql: PUtf8Char): PUtf8Char;
-begin
-  if Sql <> nil then
-    repeat
-      case Sql^ of
-        #0:
-          break;
-        #9 .. ' ':
-          begin
-            repeat
-              inc(Sql);
-              if Sql^ = #0 then
-                break;
-            until Sql^ > ' ';
-            if (PCardinal(Sql)^ and $dfdfdfdf = _FROM32) and
-               (Sql[4] <= ' ') then // found 'FROM table1,table2'
-            begin
-              result := GotoNextNotSpace(Sql + 5); // return 'table1,table2'
-              exit;
-            end;
-          end;
-      end;
+function GotoNextSqlWord(var Sql: PUtf8Char; out Len: PtrInt): PUtf8Char;
+begin // returns Len=0 at the end of the statement
+  repeat
+    result := SqlBegin(Sql); // ignore blanks and comments
+    Sql := result;
+    while tcIdentifier in TEXT_CHARS[Sql^] do
       inc(Sql);
-    until false;
+    Len := Sql - result;
+    if Len <> 0 then
+      exit;
+    case Sql^ of // ignore chars within quotes
+      '''', '"', '`':
+        Sql := GotoEndOfQuotedString(Sql);
+      '[':
+        repeat
+          inc(Sql);
+        until Sql^ in [#0, ']'];
+    end;
+    if Sql^ = #0 then
+      exit;
+    inc(Sql);
+  until false;
+end;
+
+function PosSelectTable(Sql: PUtf8Char): PUtf8Char;
+var
+  beg: PUtf8Char;
+  len: PtrInt;
+begin
   result := nil;
+  if Sql = nil then
+    exit;
+  repeat
+    beg := GotoNextSqlWord(Sql, len);
+    if len = 0 then
+      exit;
+  until (len = 4) and
+        (PCardinal(beg)^ and $dfdfdfdf = _FROM32); // found 'FROM table1,table2'
+  result := SqlBegin(Sql); // return 'table1,table2'
 end;
 
 function IsSelect(Sql: PUtf8Char; SelectFields: PRawUtf8): boolean;
@@ -2587,38 +2610,26 @@ begin
         // VACUUM or PRAGMA
         result := Sql[6] in [#0..' ', ';'];
       4:
-        // WITH ... INSERT/UPDATE/DELETE
+        // WITH ... INSERT/UPDATE/DELETE/REPLACE INTO
         begin
           inc(Sql, 4);
           if Sql^ > ' ' then
             exit;
           repeat // parse the Common Table Expressions (CTE)
-            case Sql^ of
-              #0:
+            beg := GotoNextSqlWord(Sql, len);
+            case len of
+              0:
                 break;
-              '''':
-                // ignore chars within quotes (? or 'where' may safely appear there)
-                repeat
-                  inc(Sql);
-                  if Sql^ = #0 then
-                    exit; // missing end quote -> ignore this invalid statement
-                until Sql^ = ''''; // double quotes will reuse this loop
-              #9 .. ' ':
-                begin
-                  repeat
-                    inc(Sql);
-                  until not (Sql^ in [#1 .. ' ']);
-                  if (IdemPCharSep(Sql, 'INSERT|UPDATE|DELETE|') >= 0) and
-                     (Sql[6] in [#1 .. ' ']) then
-                    exit;
-                  repeat
-                    inc(Sql);
-                  until not (Sql^ in [#1 .. ' ']);
-                end;
+              6:
+                if IdemPCharSep(beg, 'INSERT|UPDATE|DELETE|') >= 0 then
+                  exit;
+              7:
+                if IdemPChar(beg, 'REPLACE') and
+                   IdemPChar(SqlBegin(Sql), 'INTO') then
+                  exit; // is not the replace() function, nor a column name
             end;
-            inc(Sql);
           until false;
-          result := true;
+          result := beg^ = #0; // missing end quote -> ignore invalid statement
         end;
       5:
         // FireBird specific EXECUTE BLOCK RETURNS
@@ -2630,6 +2641,32 @@ begin
     end
   else
     result := true; // assume '' statement is SELECT command
+end;
+
+function IsSimpleSqlSelect(Sql: PUtf8Char): boolean;
+const
+  KEYWORD_LEN: array[0..4] of byte = (6, 5, 4, 9, 6);
+var
+  beg: PUtf8Char;
+  len, ndx: PtrInt;
+begin
+  result := false;
+  if Sql = nil then
+    exit;
+  beg := GotoNextSqlWord(Sql, len);
+  if (len <> 6) or
+     not IdemPChar(beg, 'SELECT') then
+    exit;
+  repeat
+    beg := GotoNextSqlWord(Sql, len);
+    if len = 0 then
+      break;
+    ndx := IdemPCharSep(beg, 'SELECT|UNION|JOIN|INTERSECT|EXCEPT|');
+    if (ndx >= 0) and
+       (len = KEYWORD_LEN[ndx]) then // exact keyword match
+      exit;
+  until false;
+  result := beg^ = #0;
 end;
 
 function IsCacheableDML(Sql: PUtf8Char): boolean;
@@ -3150,11 +3187,14 @@ begin
   begin
     repeat
       len := PStrLen(PPAnsiChar(c)^ - _STRLEN)^; // ColNames[] <> ''
-      if twoForceJsonExtended in CustomOptions then
+      if (twoForceJsonExtended in CustomOptions) and
+         JsonPropNameValid(PPUtf8Char(c)^) then
       begin
         SetLength(c^, len + 1); // colname: in-place
         PPUtf8Char(c)^[len] := ':';
       end
+      else if NeedsJsonEscape(PPUtf8Char(c)^, len) then
+        QuotedStrJson(c^, c^, '', ':') // e.g. SELECT max("Unit Price")
       else
       begin
         SetLength(c^, len + 3); // "colname": in-place
@@ -3179,7 +3219,7 @@ begin
     AddShort(',"values":["');
     // first row is FieldNames
     repeat
-      AddString(c^);
+      AddJsonEscape(pointer(c^));
       AddDirect('"', ',', '"');
       inc(c);
       dec(n);
@@ -3199,11 +3239,17 @@ begin
   begin
     if aColIndex = 0 then // non-expanded mode doesn't use ColNames[]
       SetLength(ColNames, aColCount);
-    if twoForceJsonExtended in CustomOptions then
+    if (twoForceJsonExtended in CustomOptions) and
+       JsonPropNameValid(aColName) then
     begin
       new := FastNewString(len + 1, CP_UTF8);
       MoveFast(aColName^, new^, len);
       new[len] := ':';
+    end
+    else if NeedsJsonEscape(aColName, len) then
+    begin
+      QuotedStrJson(aColName, len, ColNames[aColIndex], '', ':');
+      exit;
     end
     else
     begin
@@ -3223,7 +3269,7 @@ begin
       AddShort(',"values":["');
       // first row is FieldNames in non-expanded format
     end;
-    AddNoJsonEscape(aColName, len); // may be > 255 bytes
+    AddJsonEscape(aColName, len); // may be > 255 bytes
     if aColIndex = aColCount - 1 then
     begin
       // last AddColumn() call would finalize the non-expanded header

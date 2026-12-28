@@ -40,8 +40,10 @@ type
     procedure TestOne<T>(const li: IList<T>);
     procedure RunBenchmark(Sender: TObject);
     procedure DoIListSlow(Sender: TObject);
+    procedure DoIListSorted;
     procedure DoIListBulkDelete;
     procedure DoIKeyValueBulkDelete;
+    function OnCompareInteger(const A, B): integer;
   published
     procedure _IList;
     procedure _IKeyValue;
@@ -260,6 +262,20 @@ var
   h: THash128;
   r: TSynTestFailed;
   lr: IList<TSynTestFailed>;
+
+  procedure CheckAddFrom(const dest: IList<integer>; const expected: RawUtf8);
+  begin
+    dest.AddFrom(li, 2);
+    dest.AddFrom(li, 5);
+    dest.AddFrom(li, 6);
+    dest.AddFrom(li, 0, 0);
+    CheckEqual(dest.ToJson, '[3,4,5]');
+    dest.AddFrom(li, 4, 10);
+    dest.AddFrom(li, 1, 2);
+    dest.AddFrom(li, li.Count - 6); // Offset < 0 = all items
+    CheckEqual(dest.ToJson, expected);
+  end;
+
 begin
   // manual IList<integer> validation
   li := Collections.NewList<integer>;
@@ -343,6 +359,15 @@ begin
   CheckEqual(li.Add(3), 0);
   CheckEqual(li.Add(3), 0);
   CheckEqual(li.Count, 1);
+  // append some items from another list
+  li := Collections.NewList<integer>;
+  li.Capacity := 20; // more than Count
+  for i := 1 to 5 do
+    li.Add(i);
+  CheckAddFrom(Collections.NewList<integer>,
+    '[3,4,5,5,2,3,1,2,3,4,5]');
+  CheckAddFrom(Collections.NewList<integer>([loCreateUniqueIndex]),
+    '[3,4,5,2,1]');
   // manual IList<double> validation
   ld := Collections.NewList<double>;
   for d in ld do
@@ -496,7 +521,93 @@ begin
     Check(lr[i].TestName = 'n');
   for i := 0 to lr.Count - 1 do
     CheckEqual(StrToInt(lr[i].Error), i);
+  DoIListSorted;
   DoIListBulkDelete;
+end;
+
+function TTestCoreCollections.OnCompareInteger(const A, B): integer;
+begin
+  result := integer(A) - integer(B);
+end;
+
+function SortIntegerDescending(const A, B): integer;
+begin
+  result := integer(B) - integer(A);
+end;
+
+procedure TTestCoreCollections.DoIListSorted;
+var
+  li, ref: IList<integer>;
+  i: integer;
+  added: boolean;
+  a: TIntegerDynArray;
+  da: TDynArray;
+
+  procedure CheckNotSorted;
+  var
+    i: integer;
+  begin
+    Check(not li.Sorted);
+    for i := 0 to li.Count - 1 do
+      CheckEqual(li.IndexOf(li[i]), i);
+    li.Sort; // for the next test
+    Check(li.Sorted);
+  end;
+
+begin
+  ref := Collections.NewList<integer>;
+  for i := 20 downto 1 do
+    ref.Add(i * 10);
+  Check(not ref.Sorted);
+  li := Collections.NewList<integer>;
+  li.AddFrom(ref);
+  li.Sort;
+  // the list is still sorted after AddSorted()
+  CheckEqual(li.AddSorted(15, @added), 1);
+  Check(added);
+  Check(li.Sorted);
+  CheckEqual(li.IndexOf(15), 1);
+  // it is not sorted any more after any other modification
+  CheckEqual(li.Add(7), 21);
+  CheckNotSorted;
+  CheckEqual(li.Add(8), 22);
+  Check(li.Remove(8));
+  CheckNotSorted;
+  li[0] := 500;
+  CheckNotSorted;
+  li.Reverse;
+  CheckNotSorted;
+  li.Sort(OnCompareInteger, {descending=}true);
+  CheckNotSorted;
+  li.Sort(@SortIntegerDescending);
+  CheckNotSorted;
+  Check(li.TryFromBinary(ref.ToBinary));
+  CheckNotSorted;
+  li.Clear;
+  li.Sort; // a void list is sorted
+  Check(li.TryFromJson(ref.ToJson));
+  CheckNotSorted;
+  // direct TDynArray process
+  da.InitSpecific(TypeInfo(TIntegerDynArray), a, ptInteger);
+  for i := 1 to 20 do
+    da.Add(i);
+  da.EnsureSorted;
+  Check(da.Sorted, 'ordered');
+  da.EnsureSorted(@SortIntegerDescending);
+  Check(not da.Sorted, 'descending');
+  da.EnsureSorted(@SortIntegerDescending);
+  Check(not da.Sorted, 'already descending');
+  da.EnsureSorted(@SortDynArrayInteger);
+  Check(da.Sorted, 'same compare');
+  da.SortRange(5, 15, @SortIntegerDescending);
+  Check(not da.Sorted, 'range');
+  da.Sort;
+  Check(da.Sorted, 'default');
+  da.SortRange(5, 15);
+  Check(da.Sorted, 'default range');
+  da.Compare := nil; // Sorted is about the supplied function
+  da.Sort(@SortIntegerDescending);
+  Check(da.Sorted, 'no compare');
 end;
 
 var
