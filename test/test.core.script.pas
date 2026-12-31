@@ -24,6 +24,7 @@ uses
   mormot.core.log,
   mormot.core.perf,
   mormot.core.test,
+  mormot.lib.static,
   mormot.lib.quickjs,
   mormot.script.core,
   mormot.script.quickjs;
@@ -34,6 +35,8 @@ type
   protected
     fNativeCallCount: integer;
     fNativeLastArgs: RawUtf8;
+    /// callback for nested ThreadSafeCall tests
+    procedure NestedRequest(Engine: TThreadSafeEngine);
     /// native method for RegisterMethod test
     function NativeAdd(const This: variant; const Args: array of variant): variant;
     /// native method with string concatenation
@@ -249,18 +252,38 @@ begin
   end;
 end;
 
+procedure TTestCoreScript.NestedRequest(Engine: TThreadSafeEngine);
+begin
+  inc(fNativeCallCount);
+  if fNativeCallCount > 1 then
+    exit;
+  Engine.ThreadSafeCall(NestedRequest);
+  Check(SetFpuFlags(ffLibrary) = high(cardinal), 'nested call FPU flags');
+end;
+
 procedure TTestCoreScript.QuickJSEngine;
 var
   manager: TThreadSafeManager;
   engine: TQuickJSEngine;
   res: variant;
   hadError: boolean;
+  saved: cardinal;
 begin
   manager := TThreadSafeManager.Create(TQuickJSEngine, nil, 1);
   try
     engine := manager.NewEngine as TQuickJSEngine;
     // NewEngine creates engine outside pool, so we must Free it ourselves
     try
+      // ThreadSafeCall should restore the FPU flags of its caller
+      fNativeCallCount := 0;
+      saved := SetFpuFlags(ffPascal);
+      try
+        engine.ThreadSafeCall(NestedRequest);
+        Check(SetFpuFlags(ffPascal) = high(cardinal), 'caller FPU flags');
+      finally
+        ResetFpuFlags(saved);
+      end;
+      CheckEqual(fNativeCallCount, 2);
       // basic evaluation
       res := engine.Evaluate('2 + 2');
       CheckEqual(integer(res), 4, 'eval result');
@@ -308,6 +331,18 @@ begin
       engine.GarbageCollect;
     finally
       engine.Free;
+    end;
+    // one engine per thread, recreated when ContentVersion changes
+    try
+      engine := manager.ThreadSafeEngine as TQuickJSEngine;
+      res := engine.Evaluate('6 * 7');
+      CheckEqual(integer(res), 42, 'thread engine');
+      Check(manager.ThreadSafeEngine = engine, 'same engine');
+      manager.ContentVersion := 1;
+      engine := manager.ThreadSafeEngine as TQuickJSEngine;
+      CheckEqual(engine.ContentVersion, 1, 'new engine');
+    finally
+      manager.Engines.Clear; // before manager.Free
     end;
   finally
     manager.Free;

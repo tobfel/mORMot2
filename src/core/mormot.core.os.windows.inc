@@ -984,7 +984,7 @@ begin
   if (Dest = '') or
      (Time = 0) then
     exit;
-  h := FileOpen(Dest, fmOpenWrite);
+  h := FileOpen(Dest, fmOpenWriteShared); // may be read by another thread
   if not ValidHandle(h) then
     exit;
   UnixTimeToFileTime(Time, ft);
@@ -1440,7 +1440,7 @@ begin
 end;
 
 const
-  SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE = 2; // devmode
+  SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE = 2; // try devmode first
 var
   CreateSymbolicLinkW: function(lpSymlinkFileName, lpTargetFileName: PWideChar;
     dwFlags: DWord): byte; stdcall; // BYTEBOOL, not BOOL
@@ -1459,12 +1459,16 @@ begin
   sw := W32(SymLink, s);
   tw := W32(Target, t);
   result := CreateSymbolicLinkW(sw, tw, CreateSymbolicLinkFlags) <> 0;
-  if result or
-     (CreateSymbolicLinkFlags = 0) or
-     (GetLastError <> ERROR_INVALID_PARAMETER) then
-    exit;
-  CreateSymbolicLinkFlags := 0; // unsupported before Windows version 1703
-  result := CreateSymbolicLinkW(sw, tw, 0) <> 0;
+  if not result and
+     (CreateSymbolicLinkFlags <> 0) and
+     (GetLastError = ERROR_INVALID_PARAMETER) then
+  begin
+    CreateSymbolicLinkFlags := 0; // fallback
+    result := CreateSymbolicLinkW(sw, tw, 0) <> 0;
+  end;
+  if result and
+     (wsWine in WindowsSpecs) then // some Wine stub always returns true
+    result := FileIsSymLink(SymLink);
 end;
 
 function ValidHandle(Handle: THandle): boolean;
@@ -3534,6 +3538,37 @@ begin
   end;
   tmp.Done;
 end;
+
+function TWinRegistry.ReadEnumValueNames: TRawUtf8DynArray;
+var
+  count, maxlen, i, len: DWord;
+  tmp: TSynTempBuffer;
+begin
+  result := nil;
+  count := 0;
+  if (RegQueryInfoKeyW(key, nil, nil, nil, nil, nil, nil,
+       @count, @maxlen, nil, nil, nil) <> NO_ERROR) or
+     (count = 0) then
+    exit;
+  SetLength(result, count);
+  inc(maxlen);
+  tmp.Init(maxlen * SizeOf(WideChar));
+  try
+    for i := 0 to count - 1 do
+    begin
+      len := maxlen;
+      if RegEnumValueW(key, i, tmp.buf, len, nil, nil, nil, nil) <> NO_ERROR then
+      begin
+        result := nil;
+        exit;
+      end;
+      Unicode_ToUtf8(tmp.buf, len, result[i]);
+    end;
+  finally
+    tmp.Done;
+  end;
+end;
+
 
 const
   _TokenVirtualizationEnabled = TTokenInformationClass(24); // for oldest Delphi

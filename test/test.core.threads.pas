@@ -101,6 +101,7 @@ type
     fGate: TSynEvent;
     fDone: TSynEvent;
     fProbeResult: cardinal;
+    fProbeThread: TThreadID;
     fMainOwns: cardinal;
     procedure Setup; override;
     procedure CleanUp; override;
@@ -144,11 +145,16 @@ type
     procedure TestRWKind(Kind: TRWLockKind);
     procedure StressRW;
     procedure StressTryRW;
+    // TSynParallelProcess methods
+    procedure ParallelRange(IndexStart, IndexStop: integer);
+    procedure ParallelIdle(Sender: TObject);
+    procedure TestParallelProcess;
     // TSynEvent worker
     procedure EventWorker(Sender: TObject);
     // TSynQueue workers
     procedure TSynQueueSlow1(Sender: TObject);
     procedure TSynQueueSlow2(Sender: TObject);
+    function QueueProcess(Sender: TSynBackgroundQueue; Event: pointer): boolean;
     // single-thread TSynEvent state transitions - should run in the main thread
     procedure CoreClassesMainThread;
   published
@@ -1110,6 +1116,46 @@ begin
   end;
 end;
 
+procedure TTestCoreThreads.ParallelRange(IndexStart, IndexStop: integer);
+var
+  i: integer;
+begin
+  if GetCurrentThreadId = fProbeThread then
+    LockedAdd32(fProbeResult, 32); // executed by the calling thread
+  for i := IndexStart to IndexStop do
+    LockedAdd32(fProbeResult, 1 shl i);
+end;
+
+procedure TTestCoreThreads.ParallelIdle(Sender: TObject);
+begin
+  // the calling thread should only wait for the thread pool
+end;
+
+procedure TTestCoreThreads.TestParallelProcess;
+var
+  n: integer;
+  pool: TSynParallelProcess;
+begin
+  fProbeThread := GetCurrentThreadId;
+  for n := 2 downto 0 do
+  begin
+    pool := TSynParallelProcess.Create(n, 'parallel');
+    try
+      fProbeResult := 0;
+      pool.ParallelRunAndWait(ParallelRange, 5);
+      CheckEqual(fProbeResult, 32 + 31, 'ParallelRunAndWait');
+      fProbeResult := 0;
+      pool.ParallelRunAndWait(ParallelRange, 5, ParallelIdle);
+      CheckEqual(fProbeResult, 32 * ord(n = 0) + 31, 'OnMainThreadIdle');
+      fProbeResult := 0;
+      pool.ParallelRunAndWait(ParallelRange, 1, ParallelIdle);
+      CheckEqual(fProbeResult, 32 * ord(n = 0) + 1, 'OnMainThreadIdle single');
+    finally
+      pool.Free;
+    end;
+  end;
+end;
+
 procedure TTestCoreThreads.CoreClasses;
 begin
   // the Android FMX runner executes tests from a worker thread
@@ -1132,6 +1178,7 @@ begin
   WaitTasks('TSynEvent task done', WaitMS);
   // TSynQueueSlow1/2 above still use the test framework background worker
   RunWait(false, 5, false);
+  TestParallelProcess;
 end;
 
 type
@@ -1358,9 +1405,17 @@ begin
 end;
 
 
+function TTestCoreThreads.QueueProcess(Sender: TSynBackgroundQueue;
+  Event: pointer): boolean;
+begin
+  result := true;
+end;
+
 procedure TTestCoreThreads.TSynQueueSlow2(Sender: TObject);
 var
   i: PtrInt;
+  bg: TSynBackgroundQueue;
+  sub: TSynBackgroundQueues;
   j, v, expected, mask, waiters: integer;
   p: pointer;
   q: TSynQueue;
@@ -1611,6 +1666,28 @@ begin
   finally
     CleanupQueue;
     q.Free;
+  end;
+  // OnProcess and OnProcessMS are replicated to all threads of a queue
+  bg := TSynBackgroundQueue.Create(
+    'queue', TypeInfo(TIntegerDynArray), 10, nil, {threads=}3);
+  sub := bg.SubThreads;
+  try
+    CheckEqual(length(sub), 2);
+    bg.OnProcessMS := 20;
+    for i := 0 to high(sub) do
+      CheckEqual(sub[i].OnProcessMS, 20, 'from main thread');
+    sub[0].DelayProcess(21);
+    CheckEqual(bg.OnProcessMS, 21, 'from sub thread');
+    for i := 0 to high(sub) do
+      CheckEqual(sub[i].OnProcessMS, 21);
+    bg.OnProcess := QueueProcess;
+    for i := 0 to high(sub) do
+      Check(Assigned(sub[i].OnProcess));
+  finally
+    bg.Terminate; // also terminate the sub threads
+    for i := 0 to high(sub) do
+      sub[i].Free; // before bg.Free, which owns their shared queue
+    bg.Free;
   end;
 end;
 

@@ -32,6 +32,7 @@ uses
   mormot.orm.core,
   {%H-}mormot.orm.rest,
   mormot.orm.mongodb,
+  mormot.rest.server,
   mormot.rest.sqlite3;
 
 const
@@ -69,6 +70,7 @@ type
     fInts: TIntegerDynArray;
     fCreateTime: TCreateTime;
     fData: RawBlob;
+    fThumb: RawBlob;
     fFP: double;
   published
     property Name: RawUTF8
@@ -83,6 +85,8 @@ type
       read fInts write fInts;
     property Data: RawBlob
       read fData write fData;
+    property Thumb: RawBlob
+      read fThumb write fThumb;
     property CreateTime: TCreateTime
       read fCreateTime write fCreateTime;
     property FP: double
@@ -332,9 +336,17 @@ begin
   bytes := fClient.BytesTransmitted;
   Coll.Insert(fValues); // insert all values at once
   NotifyTestSpeed('rows inserted', Coll.Count, fClient.BytesTransmitted - bytes);
+  CheckEqual(Coll.Insert([]), 0, 'no document');
   jsonArray := Coll.FindJSON(null, BSONVariant('{_id:0}'));
   CheckEqual(JSONArrayCount(@jsonArray[2]), COLL_COUNT);
   CheckEqual(Hash32(jsonArray), HASH1, 'projection over a collection');
+  try
+    fDB.CollectionOrCreate['in$valid'].Save(fValues[0]);
+    Check(false, 'refused by the server');
+  except
+    on E: EMongoException do
+      Check(BSONVariantType.IsOfKind(fValues[0]._id, betObjectID), '_id');
+  end;
 end;
 
 procedure TTestDirect.GracefulReconnect;
@@ -357,14 +369,43 @@ var
   docs: variant;
   jsonOne, jsonArray: RawUTF8;
   bytes: Int64;
+  {$ifndef MONGO_OLDPROTOCOL}
+  cmd: variant;
+  bson: TBsonDocument;
+  item: TBsonIterator;
+  {$endif MONGO_OLDPROTOCOL}
 begin
   Coll := fDB.Collection[COLL_NAME];
   CheckEqual(Coll.Count, COLL_COUNT);
+  {$ifndef MONGO_OLDPROTOCOL}
+  try
+    docs := Coll.FindDoc('{Name:{$unknown:1}}', []);
+    Check(false, 'refused by the server');
+  except
+    on E: EMongoRequestException do
+      Check(E.ErrorDoc.errmsg <> '', 'errmsg');
+  end;
+  // batchSize=0 defers the division by zero until getMore
+  cmd := BsonVariant('{aggregate:?,pipeline:[{$project:{x:' +
+    '{$divide:[1,"$Number"]}}}],cursor:{batchSize:0}}', [], [COLL_NAME]);
+  Check(fDB.RunCommand(cmd, docs, COLL_NAME) <> '', 'getMore error');
+  Check(docs.errmsg <> '', 'getMore errmsg');
+  Check(not fDB.RunCommand(cmd, bson, COLL_NAME), 'getMore BSON error');
+  Check(item.Init(bson) and item.Next);
+  CheckEqual(item.Item.DocItemToInteger('ok', 1), 0);
+  Check(not item.Next);
+  {$endif MONGO_OLDPROTOCOL}
   bytes := fClient.BytesTransmitted;
   jsonArray := Coll.FindJSON(null, BSONVariant('{_id:0}'));
   CheckEqual(JSONArrayCount(@jsonArray[2]), COLL_COUNT);
   CheckEqual(Hash32(jsonArray), HASH1, 'projection over a collection');
   NotifyTestSpeed('rows read at once', Coll.Count, fClient.BytesTransmitted - bytes);
+  docs := Coll.AggregateDoc('{$group:{_id:null,max:{$max:"$Number"}}}', []);
+  Check(docs.max = COLL_COUNT - 1, 'one operator');
+  jsonOne := '{$match:{Number:{$lt:9}}},{$group:{_id:null,n:{$sum:1}}}';
+  jsonArray := '[{"_id":null,"n":9}]';
+  CheckEqual(Coll.AggregateJson(jsonOne, []), jsonArray, 'two operators');
+  CheckEqual(Coll.AggregateJson('[' + jsonOne + ']', []), jsonArray, 'array');
   for i := 0 to COLL_COUNT - 1 do
   begin
     jsonOne := VariantSaveMongoJSON(fValues[i], modMongoStrict);
@@ -460,6 +501,8 @@ end;
 { TTestORM }
 
 procedure TTestORM.ConnectToLocalServer;
+var
+  options: TRestServerOptions;
 begin
   fMongoClient := TMongoClient.Create(MONGOSERVER, MONGOPORT);
   {$ifdef MONGO_OLDPROTOCOL}
@@ -479,11 +522,21 @@ begin
   CheckEqual(fDB.Name, DB_NAME);
   Check(fMongoClient.ServerBuildInfoNumber <> 0);
   fModel := TSQLModel.Create([TOrmOdm]);
-  fClient := TSQLRestClientDB.Create(fModel, nil, ':memory:', TSQLRestServerDB);
+  options := RestServerOptionsDefault;
+  exclude(RestServerOptionsDefault, rsoNoTableURI); // requires remote ORM
+  try
+    fClient := TSQLRestClientDB.Create(fModel, nil, ':memory:', TSQLRestServerDB);
+  finally
+    RestServerOptionsDefault := options;
+  end;
   fStorageMongoDB := OrmMapMongoDB(TOrmOdm, fClient.Server.OrmInstance, fDB, 'mORMot');
   check(fStorageMongoDB <> nil);
+  // run all those tests with renamed fields
+  fClient.Server.Model.Props[TOrmOdm].ExternalDB.MapFields([
+    'Name', 'n', 'Age', 'a', 'Value', 'v', 'Data', 'd', 'Thumb', 'errmsg']);
   fClient.Server.CreateMissingTables;
   fStorageMongoDB.Drop;
+  Check(fClient.Server.CreateSqlIndex(TOrmOdm, 'Name', {unique=}true));
   CheckEqual(fClient.TableRowCount(TOrmOdm), 0);
   fStartTimeStamp := fClient.Server.Server.GetServerTimeStamp;
   Check(fStartTimeStamp > 10000);
@@ -500,8 +553,10 @@ end;
 procedure TTestORM.Insert;
 var
   R: TOrmOdm;
-  i: integer;
+  i, n: integer;
   bytes: Int64;
+  IDs: TIDDynArray;
+  mode, compute: TRestStorageMongoDBEngineAddComputeID;
 begin
   CheckEqual(fClient.TableRowCount(TOrmOdm), 0);
   bytes := fMongoClient.BytesTransmitted;
@@ -522,6 +577,36 @@ begin
   end;
   NotifyTestSpeed('rows inserted', COLL_COUNT, fMongoClient.BytesTransmitted - bytes);
   CheckEqual(fClient.TableRowCount(TOrmOdm), COLL_COUNT);
+  mode := fStorageMongoDB.EngineAddCompute;
+  R := TOrmOdm.Create;
+  try
+    n := COLL_COUNT;
+    for compute := eacLastIDEachTime to eacMaxIDEachTime do
+      if compute <> eacMaxIDOnce then
+      begin
+        fStorageMongoDB.EngineAddCompute := compute;
+        fClient.BatchStart(TOrmOdm);
+        for i := 1 to 2 do
+        begin
+          if i = 1 then
+            R.Name := Make(['Z', n + i])
+          else
+            R.Name := Make(['a', n + i]); // case-sensitive value
+          fClient.BatchAdd(R, True);
+        end;
+        CheckEqual(fClient.BatchSend(IDs), HTTP_SUCCESS);
+        CheckEqual(Int64DynArrayToCsv(TInt64DynArray(IDs)),
+          FormatUtf8('%,%', [n + 1, n + 2]), ToText(compute)^);
+        inc(n, 2);
+      end;
+    // ORDER BY a non-selected field should still be case insensitive
+    CheckEqual(fClient.Orm.OneFieldValues(TOrmOdm, 'RowID',
+      FormatUtf8('RowID>% order by Name', [n - 2])),
+      FormatUtf8('%,%', [n, n - 1]));
+  finally
+    fStorageMongoDB.EngineAddCompute := mode;
+    R.Free;
+  end;
   fStorageMongoDB.Drop;
 end;
 
@@ -975,12 +1060,22 @@ begin
 end;
 
 procedure TTestORM.Blobs;
+const
+  BIG_ID = Int64(1) shl 40 + 1; // e.g. from SetEngineAddComputeIdentifier()
 var
   R: TOrmOdm;
   i, n: integer;
   blob, blobRead: RawBlob;
   bytes, i64: Int64;
 begin
+  R := TOrmOdm.Create(fClient.Orm, 1);
+  try
+    R.Data := 'previous';
+    Check(fClient.Server.RetrieveBlobFields(R), 'no blob stored yet');
+    CheckEqual(R.Data, '');
+  finally
+    R.Free;
+  end;
   SetLength(blob, 8);
   bytes := fMongoClient.BytesTransmitted;
   for i := 1 to COLL_COUNT do
@@ -1039,6 +1134,7 @@ begin
       PIntegerArray(blob)[0] := n * 2;
       PIntegerArray(blob)[1] := n * $02030405;
       CheckEqual(R.Data, blob);
+      CheckEqual(R.Thumb, '');
       R.Data := '';
     end;
     CheckEqual(n, COLL_COUNT);
@@ -1049,6 +1145,22 @@ begin
   CheckEqual(i64, 0, '{Data:null}');
   check(fClient.OneFieldValue(TOrmOdm, 'count(*)', 'Data is not null', [], [], i64));
   CheckEqual(i64, COLL_COUNT, '{Data:{$ne:null}}');
+  R := TOrmOdm.Create;
+  try
+    R.IDValue := BIG_ID;
+    CheckEqual(fClient.Add(R, True, {ForceID=}True), BIG_ID);
+    R.Data := 'big ID';
+    R.Thumb := 'thumbnail';
+    Check(fClient.Server.UpdateBlobFields(R));
+    R.Data := '';
+    R.Thumb := '';
+    Check(fClient.Server.RetrieveBlobFields(R));
+    CheckEqual(R.Data, 'big ID');
+    CheckEqual(R.Thumb, 'thumbnail');
+    Check(fClient.Delete(TOrmOdm, BIG_ID));
+  finally
+    R.Free;
+  end;
 end;
 
 procedure TTestORM.Delete;

@@ -534,7 +534,8 @@ type
   TRestClientCallbacks = class(TObjectLightLock)
   protected
     fCurrentID: integer; // thread-safe TRestClientCallbackID sequence generator
-    function UnRegisterByIndex(index: integer): boolean;
+    fRegistrationSession: cardinal;
+    fRegistrationGeneration: integer;
   public
     /// how many callbacks are registered
     Count: integer;
@@ -544,6 +545,10 @@ type
     List: array of TRestClientCallbackItem;
     /// initialize the storage list
     constructor Create(aOwner: TRestClientUri); reintroduce;
+    /// atomically snapshot the count, session and registration generation
+    // - generation changes on the first registration in an empty list or a new session
+    function RegistrationSnapshot(out aSession: cardinal;
+      out aGeneration: integer): integer;
     /// register a callback event interface instance from a new computed ID
     function DoRegister(aInstance: pointer;
       aFactory: TInterfaceFactory): TRestClientCallbackID; overload;
@@ -591,11 +596,12 @@ type
     fServiceRoutingSupports: TRestClientSideInvoke;
     fInternalState: set of (
       isDestroying, isInAuth, isClientError, needsBearer, hasSoa);
+    fSafeProcess: boolean; // fSafe also protects any close/retry sequence
     fLastErrorCode: integer;
     fLastErrorMessage: RawUtf8;
     fLastErrorException: ExceptClass;
     fSafe: IAutoLocker; // to make the Uri() method thread-safe
-    fReconnectThread: TSynBackgroundThreadProcess; // optional for WebSockets
+    fConnectThreadID: TThreadID; // <> 0 if IsOpen calls events within fSafe
     fRemoteLogClass: TSynLog;
     fRemoteLogThread: TObject; // private TRemoteLogThread
     fRemoteLogOwnedByFamily: boolean;
@@ -1868,6 +1874,19 @@ begin
   Owner := aOwner;
 end;
 
+function TRestClientCallbacks.RegistrationSnapshot(out aSession: cardinal;
+  out aGeneration: integer): integer;
+begin
+  fSafe.Lock;
+  try
+    result := Count;
+    aSession := fRegistrationSession;
+    aGeneration := fRegistrationGeneration;
+  finally
+    fSafe.UnLock;
+  end;
+end;
+
 function TRestClientCallbacks.FindIndex(aID: TRestClientCallbackID): PtrInt;
 var
   P: PRestClientCallbackItem;
@@ -1895,7 +1914,8 @@ begin
   fSafe.Lock;
   try
     i := FindIndex(aItem.ID);
-    if i < 0 then
+    if (i < 0) or
+       (List[i].Instance = nil) then // being unregistered
       exit;
     result := true;
     aItem := List[i];
@@ -1923,47 +1943,66 @@ begin
   result := true;
 end;
 
-function TRestClientCallbacks.UnRegisterByIndex(index: integer): boolean;
-begin
-  result := false;
-  if cardinal(index) >= cardinal(Count) then
-    exit;
-  with List[index] do
-    if not ReleasedFromServer then
-    try
-      if Owner.FakeCallbackUnregister(Factory, ID, Instance) then
-        result := true;
-    except
-      // ignore errors at this point, and continue
-    end;
-  dec(Count);
-  if index < Count then
-    MoveFast(List[index + 1], List[index], (Count - index) * SizeOf(List[index]));
-end;
-
 function TRestClientCallbacks.UnRegister(aInstance: pointer): boolean;
 var
-  i: PtrInt;
+  pending: array of TRestClientCallbackItem;
+  i, n, j: PtrInt;
 begin
   result := false;
   if (self = nil) or
-     (Count = 0) then
+     (aInstance = nil) then
     exit;
+  n := 0;
   fSafe.Lock;
   try
     for i := Count - 1 downto 0 do
       if List[i].Instance = aInstance then
-        if UnRegisterByIndex(i) then
-          result := true
-        else
-          break;
+      begin
+        if pending = nil then
+          SetLength(pending, Count);
+        pending[n] := List[i];
+        inc(n);
+        List[i].Instance := nil; // no more dispatch; keep history until notified
+      end;
   finally
     fSafe.UnLock;
+  end;
+  if n = 0 then
+    exit;
+  try
+    // never hold the registry lock across Uri() / OnIdle / reconnection
+    for i := 0 to n - 1 do
+      with pending[i] do
+        if not ReleasedFromServer then
+        try
+          if Owner.FakeCallbackUnregister(Factory, ID, Instance) then
+            result := true;
+        except
+          // ignore errors at this point, and continue
+        end;
+  finally
+    fSafe.Lock;
+    try
+      for i := 0 to n - 1 do
+      begin
+        j := FindIndex(pending[i].ID);
+        if j >= 0 then
+        begin
+          dec(Count);
+          if j < Count then
+            MoveFast(List[j + 1], List[j], (Count - j) * SizeOf(List[j]));
+        end;
+      end;
+    finally
+      fSafe.UnLock;
+    end;
   end;
 end;
 
 procedure TRestClientCallbacks.DoRegister(aID: TRestClientCallbackID;
   aInstance: pointer; aFactory: TInterfaceFactory);
+var
+  session: cardinal;
 begin
   if aID <= 0 then
     exit;
@@ -1976,6 +2015,17 @@ begin
       ID := aID;
       Instance := aInstance;
       Factory := aFactory;
+      ReleasedFromServer := false; // a previously removed slot may be reused
+    end;
+    if Owner = nil then
+      session := 0
+    else
+      session := Owner.SessionID;
+    if (Count = 0) or
+       (fRegistrationSession <> session) then
+    begin
+      fRegistrationSession := session;
+      InterlockedIncrement(fRegistrationGeneration);
     end;
     inc(Count);
   finally
@@ -2114,12 +2164,13 @@ procedure TRestClientUri.OnBackgroundProcess(
   Sender: TSynBackgroundThreadEvent; ProcessOpaqueParam: pointer);
 var
   Call: ^TRestUriParams absolute ProcessOpaqueParam;
-  retry: boolean;
+  retry, safe: boolean;
 begin
   if Call = nil then
     exit;
-  if fReconnectThread <> nil then
-    // serialize the entire close/retry sequence with background reconnection
+  safe := fSafeProcess; // may be set by an event during this call
+  if safe then
+    // serialize the entire close/retry sequence, e.g. with reconnection
     fSafe.Enter;
   try
     if Assigned(fOnBeforeCall) then
@@ -2152,7 +2203,7 @@ begin
       if not fOnAfterCall(self, Call^) then
         InternalClose;
   finally
-    if fReconnectThread <> nil then
+    if safe then
       fSafe.Leave;
   end;
 end;
@@ -2699,11 +2750,10 @@ var
       AppendLine(Call.InHead, [fSession.HttpHeader]);
     if SendData <> nil then
       Call.InBody := SendData^;
-    // a nested call from the reconnect thread or the OnIdle worker
+    // a nested call from the connecting thread or the OnIdle worker
     // already owns the connection. Do not queue it on another thread
     if Assigned(fOnIdle) and
-       ((fReconnectThread = nil) or
-        (GetCurrentThreadId <> fReconnectThread.ThreadID)) and
+       (GetCurrentThreadId <> fConnectThreadID) and
        ((fBackgroundThread = nil) or
         (GetCurrentThreadId <> fBackgroundThread.ThreadID)) then
     begin

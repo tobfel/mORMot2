@@ -2346,14 +2346,16 @@ type
     // - RowFirst and RowLast can be used to ask for a specified row extent
     // of the returned data (by default, all rows are retrieved)
     // - IDBinarySize will force the ID field to be stored as hexadecimal text
+    // - SkipField optionally omits one column from the JSON output
     procedure GetJsonValues(W: TResultsWriter; RowFirst: PtrInt = 0;
-      RowLast: PtrInt = 0; IDBinarySize: integer = 0); overload;
+      RowLast: PtrInt = 0; IDBinarySize: integer = 0;
+      SkipField: integer = -1); overload;
     /// same as the overloaded method, but appending an array to a TStream
     procedure GetJsonValues(Json: TStream; Expand: boolean; RowFirst: PtrInt = 0;
       RowLast: PtrInt = 0; IDBinarySize: integer = 0); overload;
     /// same as the overloaded method, but returning result into a RawUtf8
     function GetJsonValues(Expand: boolean; IDBinarySize: integer = 0;
-      BufferSize: integer = 0): RawUtf8; overload;
+      BufferSize: integer = 0; SkipField: integer = -1): RawUtf8; overload;
     /// save the table as CSV format, into a stream
     // - if Tab=TRUE, will use TAB instead of ',' between columns
     // - you can customize the ',' separator - use e.g. the global ListSeparator
@@ -8293,6 +8295,10 @@ begin
     {$endif NOPOINTEROFFSET}
       MoveFast(fData[Row + FieldCount], fData[Row],
         (fRowCount * FieldCount - Row) * SizeOf(fData[Row]));
+    {$ifndef NOTORMTABLELEN}
+    MoveFast(fLen[Row + FieldCount], fLen[Row],
+      (fRowCount * FieldCount - Row) * SizeOf(fLen[Row]));
+    {$endif NOTORMTABLELEN}
   end;
   dec(fRowCount);
   result := true;
@@ -9024,10 +9030,10 @@ begin
 end;
 
 procedure TOrmTableAbstract.GetJsonValues(
-  W: TResultsWriter; RowFirst, RowLast: PtrInt; IDBinarySize: integer);
+  W: TResultsWriter; RowFirst, RowLast: PtrInt; IDBinarySize, SkipField: integer);
 var
   U: PUtf8Char;
-  f, r, o: PtrInt;
+  f, r, o, c: PtrInt;
   i64: Int64;
 label
   str;
@@ -9049,15 +9055,20 @@ begin
   // get col names and types
   if fFieldType = nil then
     InitFieldTypes;
-  SetLength(W.ColNames, FieldCount);
+  if PtrUInt(SkipField) >= PtrUInt(FieldCount) then
+    SkipField := -1;
+  SetLength(W.ColNames, FieldCount - ord(SkipField >= 0));
+  c := 0;
   for f := 0 to FieldCount - 1 do
-  begin
-    W.ColNames[f] := GetU(0, f); // first Row is field Names
-    if not Assigned(OnExportValue) then
-      if (f = fFieldIndexID) and
-         (IDBinarySize > 0) then
-        W.ColNames[f] := 'id'; // ajax-friendly
-  end;
+    if f <> SkipField then
+    begin
+      W.ColNames[c] := GetU(0, f); // first Row is field Names
+      if not Assigned(OnExportValue) then
+        if (f = fFieldIndexID) and
+           (IDBinarySize > 0) then
+          W.ColNames[c] := 'id'; // ajax-friendly
+      inc(c);
+    end;
   W.AddColumns(RowLast - RowFirst + 1); // write or init field names (see JSON Expand)
   if W.Expand then
     W.AddDirect('[');
@@ -9067,11 +9078,18 @@ begin
   begin
     if W.Expand then
       W.AddDirect('{');
+    c := 0;
     for f := 0 to FieldCount - 1 do
     begin
+      if f = SkipField then
+      begin
+        inc(o);
+        continue;
+      end;
       U := GetResults(o);
       if W.Expand then
-        W.AddString(W.ColNames[f]); // '"' + ColNames[] + '":'
+        W.AddString(W.ColNames[c]); // '"' + ColNames[] + '":'
+      inc(c);
       if Assigned(OnExportValue) then
         W.AddString(OnExportValue(self, r, f, false))
       else if (IDBinarySize > 0) and
@@ -9134,7 +9152,7 @@ begin
 end;
 
 function TOrmTableAbstract.GetJsonValues(Expand: boolean;
-  IDBinarySize, BufferSize: integer): RawUtf8;
+  IDBinarySize, BufferSize, SkipField: integer): RawUtf8;
 var
   W: TResultsWriter;
   tmp: TTextWriterStackBuffer;
@@ -9145,7 +9163,7 @@ begin
     W := TResultsWriter.CreateOwnedStream(BufferSize);
   try
     W.Expand := Expand;
-    GetJsonValues(W, 0, 0, IDBinarySize); // create JSON data in MS
+    GetJsonValues(W, 0, 0, IDBinarySize, SkipField); // create JSON data in MS
     W.SetText(result);
   finally
     W.Free;
@@ -9985,41 +10003,52 @@ end;
 
 procedure TOrmTableAbstract.SortBitsFirst(var Bits);
 var
-  n, i, nset: PtrInt;
-  old:  array of TOrmTableData; // local copy
-  s, d: POrmTableData;
-  pass: boolean;
+  i, nset: PtrInt;
+  unset: TSynTempBuffer;
+
+  procedure MoveRows(s: PAnsiChar; n: PtrInt);
+  var
+    r: PtrInt;
+    d, u: PAnsiChar;
+  begin
+    // move the rows with bit set, then append the rows with bit unset
+    nset := 0;
+    d := s;
+    u := unset.buf;
+    for r := 0 to fRowCount - 1 do // first bit is for the first data row
+    begin
+      if GetBitPtr(@Bits, r) then
+      begin
+        MoveFast(s^, d^, n);
+        inc(d, n);
+        inc(nset);
+      end
+      else
+      begin
+        MoveFast(s^, u^, n);
+        inc(u, n);
+      end;
+      inc(s, n);
+    end;
+    MoveFast(unset.buf^, d^, u - PAnsiChar(unset.buf));
+  end;
+
 begin
   if (self = nil) or
      (fRowCount <= 1) or
      (FieldCount <= 0) then
     exit;
-  // move fData[] in two passes: rows with bit set, then rows with bit unset
   {$ifndef NOPOINTEROFFSET}
   if fDataSafe <> nil then
     EOrmTable.RaiseUtf8('%.SortBitsFirst after write', [self]);
   {$endif NOPOINTEROFFSET}
-  n := fRowCount * FieldCount;
-  SetLength(old, n);
-  d := @fData[FieldCount]; // ignore first row = header
-  MoveFast(d^, pointer(old)^, n * SizeOf(TOrmTableData));
-  n := FieldCount * SizeOf(TOrmTableData);
-  nset := 0;
-  for pass := true downto false do
-  begin
-    s := pointer(old);
-    for i := 1 to fRowCount do
-    begin
-      if GetBitPtr(@Bits, i) = pass then
-      begin
-        MoveFast(s^, d^, n);
-        inc(d, FieldCount);
-        if pass then
-          inc(nset);
-      end;
-      inc(s, FieldCount);
-    end;
-  end;
+  unset.Init(fRowCount * FieldCount * SizeOf(TOrmTableData));
+  // ignore first row = header
+  MoveRows(@fData[FieldCount], FieldCount * SizeOf(TOrmTableData));
+  {$ifndef NOTORMTABLELEN}
+  MoveRows(@fLen[FieldCount], FieldCount * SizeOf(integer));
+  {$endif NOTORMTABLELEN}
+  unset.Done;
   // recalcultate Bits[]
   FillCharFast(Bits, (fRowCount shr 3) + 1, 0);
   for i := 0 to nset - 1 do

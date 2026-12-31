@@ -1408,6 +1408,8 @@ end;
 procedure TTestCoreBase.Files;
 var
   src, dst, bak, lnk: TFileName;
+  h: THandle;
+  t: TUnixTime;
 begin
   src := TemporaryFileName(WorkDir, 'replace-file-test');
   dst := src + '.dst';
@@ -1430,6 +1432,15 @@ begin
     begin
       Check(not AppendToFile('lost', dst, 1));
       Check(StringFromFile(dst) = 'next'); // failed rotation must not truncate
+    end;
+    h := FileOpen(dst, fmOpenReadShared); // e.g. a progressive download
+    if not CheckFailed(ValidHandle(h)) then
+    try
+      t := UnixTimeUtc - SecsPerDay;
+      Check(FileSetDateFromUnixUtc(dst, t), 'date with a shared reader');
+      CheckEqual(FileAgeToUnixTimeUtc(dst), t);
+    finally
+      FileClose(h);
     end;
     Check(not FileIsSymLink(''));
     Check(not FileIsSymLink(lnk), 'missing');
@@ -2091,6 +2102,10 @@ begin
   D := S;
   s1 := TRawByteStringStream.Create(S);
   try
+    CheckEqual(s1.Seek(-17, soEnd), length(S) - 17, 'before the end');
+    CheckEqual(s1.Read(tmp, SizeOf(tmp)), 17);
+    Check(CompareMem(@tmp, @S[length(S) - 16], 17));
+    CheckEqual(s1.Seek(17, soEnd), length(S), 'not after the end');
     for buflen := 8 to 32 do
       for chunk := 1 to buflen * 3 do
       begin
@@ -5234,7 +5249,7 @@ begin
   Run('cat', '', 0, RUN_CMD + [roStdinNull]);
   Run('echo out; echo err >&2', 'out'#10'err'#10, 0, RUN_CMD + [roStderrMerge]);
   // env is supplied to the child process
-  Run('echo [$ZVB648]', '[bar]'#10, 0, RUN_CMD, 'ZVB648=bar'#0#0);
+  Run('echo "[$ZVB648]"', '[bar]'#10, 0, RUN_CMD, 'ZVB648=bar'#0#0);
   // wrkdir is applied to the child process only
   cwd := GetCurrentDir;
   dir := '/';
@@ -7367,6 +7382,35 @@ procedure TTestCoreBase.Integers;
     Includes64;
   end;
 
+  procedure CheckOneOffset;
+  var
+    one, values: TInt64DynArray;
+    bin: RawByteString;
+    r: TFastReader;
+    w: TBufferWriter;
+    buf: TTemp16;
+  begin
+    SetLength(one, 1);
+    one[0] := 7000000000;
+    w := TBufferWriter.Create(TRawByteStringStream, @buf, SizeOf(buf));
+    try
+      w.WriteVarUInt64DynArray(one, 1, {offset=}true);
+      w.WriteVarUInt32(21);
+      w.WriteVarUInt32(97);
+      bin := w.FlushTo;
+    finally
+      w.Free;
+    end;
+    r.Init(bin);
+    CheckEqual(r.ReadVarUInt64Array(values), 1, 'one offset');
+    CheckEqual(values[0], one[0]);
+    CheckEqual(r.VarUInt32, 21, 'next value');
+    Check(not r.EOF);
+    if not r.EOF then
+      CheckEqual(r.VarUInt32, 97);
+    Check(r.EOF);
+  end;
+
   procedure CheckLeb(const hex: RawUtf8; expected: Int64);
   var
     bin, encoded: RawByteString;
@@ -7425,6 +7469,52 @@ procedure TTestCoreBase.Integers;
         failed := true;
     end;
     Check(failed, 'VarLeb64 invalid input');
+  end;
+
+  procedure CheckSorted(const values: array of integer);
+  var
+    v: TIntegerDynArray;
+    r: TFastReader;
+    w: TBufferWriter;
+    bin: RawByteString;
+    buf: array[0 .. 7] of Int64; // only the first 32 bytes should be used
+  begin
+    buf[4] := 7;
+    w := TBufferWriter.Create(TRawByteStringStream, @buf, 32);
+    try
+      w.WriteVarUInt32Values(@values, length(values), wkSorted);
+      w.WriteVarUInt32(97);
+      bin := w.FlushTo;
+    finally
+      w.Free;
+    end;
+    CheckEqual(buf[4], 7, 'wkSorted overflow');
+    r.Init(bin);
+    CheckEqual(r.ReadVarUInt32Array(v), length(values), 'wkSorted count');
+    Check(CompareMem(pointer(v), @values, length(values) * 4), 'wkSorted');
+    CheckEqual(r.VarUInt32, 97);
+    Check(r.EOF, 'wkSorted EOF');
+  end;
+
+  procedure CheckSortedRaw(const hex: RawUtf8; expected: integer);
+  var
+    v: TIntegerDynArray;
+    r: TFastReader;
+    bin: RawByteString;
+    n: PtrInt;
+  begin
+    SetLength(v, 8);
+    bin := mormot.core.text.HexToBin(hex);
+    r.Init(bin);
+    // TSynLog.Family.ExceptionIgnoreCurrentThread := true; made by caller
+    try
+      n := r.ReadVarUInt32Array(v);
+    except
+      on E: EFastReader do
+        n := -1;
+    end;
+    CheckEqual(n, expected, hex);
+    CheckEqual(v[ord(bin[1])], 0, 'wkSorted after last value');
   end;
 
 var
@@ -7707,6 +7797,19 @@ begin
     for i := 0 to high(i64) do
       check(i64[i] = i);
   end;
+  // wkSorted with differences over 16-bit, several flushes and long ranges
+  CheckSorted([1, 65535, 65536, 131071, 140000, 300000, 300000, 300001]);
+  SetLength(i32, 2000);
+  i32[0] := 0;
+  for i := 1 to high(i32) do
+    if i and 63 < 20 then
+      i32[i] := i32[i - 1] + 1
+    else
+      i32[i] := i32[i - 1] + 1 shl (i mod 18);
+  CheckSorted(i32);
+  SetLength(i32, 500000);
+  FillIncreasing(pointer(i32), 1, length(i32));
+  CheckSorted(i32);
   SetLength(i32, 100000);
   n := 10;
   repeat
@@ -7726,6 +7829,7 @@ begin
   CheckEqual(length(i32), 2);
   CheckEqual(i32[0], 1);
   CheckEqual(i32[1], 2);
+  CheckOneOffset;
   // validate signed LEB128 as used by DWARF/DuckDB/Quack/WebAssembly
   CheckLeb('00', 0);
   CheckLeb('01', 1);
@@ -7751,6 +7855,13 @@ begin
     CheckLebError('80');
     CheckLebError('80808080808080808001');
     CheckLebError('80808080808080808080');
+    CheckSortedRaw('0203070000000100000000FFFF61', 2);
+    CheckSortedRaw('02030A0000000100000000FFFF00010061', -1); // 3 values
+    CheckSortedRaw('03030600000001000000FF0361', -1);         // 4 values
+    CheckSortedRaw('01030300000001000061', -1);               // truncated
+    CheckSortedRaw('0203060000000100000000FF61', -1);
+    CheckSortedRaw('04030600000001000000FE030061', -1);
+    CheckSortedRaw('04030500000001000000FF0361', -1);
   finally
     TSynLog.Family.ExceptionIgnoreCurrentThread := false;
   end;
@@ -14913,6 +15024,47 @@ procedure TTestCoreBase.Debugging;
     end;
   end;
 
+  procedure TestProperTime;
+  const
+    THREAD1 = '20260213 16410200  !  ';
+    THREAD2 = '20260213 16410200  "  ';
+    PROPER: array[0 .. 9] of integer = (
+      4000, 5000, 2000, 1000, 2000, 0, 2000, 0, 0, 0);
+  var
+    log: TSynLogFile;
+    source: RawUtf8;
+    i: PtrInt;
+  begin
+    source := 'test.exe 1.0.0 (2026-02-13 16:41:00)'#13#10 +
+      'Host=Test User=Test CPU=1 OS=0 Wow64=0 Freq=1000000'#13#10 +
+      'TSynLog 2.0 2026-02-13T16:41:00'#13#10#13#10 +
+      THREAD1 + '+    Invoice'#13#10 +
+      THREAD2 + '+    Refund'#13#10 +
+      THREAD1 + '+    '#9'Line'#13#10 +
+      THREAD1 + '+    '#9#9'Tax'#13#10 +
+      THREAD1 + '-    '#9#9'00.001.000'#13#10 +
+      THREAD1 + '-    '#9'00.003.000'#13#10 +
+      THREAD2 + '-    00.005.000'#13#10 +
+      THREAD1 + '+    '#9'Total'#13#10 +
+      THREAD1 + '-    '#9'00.002.000'#13#10 +
+      THREAD1 + '-    00.009.000'#13#10 +
+      THREAD1 + '+    Report'#13#10 + // still running
+      THREAD1 + '+    '#9'Page'#13#10 +
+      THREAD1 + '-    '#9'00.002.000'#13#10 +
+      THREAD2 + '+    Backup'#13#10 + // three nested methods still running
+      THREAD2 + '+    '#9'Dump'#13#10 +
+      THREAD2 + '+    '#9#9'Write'#13#10;
+    log := TSynLogFile.Create(pointer(source), length(source));
+    try
+      if CheckEqual(log.LogProcCount, length(PROPER)) then
+        for i := 0 to high(PROPER) do
+          CheckEqual(log.LogProc[i].ProperTime, PROPER[i],
+            log.EventText[log.LogProc[i].Index]);
+    finally
+      log.Free;
+    end;
+  end;
+
   procedure TestPlainText;
   var
     log: TSynLogFileView;
@@ -14971,6 +15123,39 @@ procedure TTestCoreBase.Debugging;
       log.Events := LOG_VERBOSE; // back to all rows
       log.Select(0);
       CheckEqual(log.SelectedCount, 2);
+    finally
+      log.Free;
+    end;
+  end;
+
+  procedure TestMergedProc;
+  const
+    ROW = '20260213 16410200  !  ';
+  var
+    log: TSynLogFile;
+    source: RawUtf8;
+  begin
+    source := 'test.exe 1.0.0 (2026-02-13 16:41:00)'#13#10 +
+      'Host=Test User=Test CPU=1 OS=0 Wow64=0 Freq=1000000'#13#10 +
+      'TSynLog 2.0 2026-02-13T16:41:00'#13#10#13#10 +
+      ROW + '+    Invoice'#13#10 +
+      ROW + '+    '#9'Line'#13#10 +
+      ROW + '+    '#9#9'Tax'#13#10 +
+      ROW + '-    '#9#9'00.001.000'#13#10 +
+      ROW + '-    '#9'00.003.000'#13#10 +
+      ROW + '+    '#9'Tax'#13#10 +
+      ROW + '-    '#9'00.002.000'#13#10 +
+      ROW + '-    00.009.000'#13#10;
+    log := TSynLogFile.Create(pointer(source), length(source));
+    try
+      CheckEqual(log.LogProcCount, 4);
+      log.LogProcMerged := true;
+      if CheckFailed(log.LogProcCount = 3) then
+        exit;
+      log.LogProcSort(soByName);
+      CheckEqual(log.LogProc[0].Time, 9000, 'Invoice');
+      CheckEqual(log.LogProc[1].Time, 3000, 'Line');
+      CheckEqual(log.LogProc[2].Time, 3000, 'Tax');
     finally
       log.Free;
     end;
@@ -15414,7 +15599,9 @@ begin
   // validate TSynLogFile
   TestLiveAppendedLines;
   TestPlainText;
+  TestProperTime;
   TestNoProcNoEvent;
+  TestMergedProc;
   TestZonedLayout;
   TestSaveToExeSigned;
   Test('D:\Dev\lib\SQLite3\exe\TestSQL3.exe 1.2.3.4 (2011-04-07 11:09:06)'#13#10 +

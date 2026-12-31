@@ -25,10 +25,10 @@ uses
   mormot.core.json,
   mormot.core.variants,
   mormot.core.os,
-  mormot.core.test,
   mormot.core.rtti,
   mormot.core.threads,
   mormot.core.mvc,
+  mormot.crypt.core,
   mormot.db.core,
   mormot.rest.core,
   mormot.rest.server,
@@ -168,7 +168,7 @@ begin
   run := TMvcRunOnRestServer.Create(self, aTemplatesFolder);
   run.SetCache('Default',     cacheRootIfNoSession, 15);
   run.SetCache('ArticleView', cacheWithParametersIfNoSession, 60);
-  run.SetCache('AuthorView',  cacheWithParametersIgnoringSession, 60);
+  run.SetCache('AuthorView',  cacheWithParametersIfNoSession, 60);
   //run.PublishOptions := run.PublishOptions - [cacheStatic];
   run.StaticCacheControlMaxAge := 60 * 30; // 30 minutes
   (run.Views as TMvcViewsMustache).

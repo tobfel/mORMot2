@@ -10611,7 +10611,7 @@ begin
 end;
 
 {$ifdef OSWINDOWS} // not defined in the Delphi RTL but in its Windows unit :(
-function GetCurrentThreadId: PtrUInt; stdcall; external 'kernel32';
+function GetCurrentThreadId: PtrUInt; stdcall; external 'kernel32.dll';
 function CoCreateGuid(var h: THash128Rec): PtrUInt; stdcall; external 'ole32.dll';
 procedure __Fill256FromOs(out e: THash256Rec);
 begin
@@ -11913,8 +11913,8 @@ end;
 
 {$ifdef OSWINDOWS} // use WinAPI on aarch64-win64
 
-function IsProcessorFeaturePresent(ProcessorFeature: cardinal): boolean;
-  stdcall; external 'kernel32';
+function IsProcessorFeaturePresent(ProcessorFeature: cardinal): LongBool;
+  stdcall; external 'kernel32.dll';
 
 const
   PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE = 30;
@@ -11923,7 +11923,7 @@ const
 procedure TestCpuFeatures;
 begin
   if IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE) then
-    CpuFeatures := CpuFeatures + [ahcAES, ahcSHA1, ahcSHA2];
+    CpuFeatures := CpuFeatures + [ahcAES, ahcSHA1, ahcSHA2, ahcPMULL];
   if IsProcessorFeaturePresent(PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE) then
     include(CpuFeatures, ahcCRC32);
 end;
@@ -14661,7 +14661,7 @@ begin
       soBeginning:
         result := Offset;
       soEnd:
-        result := size - Offset;
+        result := size + Offset;
     else
       result := Position + Offset; // soCurrent
     end;

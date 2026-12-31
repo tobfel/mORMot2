@@ -1966,11 +1966,18 @@ begin
       except
         pointer(fSecure) := nil; // leak better than propagated GPF
       end;
-      if fWr.Len = 0 then
-        sock.SetLinger(-1)       // normal close: don't wait for peer
-      else
+      {$ifndef OSDARWIN} // macOS may lose this RST: the client would hang
+      if fWr.Len <> 0 then
+      begin
         sock.SetLinger(0);       // unfinished write: RST + discard pending data
-      sock.ShutdownAndClose({rdwr=}false);
+        sock.Close;
+      end
+      else
+      {$endif OSDARWIN}
+      begin
+        sock.SetLinger(-1);      // normal close: don't wait for peer
+        sock.ShutdownAndClose({rdwr=}false);
+      end;
     end;
     // finalize the instance
     fHandle := 0; // to detect any dangling pointer
@@ -7486,7 +7493,14 @@ begin
   if HasFlagFast(fRelayActive) then
     exit;
   if fHttp.State in [hrsWaitAsyncProcessing .. hrsResponseDone] then
+  begin
+    // the read armed by AsyncResponseStart() was notified while the producer
+    // was owning the lock: process it, to notice a closed peer
+    if (fHttp.State = hrsSendChunked) and
+       HasFlagFast(fHttpResumeRead) then
+      SetFlag(fHttpReadArmed); // transfer the read to ProcessHttpResume
     exit;
+  end;
   fReadThread := Sender;
   if fRd.Len <> 0 then
   begin

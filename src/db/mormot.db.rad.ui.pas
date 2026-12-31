@@ -725,7 +725,7 @@ begin
     // get col names and types
     SetLength(W.ColNames, Data.FieldCount);
     for c := 0 to high(W.ColNames) do
-      StringToUtf8(Data.FieldDefs[c].Name, W.ColNames[c]);
+      StringToUtf8(Data.Fields[c].FieldName, W.ColNames[c]);
     W.AddColumns;
     W.AddDirect('[');
     repeat
@@ -749,7 +749,10 @@ begin
               W.Add(TLargeIntField(f).AsLargeInt);
             ftFloat,
             ftCurrency: // TCurrencyField is sadly a TFloatField (even on FPC)
-              W.Add(f.AsFloat, TFloatField(f).Precision);
+              if TFloatField(f).Precision > 0 then
+                W.Add(f.AsFloat, TFloatField(f).Precision)
+              else
+                W.AddDouble(f.AsFloat); // FPC sets -1 if not specified
             ftBcd:
               W.AddCurr(f.AsCurrency);
             ftFMTBcd:
@@ -978,15 +981,14 @@ var
   v: PVariant;
 begin
   result := nil; // default is null on error
-  f := Field.Index;
+  f := Field.FieldNo - 1; // Field.Index is changed e.g. by a moved column
   if (cardinal(RowIndex) >= cardinal(fValuesCount)) or
      (PtrUInt(f) >= PtrUInt(length(fColumns))) then
     exit;
   col := @fColumns[f];
   if col^.FieldType in
            [mormot.db.core.ftNull,
-            mormot.db.core.ftUnknown,
-            mormot.db.core.ftCurrency] then
+            mormot.db.core.ftUnknown] then
     exit;
   if not _SafeObject(fValues[RowIndex], dv) then
     exit;
@@ -996,15 +998,21 @@ begin
   v := @dv^.Values[ndx];
   if VarIsEmptyOrNull(v^) then
     exit
-  else if OnlyCheckNull then
+  else if OnlyCheckNull and
+          not (col^.FieldType in
+                 [mormot.db.core.ftDouble,
+                  mormot.db.core.ftCurrency]) then // null if not a number
     result := @fTemp64 // something not nil, but clearly incorrect
   else
     case col^.FieldType of
       mormot.db.core.ftInt64:
         if VariantToInt64(v^, fTemp64) then
           result := @fTemp64;
-      mormot.db.core.ftDouble:
-        if VariantToDouble(v^, PDouble(@fTemp64)^) then
+      mormot.db.core.ftDouble,
+      mormot.db.core.ftCurrency: // TFloatField
+        if VariantToDouble(v^, PDouble(@fTemp64)^) or
+           // e.g. _JsonFast() stores a number with more than 4 decimals as text
+           ToDouble(VariantStringToUtf8(v^), PDouble(@fTemp64)^) then
           result := @fTemp64;
       mormot.db.core.ftDate:
         if VariantToDateTime(v^, PDateTime(@fTemp64)^) then

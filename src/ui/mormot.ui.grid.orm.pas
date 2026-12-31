@@ -1307,6 +1307,7 @@ begin
             begin
               min.Value := 1; // = 1 second after Jesus' birth = not <> 0
               max.From(NowUTC - DIFFTIME[aAction], true);
+              inc(max.Value); // keep the cutoff date's midnight inclusive
             end;
         else
           exit;
@@ -1315,7 +1316,7 @@ begin
         begin
           v := Table.GetAsInt64(i, fFieldIndexTimeLogForMark);
           if (v >= min.Value) and
-             (v <= max.Value) then
+             (v < max.Value) then // max is the start of the next period
             Marked[i] := true;
         end;
       end;
@@ -1343,17 +1344,16 @@ begin
     result := fMarkAllowed and
               (fMarked <> nil) and
               Marked[Row] and
-              (GetBitsCount(fMarked[0], RowCount) = 1);
+              (GetBitsCount(fMarked[0], Table.RowCount) = 1);
 end;
 
 function TOrmTableToGrid.GetMarkedTotalCount: integer;
 begin
-  with TDrawGrid(Owner) do
-    if not fMarkAllowed or
-       (fMarked = nil) then
-      result := 0
-    else
-      result := GetBitsCount(fMarked[0], RowCount);
+  if not fMarkAllowed or
+     (fMarked = nil) then
+    result := 0
+  else
+    result := GetBitsCount(fMarked[0], Table.RowCount);
 end;
 
 function TOrmTableToGrid.ExpandRowAsString(Row: PtrInt; Model: TOrmModel): string;
@@ -1455,7 +1455,7 @@ begin
   {$endif FPC}
     Dest.ColCount := Source.FieldCount;
     Dest.RowCount := Source.RowCount + 1;
-    for row := 0 to Source.RowCount + 1 do
+    for row := 0 to Source.RowCount do
       for col := 0 to Source.FieldCount-1 do
       begin
         Source.ExpandAsString(row, col, Model, s); // will do all the magic

@@ -13,6 +13,7 @@ uses
   classes,
   mormot.core.base,
   mormot.core.os,
+  mormot.core.threads,
   mormot.core.text,
   mormot.core.buffers,
   mormot.core.unicode,
@@ -109,6 +110,18 @@ type
     fMoves, fRestored, fMoved: integer;
     fFrom: Int64;
     fCut: THttpClientWebSockets;
+    fOther: array[0..1] of TLoggedWorkThread;
+    fOtherDone: TSynEvent;
+    fOtherState: TWebSocketProcessState;
+    fOtherCount, fOtherStatus, fUnregisterUnlocked: integer;
+    procedure DoIdle(Sender: TSynBackgroundThreadAbstract; ElapsedMS: integer);
+    procedure OtherUpgrade(Sender: TRestClientUri);
+    procedure OtherSocket(Sender: TObject);
+    procedure OtherRequest(Sender: TObject);
+    function OtherBeforeCall(Sender: TRestClientUri;
+      var Call: TRestUriParams): boolean;
+    function CloseBeforeRestore(Sender: TRestClientUri;
+      var Call: TRestUriParams): boolean;
     procedure AfterMove(Ctxt: TRestServerUriContext);
     function BeforeMove(Ctxt: TRestServerUriContext): boolean;
     procedure ClientClosed(Sender: TObject);
@@ -199,8 +212,8 @@ end;
 function TBidirServer.TestCallback(d: Integer;
   const callback: IBidirCallback): boolean;
 begin
-  inc(fRegistered);
   fCallback := callback;
+  InterlockedIncrement(fRegistered);
   result := d <> 0;
 end;
 
@@ -599,11 +612,14 @@ begin
 end;
 
 procedure TTestBidirectionalRemoteConnection.BeforeUpgrade(Sender: TRestClientUri);
+var
+  attempt: integer;
 begin
   // Reject two upgrades, reconnect, then lose the first reply to the next move.
-  if InterlockedIncrement(fAttempts) = 5 then
+  attempt := InterlockedIncrement(fAttempts);
+  if attempt = 5 then
     fCut := TRestHttpClientWebsockets(Sender).WebSockets;
-  case fAttempts of
+  case attempt of
     1, 4..6:
       TRestHttpClientWebsockets(Sender).WebSocketsUrl := '';
   else
@@ -642,6 +658,101 @@ begin
   InterlockedIncrement(fUpgraded);
 end;
 
+procedure TTestBidirectionalRemoteConnection.DoIdle(
+  Sender: TSynBackgroundThreadAbstract; ElapsedMS: integer);
+begin
+  // just to run the requests of this client in its background thread
+end;
+
+procedure TTestBidirectionalRemoteConnection.OtherUpgrade(
+  Sender: TRestClientUri);
+begin
+  TRestHttpClientWebsockets(Sender).OnWebSocketsUpgrade := nil; // only once
+  // two other threads need this connection just before its upgrade
+  fOther[0] := TLoggedWorkThread.Create(TSynLog, 'other socket', Sender,
+    OtherSocket, {suspended=}false, {ManualWaitForAndFree=}true);
+  fOther[1] := TLoggedWorkThread.Create(TSynLog, 'other request', Sender,
+    OtherRequest, {suspended=}false, {ManualWaitForAndFree=}true);
+  Check(fOtherDone.WaitFor(1000), 'local registration/release during upgrade');
+  Check(not fOtherDone.WaitFor(50), 'upgrade still pending');
+end;
+
+procedure TTestBidirectionalRemoteConnection.OtherSocket(Sender: TObject);
+var
+  client: TRestHttpClientWebsockets absolute Sender;
+  factory: TServiceFactory;
+  method: PInterfaceMethod;
+  callback: IBidirCallback;
+  n, generation, g, n2: integer;
+  id1, id2: TRestClientCallbackID;
+  session: cardinal;
+  released: boolean;
+begin
+  // register and remove two local IDs without waiting for the pending upgrade
+  factory := client.Services.Info(TypeInfo(IBidirService));
+  method := factory.InterfaceFactory.FindMethod('TestCallback');
+  if client.FakeCallbackRegister(factory, method^,
+      method^.Args[method^.ArgsInLast], nil) <> 0 then
+    exit;
+  n := client.FakeCallbacks.RegistrationSnapshot(session, generation);
+  callback := TBidirCallbackInterfacedObject.Create;
+  id1 := client.FakeCallbackRegister(factory, method^,
+    method^.Args[method^.ArgsInLast], pointer(callback));
+  id2 := client.FakeCallbackRegister(factory, method^,
+    method^.Args[method^.ArgsInLast], pointer(callback));
+  n2 := client.FakeCallbacks.RegistrationSnapshot(session, g);
+  released := client.FakeCallbacks.UnRegister(pointer(callback));
+  if (id1 > 0) and
+     (id2 > id1) and
+     (n2 = n + 2) and
+     (g = generation) and
+     released and
+     (client.FakeCallbacks.RegistrationSnapshot(session, g) = n) and
+     (g = generation) then
+    fOtherDone.SetEvent;
+  if client.IsOpen then
+    fOtherState := client.WebSockets.WebSockets.State;
+  fOtherDone.SetEvent;
+end;
+
+procedure TTestBidirectionalRemoteConnection.OtherRequest(Sender: TObject);
+var
+  resp: RawUtf8;
+begin
+  fOtherStatus := TRestHttpClientWebsockets(Sender).CallBackGet(
+    'timestamp', [], resp);
+end;
+
+function TTestBidirectionalRemoteConnection.OtherBeforeCall(
+  Sender: TRestClientUri; var Call: TRestUriParams): boolean;
+begin
+  result := true;
+  if PosEx('_callback_', Call.Url) <> 0 then
+  begin
+    // check the lock on the OnIdle worker without risking a regression deadlock
+    result := Sender.FakeCallbacks.Safe.TryLock;
+    if result then
+    begin
+      Sender.FakeCallbacks.Safe.UnLock;
+      InterlockedIncrement(fUnregisterUnlocked);
+    end;
+  end
+  else
+    fOtherCount := TRestHttpClientWebsockets(Sender).UpgradeCount;
+end;
+
+function TTestBidirectionalRemoteConnection.CloseBeforeRestore(
+  Sender: TRestClientUri; var Call: TRestUriParams): boolean;
+begin
+  result := PosEx('_replaceconn_', Call.Url) = 0;
+  if not result then
+  begin
+    with TRestHttpClientWebsockets(Sender) do
+      KeepAliveMS := KeepAliveMS; // lose the socket before sending the move
+    Call.OutStatus := HTTP_CLIENTERROR;
+  end;
+end;
+
 type
   TRestServerForReconnect = class(TRestServerFullMemory);
 
@@ -678,6 +789,37 @@ procedure TTestBidirectionalRemoteConnection.DoWebSocketsReconnect(Sender: TObje
       finally
         other.Free;
       end;
+    end;
+
+    procedure CheckOtherThreads;
+    var
+      i: PtrInt;
+    begin
+      fOtherState := wpsCreate;
+      fOtherCount := 0;
+      fOtherStatus := 0;
+      fOtherDone := TSynEvent.Create;
+      try
+        client.OnIdle := DoIdle;
+        client.OnBeforeCall := OtherBeforeCall;
+        client.OnWebSocketsUpgrade := OtherUpgrade;
+        client.KeepAliveMS := client.KeepAliveMS; // close this connection
+        Check(client.IsOpen);
+      finally
+        for i := 0 to high(fOther) do
+          if fOther[i] <> nil then
+          begin
+            fOther[i].WaitFor;
+            FreeAndNil(fOther[i]);
+          end;
+        FreeAndNil(fOtherDone);
+      end;
+      Check(fOtherState = wpsRun, 'other socket');
+      CheckEqual(fOtherStatus, HTTP_SUCCESS, 'other request status');
+      CheckEqual(fOtherCount, 3, 'other request');
+      CheckEqual(client.UpgradeCount, 3, 'upgraded once');
+      CheckEqual(fRestored, 1, 'nested request');
+      CheckEqual(service.LaunchSynchCallback, 944);
     end;
 
   begin
@@ -768,6 +910,37 @@ procedure TTestBidirectionalRemoteConnection.DoWebSocketsReconnect(Sender: TObje
           CheckEqual(service.LaunchSynchCallback, 944);
           if not proactive then
           begin
+            CheckOtherThreads;
+            // a connection lost while restoring callbacks is a failed upgrade
+            client.OnBeforeCall := CloseBeforeRestore;
+            try
+              client.KeepAliveMS := client.KeepAliveMS;
+              try
+                client.IsOpen;
+                Check(false, 'lost during callback restoration');
+              except
+                on E: ERestHttpClient do
+                  CheckUtf8(PosEx('WebSocket closed during callback restoration',
+                    StringToUtf8(E.Message)) <> 0, StringToUtf8(E.Message));
+              end;
+            finally
+              client.OnBeforeCall := nil;
+            end;
+            Check(not client.WebSocketsConnected);
+            // a refused upgrade should not leave a plain HTTP connection
+            client.WebSocketsUrl := 'offline';
+            client.KeepAliveMS := client.KeepAliveMS; // close this connection
+            CheckEqual(client.CallBackGet('timestamp', [], resp),
+              HTTP_CLIENTERROR);
+            client.WebSocketsUrl := '';
+            CheckEqual(client.CallBackGet('timestamp', [], resp), HTTP_SUCCESS);
+            Check(client.WebSocketsConnected, 'upgraded again');
+            CheckEqual(service.LaunchSynchCallback, 944);
+            fUnregisterUnlocked := 0;
+            client.OnBeforeCall := OtherBeforeCall;
+            Check(client.Services.CallBackUnRegister(cb));
+            CheckEqual(fUnregisterUnlocked, 1, 'registry unlocked on worker');
+            client.OnBeforeCall := nil;
             client.SessionClose;
             CheckEqual(service.fReleased, 1, 'session closed');
             exit;
@@ -824,10 +997,10 @@ begin
     TypeInfo(IBidirService), TypeInfo(IBidirCallback)]);
   port := Utf8ToInteger(HTTP_DEFAULTPORT);
   Check(port <> 0);
-  Run(useBidirSocket, ToUtf8(port + 3), false);
-  Run(useBidirAsync,  ToUtf8(port + 4), false);
   TSynLog.Family.ExceptionIgnore.Add(ERestHttpClient);
   try
+    Run(useBidirSocket, ToUtf8(port + 3), false);
+    Run(useBidirAsync,  ToUtf8(port + 4), false);
     Run(useBidirSocket, ToUtf8(port + 5), true);
     Run(useBidirAsync,  ToUtf8(port + 6), true);
   finally

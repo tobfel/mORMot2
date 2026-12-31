@@ -499,7 +499,13 @@ begin
       // Mach OS has its own ICU set of libraries
       icu := LibraryOpen('libicuuc.dylib');
       if icu <> 0 then
-        icui18n := LibraryOpen('libicui18n.dylib');
+        icui18n := LibraryOpen('libicui18n.dylib')
+      else
+      begin
+        icu := LibraryOpen('libicucore.dylib'); // system ICU
+        if icu <> 0 then
+          icui18n := LibraryOpen('libicucore.dylib');
+      end;
       {$else}
       // libicudata should be loaded first because other two depend on it
       icudata := LibraryOpen('libicudata.so');
@@ -787,7 +793,7 @@ begin
   MoveFast(pointer(tmp)^, A^, result);
 end;
 
-{$else}
+{$else} // Delphi for POSIX branch
 
 procedure FileClose(F: THandle);
 var
@@ -827,13 +833,13 @@ end;
 function AnsiToWideRTL(CodePage: cardinal; A: PAnsiChar; W: PWideChar;
   AL, WL: PtrInt): PtrInt;
 begin
-  result := 0;
+  result := UnicodeFromLocaleChars(CodePage, 0, A, AL, W, WL); // Delphi RTL
 end;
 
 function WideToAnsiRTL(CodePage: cardinal; W: PWideChar; A: PAnsiChar;
   WL, AL: PtrInt): PtrInt;
 begin
-  result := 0;
+  result := LocaleCharsFromUnicode(CodePage, 0, W, WL, A, AL, nil, nil);
 end;
 
 {$endif FPC}
@@ -4719,14 +4725,16 @@ type
   fsid_t = record
     val: array[0..1] of cint;
   end;
-{$if defined(cpuarm) or defined(cpuaarch64) or defined(iphonesim)}
+{$if defined(cpuarm) or defined(ABIA64) or defined(iphonesim)}
+// not CPUAARCH64: NOASMBLOCK undefines it on Delphi
 const // FPC RTL defined wrong field lengths for TStatfs in darwin/ptypes.inc
   MFSTYPENAMELEN = 16;
+  MAXPATHLEN = 1024; // = PATH_MAX, which is not defined on Delphi
 
 type // see https://keith.github.io/xcode-man-pages/statfs.2.html
   TStatfs = record
     bsize: cuint32;
-    iosize: cint32;
+    iosize: cint;
     blocks: cuint64;
     bfree: cuint64;
     bavail: cuint64;
@@ -4738,8 +4746,8 @@ type // see https://keith.github.io/xcode-man-pages/statfs.2.html
     fflags: cuint32;
     fssubtype: cuint32;
     fstypename:  array[0 .. MFSTYPENAMELEN - 1] of AnsiChar;
-    mountpoint:  array[0 .. PATH_MAX - 1]       of AnsiChar;
-    mntfromname: array[0 .. PATH_MAX - 1]       of AnsiChar;
+    mountpoint:  array[0 .. MAXPATHLEN - 1]     of AnsiChar;
+    mntfromname: array[0 .. MAXPATHLEN - 1]     of AnsiChar;
     reserved:    array[0 .. 7] of cuint32;
   end;
   {$else}
@@ -7105,24 +7113,6 @@ end;
 
 {$endif CPUARM3264}
 
-{$undef ARMV8STATIC}
-{$ifdef CPUAARCH64}
-{$ifdef OSLINUXANDROID}
-// AARCH64 armv8.o is only validated on Linux
-// (it should work on other POSIX ABI, but was reported to fail)
-
-{$define ARMV8STATIC}
-{$L ..\..\static\aarch64-linux\armv8.o} // ARMv8 crc32c Linux code
-
-function crc32carm64(crc: cardinal; buf: PAnsiChar; len: cardinal): cardinal; external;
-function crc32arm64(crc: cardinal; buf: PAnsiChar; len: cardinal): cardinal; external;
-function crc32cby4arm64(crc, value: cardinal): cardinal; external;
-procedure crc32blockarm64(crc128, data128: PBlock128); external;
-procedure crc32blocksarm64(crc128, data128: PBlock128; count: integer); external;
-
-{$endif OSLINUXANDROID}
-{$endif CPUAARCH64}
-
 procedure InitializeSpecificUnit;
 var
   i: PtrInt;
@@ -7166,25 +7156,6 @@ begin
   MoveFast := @MoveFastLibC;
   FillCharFast := @FillCharLibC;
   ByteScanIndex := @ByteScanIndexLibC; // FPC RTL IndexByte() is a byte loop
-  {$ifdef ARMV8STATIC}
-  if ahcCrc32 in CpuFeatures then
-    try
-      if (crc32cby4arm64(0, 1) = 3712330424) and
-         (crc32carm64(0, @uts, SizeOf(uts)) = crc32cfast(0, @uts, SizeOf(uts))) then
-      begin
-        crc32c          := @crc32carm64;
-        DefaultHasher   := @crc32carm64; // no murmur-like finalizer on ARMv8 yet
-        InterningHasher := @crc32carm64;
-        crc32cby4       := @crc32cby4arm64;
-        crcblock        := @crc32blockarm64;
-        crcblocks       := @crc32blocksarm64;
-      end;
-      if crc32arm64(0, @uts, SizeOf(uts)) = crc32fast(0, @uts, SizeOf(uts)) then
-        crc32 := @crc32arm64;
-    except
-      exclude(CpuFeatures, ahcCrc32); // crc32 was actually not supported
-    end;
-  {$endif ARMV8STATIC}
   {$endif CPUARM3264}
   // retrieve Kernel and Hardware information
   StdOut := StdOutputHandle;

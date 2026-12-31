@@ -510,7 +510,7 @@ type
     // - only used for FLAG_DATADESCRIPTOR files (MacOS)
     nextlocal: PLocalFileHeader;
     /// offset to the next local file header in the .zip archive
-    // - only used for FLAG_DATADESCRIPTOR files (MacOS)
+    // - points to the central directory for the last entry
     nextlocaloffs: QWord;
     /// the WinZip AES information of this file, as stored just after dir
     // - nil if this file is not AES encrypted
@@ -975,6 +975,8 @@ var
 // into .zip archive files
 // - resulting file will be named YYYYMM.zip and will be located in the
 // aDestinationPath directory, i.e. TSynLogFamily.ArchivePath+'\log\YYYYMM.zip'
+// - an existing YYYYMM.zip which can't be updated, e.g. because it was broken
+// by a crash, will be kept as is, but renamed with a timestamp suffix
 function EventArchiveZip(
   const aOldLogFileName, aDestinationPath: TFileName): boolean;
 
@@ -2043,7 +2045,7 @@ begin
   fInfo.OnProgress := OnInfoProgress;
   h := FileOpen(aFileName, fmOpenReadWrite or fmShareRead);
   if ValidHandle(h) then
-  begin
+  try
     // we need fDest for WriteRawHeader below
     Create(h, aFileName);
     // read the existing .zip directory
@@ -2121,10 +2123,9 @@ begin
           begin
             // we can keep the file content in-place -> just update dir entry
             d^.h32.SetVersion(info.f32.IsZip64);
-            d^.h64.offset := writepos;
             if d^.h64.zip64id = 0 then
             begin
-              d^.h32.localHeadOff := writepos;
+              d^.h32.localHeadOff := d^.h64.offset;
               d^.h32.fileInfo.extraLen := 0; // FinalFlush writes our extras
               if zweAes in d^.flags then
                 d^.h32.fileInfo.extraLen := SizeOf(TFileInfoExtra) + d^.aes.size;
@@ -2147,7 +2148,7 @@ begin
             end;
             SetString(d^.intName, s^.storedName, d^.h32.fileInfo.nameLen);
             NormalizeIntZipName(d^.intName);
-            inc(writepos, info.localsize + Int64(info.f64.zzipSize));
+            writepos := s^.nextlocaloffs; // include any data descriptor
           end;
           inc(fCount);
           inc(d);
@@ -2159,6 +2160,9 @@ begin
     finally
       R.Free;
     end;
+  except
+    FreeAndNil(fDest); // no FinalFlush over this file in Destroy
+    raise;
   end
   else
     // we need to create a new .zip file
@@ -2251,6 +2255,9 @@ begin
       // big files requires the zip64 format with h64 extra information
       include(flags, zweZip64);
     h32.SetVersion(zweZip64 in flags);
+    // moved or copied entries have known sizes and no trailing descriptor
+    if h32.fileInfo.flags and FLAG_ENCRYPTED = 0 then
+      h32.fileInfo.flags := h32.fileInfo.flags and not FLAG_DATADESCRIPTOR;
     if zweZip64 in flags then
     begin
       fNeedZip64 := true;
@@ -2786,10 +2793,6 @@ begin
     begin
       // retrieve file information, as expected by WriteHeader()
       z := @ZipSource.Entry[ZipEntry];
-      if (z^.dir64 = nil) and
-         (h32.fileInfo.flags and FLAG_DATADESCRIPTOR <> 0) then
-        ESynZip.RaiseUtf8('%.AddFromZip failed on %: unexpected ' +
-          'FLAG_DATADESCRIPTOR (MacOS) format', [self, z^.zipName]);
       h32 := z^.dir^;
       h64:= z^.fileinfo; // from TZipRead.Create()
       flags := [];
@@ -4114,8 +4117,20 @@ begin
     begin
       // ensure the .zip archive is opened
       if EventArchiveZipWrite = nil then
-        EventArchiveZipWrite := TZipWrite.CreateFrom(
-          copy(aDestinationPath, 1, length(aDestinationPath) - 1) + '.zip');
+      begin
+        zipname := copy(aDestinationPath, 1, length(aDestinationPath) - 1) + '.zip';
+        try
+          EventArchiveZipWrite := TZipWrite.CreateFrom(zipname);
+        except
+          on ESynZip do
+          begin
+            // e.g. broken by a crash during a previous call: keep this file
+            if not RenameFile(zipname, MakeString([zipname, '.', NowToFileShort])) then
+              raise;
+            EventArchiveZipWrite := TZipWrite.CreateFrom(zipname);
+          end;
+        end;
+      end;
       // compute readable, but unique timestamped filename in the .zip
       n := EventArchiveZipWrite.Count; // unique by design
       zipname := FormatString('%-%.log',

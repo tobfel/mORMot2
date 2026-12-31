@@ -112,6 +112,7 @@ type
   TTestOrmCore = class(TSynTestCase)
   protected
     procedure DoUniqueUpdate;
+    procedure DoReloadBinary;
   published
     /// test the TOrm class
     // - especially SQL auto generation, or JSON export/import
@@ -447,6 +448,76 @@ begin
   finally
     server.Free;
   end;
+end;
+
+procedure TTestOrmCore.DoReloadBinary;
+
+  function Reload(const ids: array of TID): Int64;
+  var
+    model: TOrmModel;
+    server: TRestServerFullMemory;
+    rec: TOrmUniqueUpdate;
+    fn: TFileName;
+    i: PtrInt;
+  begin
+    fn := WorkDir + 'fullmemids.data';
+    DeleteFile(fn);
+    model := TOrmModel.Create([TOrmUniqueUpdate]);
+    rec := TOrmUniqueUpdate.Create;
+    try
+      server := TRestServerFullMemory.Create(model, fn, {binary=}true);
+      try
+        for i := 0 to high(ids) do
+        begin
+          rec.IDValue := ids[i];
+          rec.Code := i;
+          rec.Name := Make(['name', i]);
+          CheckEqual(server.Orm.Add(rec, true, {forceid=}true), ids[i]);
+        end;
+      finally
+        server.Free; // write the file
+      end;
+      result := FileSize(fn);
+      server := TRestServerFullMemory.Create(model, fn, {binary=}true);
+      try
+        CheckEqual(server.Orm.TableRowCount(TOrmUniqueUpdate), length(ids));
+        for i := 0 to high(ids) do
+          if Check(server.Orm.Retrieve(ids[i], rec), 'reload') then
+            CheckEqual(rec.Code, i);
+      finally
+        server.Free;
+      end;
+    finally
+      rec.Free;
+      model.Free;
+      DeleteFile(fn);
+    end;
+  end;
+
+var
+  ids: TIDDynArray;
+  size: Int64;
+  i: PtrInt;
+begin
+  // e.g. once a large range of rows has been deleted
+  SetLength(ids, 100);
+  for i := 0 to high(ids) do
+    ids[i] := i + 1;
+  size := Reload(ids);
+  for i := 50 to high(ids) do
+    inc(ids[i], 100000);
+  Reload(ids);
+  Reload([1, 2, 70000, 70001, 70002, High(integer)]);
+  // some IDs between High(integer) and High(cardinal), sorted or not
+  for i := 50 to high(ids) do
+    inc(ids[i], 2400000000);
+  Reload(ids);
+  ids[0] := High(cardinal);
+  Reload(ids);
+  // IDs with only large gaps do not need more space
+  for i := 0 to high(ids) do
+    ids[i] := (i + 1) * 100000;
+  Check(Reload(ids) < size + 32, 'gaps');
 end;
 
 procedure TTestOrmCore._TRestServerFullMemory;
@@ -787,9 +858,34 @@ begin
     Model.Free;
   end;
   DoUniqueUpdate;
+  DoReloadBinary;
 end;
 
 procedure TTestOrmCore._TOrm;
+
+  procedure MarkedRows;
+  var
+    t: TOrmTableJson;
+    bits: cardinal;
+  begin
+    t := TOrmTableJson.Create('',
+      '[{"ID":1,"Name":"a"},{"ID":2,"Name":"blue"},{"ID":3,"Name":"red"}]');
+    try
+      bits := 1 shl 2; // only the last row is marked
+      t.SortBitsFirst(bits);
+      CheckEqual(bits, 1);
+      CheckEqual(Join([t.GetU(1, 0), ' ', t.GetU(2, 0), ' ', t.GetU(3, 0)]),
+        '3 1 2');
+      CheckEqual(Join([t.GetU(1, 1), ' ', t.GetU(2, 1), ' ', t.GetU(3, 1)]),
+        'red a blue');
+      Check(t.DeleteRow(1));
+      CheckEqual(Join([t.GetU(1, 0), ' ', t.GetU(2, 0)]), '1 2');
+      CheckEqual(Join([t.GetU(1, 1), ' ', t.GetU(2, 1)]), 'a blue');
+    finally
+      t.Free;
+    end;
+  end;
+
 const
   WITH_READ: array[0 .. 4] of RawUtf8 = (
     'with t as (select 1) select "last update",[a insert b],updated_at from t',
@@ -1143,6 +1239,7 @@ begin
     J.Free;
   end;
   NullableFloats;
+  MarkedRows;
 end;
 
 

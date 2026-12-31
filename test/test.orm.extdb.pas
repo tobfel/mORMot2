@@ -104,6 +104,8 @@ type
     procedure SharedTransactionCommitFailure;
     /// NewStatementPrepared() cache after a connection lost without Disconnect
     procedure StatementCacheLostConnection;
+    /// ReleaseRows should close the SQLite3 cursor of a cached statement
+    procedure SQLite3ReleaseRows;
     /// split an external BATCH DELETE and clear the associated references
     procedure BatchDelete;
     /// initialize needed RESTful client (and server) instances
@@ -1484,6 +1486,11 @@ var
             CheckSame(ds.Fields[0].AsFloat, 19.95);
             CheckSame(ds.Fields[1].AsFloat, 12.5);
             Check(ds.Fields[2].AsString = '-');
+            ds.Fields[0].Index := 1; // e.g. from a column moved in a TDBGrid
+            CheckEqual(ds.FieldByName('Price').Index, 1);
+            CheckEqual(ds.FieldByName('Price').FieldNo, 1);
+            CheckSame(ds.Fields[0].AsFloat, 12.5);
+            CheckSame(ds.Fields[1].AsFloat, 19.95);
           finally
             ds.Free;
           end;
@@ -1835,6 +1842,64 @@ begin
     ESqlDBException.RaiseU('forced IBX rollback failure');
 end;
 {$endif USEIBX}
+
+procedure TTestExternalDatabase.SQLite3ReleaseRows;
+var
+  props: TSqlDBSQLite3ConnectionProperties;
+  rows: ISqlDBRows;
+  i: integer;
+
+  procedure Exec(const sql: RawUtf8);
+  var
+    msg: string;
+  begin
+    msg := '';
+    try
+      props.MainSQLite3DB.Execute(sql);
+    except
+      on E: Exception do
+        msg := E.Message;
+    end;
+    Check(msg = '', msg);
+  end;
+
+begin
+  // a cached SELECT whose rows were not all retrieved was still pending after
+  // ReleaseRows, so DROP TABLE (and also ALTER TABLE DROP COLUMN since SQLite3
+  // 3.55) did fail as SQLITE_LOCKED, even on another table
+  props := TSqlDBSQLite3ConnectionProperties.Create(
+    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+  try
+    Exec('CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT)');
+    Exec('CREATE TABLE u(id INTEGER PRIMARY KEY)');
+    Exec('INSERT INTO t VALUES (1,''a'',''b''),(2,''c'',''d'')');
+    TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+    try
+      for i := 1 to 2 do // the 2nd time is from the statements cache
+      begin
+        rows := props.Execute('select id from t order by id', []);
+        Check(rows.Step, 'step');
+        CheckEqual(rows.ColumnInt(0), 1, 'first row');
+        rows.ReleaseRows;
+        rows.ReleaseRows; // no-op
+        rows := nil;
+      end;
+      Exec('ALTER TABLE t DROP COLUMN b');
+      Exec('DROP TABLE u');
+      rows := props.Execute('select count(*) from t', []);
+      Check(rows.Step, 'count');
+      CheckEqual(rows.ColumnInt(0), 2, 'rows');
+      rows.ReleaseRows;
+      rows := nil;
+      Exec('DROP TABLE t');
+    finally
+      TSynLog.Family.ExceptionIgnoreCurrentThread := false;
+    end;
+  finally
+    rows := nil;
+    props.Free;
+  end;
+end;
 
 procedure TTestExternalDatabase.SharedTransactionCommitFailure;
 
@@ -2271,6 +2336,7 @@ var
   link: TOrmTestJoin;
   batch: TRestBatch;
   res: TIDDynArray;
+  json: RawUtf8;
   i: integer;
 begin
   props := TSqlDBSQLite3ConnectionPropertiesLost.Create(
@@ -2312,6 +2378,27 @@ begin
       finally
         link.Free;
       end;
+      // the client should receive the error of the database
+      TSqlDBConnectionPropertiesHook(props).fBatchSendingAbilities := [cCreate];
+      json := FormatUtf8('{"PeopleExt":["automaticTransactionPerRow",9,' +
+        '"POST",{"RowID":%},"POST",{"RowID":%}]}', [6, 7]); // parsed in-place
+      TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+      try
+        try
+          server.Orm.BatchSend(TOrmPeopleExt, json, res, 2);
+          Check(false, 'duplicated ID');
+        except
+          on E: Exception do
+            CheckEqual(ClassNameShort(E)^, 'ESqlite3Exception');
+        end;
+      finally
+        TSynLog.Family.ExceptionIgnoreCurrentThread := false;
+      end;
+      json := FormatUtf8('{"PeopleExt":["automaticTransactionPerRow",9,' +
+        '"POST",{"RowID":%}]}', [8]);
+      CheckEqual(server.Orm.BatchSend(TOrmPeopleExt, json, res, 1), HTTP_SUCCESS);
+      if CheckEqual(length(res), 1) then
+        CheckEqual(res[0], 8);
     finally
       server.Free;
     end;

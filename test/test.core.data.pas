@@ -116,6 +116,7 @@ uses
   fmtbcd,
   mormot.db.rad,
   mormot.db.rad.ui,
+  mormot.db.rad.ui.orm,
   {$endif TEST_DBRAD}
   mormot.orm.base,
   mormot.orm.core,
@@ -1172,6 +1173,13 @@ begin
   html := mustache.RenderJson('{}', nil, TSynMustache.HelpersGetStandardList);
   check((html <> '') and
         (TextToGuid(@html[2], @Guid) <> nil));
+  mustache := TSynMustache.Parse(
+    '{{joinvalues route}} {{joinvalues route,"/"}} ' +
+    '{{joinvalues legs,"/","km"}}');
+  html := mustache.RenderJson(
+    '{route:{from:"Bath",to:"Leeds"},legs:[{km:120},{km:215}]}',
+    nil, TSynMustache.HelpersGetStandardList);
+  CheckEqual(html, 'Bath,Leeds Bath/Leeds 120/215');
   CheckEqual(TSynMustache.Parse('{{Upper name}} {{Lower name}}').
     Render(_ObjFast(['name', 'Test']), nil, TSynMustache.HelpersGetStandardList),
     'TEST test');
@@ -2496,6 +2504,45 @@ var
   DA: TDynArray;
   F: TFV;
   TLNow: TTimeLog;
+
+  procedure TestSQL;
+  var
+    Decoder: TJsonObjectDecoder;
+    Params: TExtractInlineParameters;
+    J, J2, U, U2: RawUtf8;
+  begin
+    J := '{"a":"\uFFF0not base64","b":"\uFFF1not date",' +
+         '"c":"\uFFF0YWJj","d":"\uFFF12026-12-29"}';
+    U := Copy(BinToBase64WithMagic('abc'), 1, 3);
+    U2 := U;
+    U2[3] := #$b1;
+    U := U + 'not base64';
+    U2 := U2 + 'not date';
+    // direct JSON to SQL decoding
+    J2 := J;
+    P := UniqueRawUtf8(J2);
+    inc(P);
+    Decoder.DecodeInPlace(P, nil, pNonQuoted);
+    CheckEqual(Decoder.FieldCount, 4);
+    CheckEqual(Decoder.FieldValues[0], U);
+    CheckEqual(Decoder.FieldValues[1], U2);
+    CheckEqual(Decoder.FieldValues[2], 'abc');
+    CheckEqual(Decoder.FieldValues[3], '2026-12-29');
+    Check(Decoder.FieldTypeApproximation[0] = ftaString);
+    Check(Decoder.FieldTypeApproximation[1] = ftaString);
+    Check(Decoder.FieldTypeApproximation[2] = ftaBlob);
+    Check(Decoder.FieldTypeApproximation[3] = ftaDate);
+    // inlined SQL parameter decoding
+    Params.Parse(GetJsonObjectAsSql(J, false, true));
+    CheckEqual(Params.Count, 4);
+    CheckEqual(Params.Values[0], U);
+    CheckEqual(Params.Values[1], U2);
+    CheckEqual(Params.Values[2], 'abc');
+    CheckEqual(Params.Values[3], '2026-12-29');
+    Check(Params.Types[0] = sptText);
+    Check(Params.Types[1] = sptText);
+    Check(Params.Types[2] = sptBlob);
+  end;
 
   procedure TestDirectProperties;
   var
@@ -3929,6 +3976,7 @@ begin
   TestDirectProperties;
   TestSimpleEnum;
   TestJopProcess;
+  TestSQL;
   TestJsonArrayAsCsv('', '');
   TestJsonArrayAsCsv('123', '');
   TestJsonArrayAsCsv('[1]', '1');
@@ -6473,6 +6521,8 @@ begin
   {$else}
   l2 := DocList('[{a:1,b:2},{a:2,b:4},"oups",{a:3,b:6}]');
   d := l2.D[0];
+  l3 := DocList('[{"A":7,"B":7,"C":7,"D":{"E":{"F":"ff"}}},{"a":1,"b":2},' +
+    '{"a":2,"b":4},"oups",{"a":3,"b":6}]'); // as with Delphi 2010+
   {$endif HASIMPLICITOPERATOR}
   // validate IDocDict process
   d2 := DocDict('{"FloatVal": 24.4}');
@@ -7018,10 +7068,30 @@ begin
 end;
 
 procedure TTestCoreProcess._TDocVariantArrayDataSet;
+const
+  FLOATS = '[{"f":12.625},{"f":0.25},{"f":-120.75},{"f":3.1415926},{"f":null}]';
+  FLOATS6 = '[{"f":12.625},{"f":0.25},{"f":-120.75},{"f":3.14159},{"f":null}]';
 var
   rows: TVariantDynArray;
   ds: TDocVariantArrayDataSet;
+  ft: TSqlDBFieldType;
   id: Int64;
+
+  procedure CheckMovedField(moved: TVirtualDataSet);
+  begin
+    try
+      moved.Fields[0].Index := 1; // e.g. from a column moved in a TDBGrid
+      CheckEqual(moved.FieldByName('id').Index, 1);
+      CheckEqual(moved.FieldByName('id').FieldNo, 1);
+      CheckEqual(moved.FieldByName('name').Index, 0);
+      CheckEqual(moved.FieldByName('name').FieldNo, 2);
+      CheckEqual(moved.Fields[1].AsInteger, 1);
+      Check(moved.Fields[0].AsString = 'a');
+      CheckEqual(DataSetToJson(moved), '[{"name":"a","id":1}]');
+    finally
+      moved.Free;
+    end;
+  end;
 
   procedure CheckInvalidCount(count: integer);
   var
@@ -7119,6 +7189,28 @@ begin
   finally
     ds.Free;
   end;
+  rows[1] := _JsonFast('{"id":2,"n":"none"}');  // not a number
+  rows[3] := _JsonFast('{"n":""}'); // empty text
+  rows[6] := _JsonFast('{"n":3.14159,"id":7}'); // stored as text
+  for ft := mormot.db.core.ftDouble to mormot.db.core.ftCurrency do
+  begin
+    ds := VariantsToDataSet(nil, rows, length(rows), ['n'], [ft]);
+    try
+      ds.First;
+      CheckSame(ds.Fields[0].AsFloat, 10);
+      ds.Next;
+      Check(ds.Fields[0].IsNull);
+      Check(ds.Locate('id', 6, []));
+      CheckSame(ds.Fields[0].AsFloat, 6.5);
+      ds.Next;
+      CheckSame(ds.Fields[0].AsFloat, 3.14159);
+      CheckEqual(DataSetToJson(ds),
+        '[{"n":10},{"n":null},{"n":30},{"n":null},{"n":null},' +
+        '{"n":6.5},{"n":3.14159}]');
+    finally
+      ds.Free;
+    end;
+  end;
   // the positional hint and name fallback must agree on case sensitivity
   rows[0] := _Json('{"Id":1,"name":"a"}', JSON_FAST + [dvoNameCaseSensitive]);
   rows[1] := _Json('{"id":2,"name":"b"}', JSON_FAST + [dvoNameCaseSensitive]);
@@ -7139,6 +7231,14 @@ begin
   finally
     ds.Free;
   end;
+  ds := DocVariantToDataSet(nil, _JsonFastFloat(FLOATS));
+  try
+    CheckEqual(DataSetToJson(ds), FLOATS);
+    Check(SetValueObject(ds.Fields[0], 'Precision', 6));
+    CheckEqual(DataSetToJson(ds), FLOATS6, 'precision');
+  finally
+    ds.Free;
+  end;
   rows[0] := 17; // allocated but no logical row
   ds := TDocVariantArrayDataSet.Create(nil, rows, 0, [], []);
   try
@@ -7153,6 +7253,9 @@ begin
   finally
     TSynLog.Family.ExceptionIgnoreCurrentThread := false;
   end;
+  CheckMovedField(DocVariantToDataSet(nil, _JsonFast('[{"id":1,"name":"a"}]')));
+  CheckMovedField(
+    TOrmTableDataSet.CreateFromJson(nil, '[{"id":1,"name":"a"}]'));
 end;
 {$endif TEST_DBRAD}
 
@@ -7421,11 +7524,18 @@ begin
   CheckEqual(ord(bbtCompressedBsonColumn), $07);
   CheckEqual(ord(bbtUser), $80);
   {$ifndef MONGO_OLDPROTOCOL}
+  ReadMongoBatch('{ok:1}');
+  Check(cursor.Document[0].ok = 1, 'no batch');
   ReadMongoBatch('{cursor:{id:5200000123,firstBatch:[{qty:2}]},ok:1}');
   CheckEqual(cursor.DocumentCount, 1);
   CheckEqual(cursor.CursorID, Int64(5200000123), 'getMore required');
+  Check(cursor.Next(bsonDat));
+  CheckEqualHex(bsonDat, '0e00000010717479000200000000', 'next bson');
   ReadMongoBatch('{cursor:{id:0,nextBatch:[{qty:3}]},ok:1}');
   CheckEqual(cursor.CursorID, 0, 'last batch');
+  ReadMongoBatch('{cursor:{id:0,firstBatch:[{qty:7},{qty:12}]},ok:1}');
+  Check(cursor.Document[1].qty = 12);
+  Check(cursor.Document[0].qty = 7);
   {$endif MONGO_OLDPROTOCOL}
   CheckEqual(SizeOf(TBsonObjectID), 12);
   CheckEqual(SizeOf(TBsonVariantData), SizeOf(variant));
@@ -10626,6 +10736,31 @@ begin
   Stmt.Free;
 end;
 
+type
+  TTestMonitorUsage = class(TSynMonitorUsage)
+  protected
+    function SaveDB(ID: integer; const Track: variant;
+      Gran: TSynMonitorUsageGranularity): boolean; override;
+    function LoadDB(ID: integer; Gran: TSynMonitorUsageGranularity;
+      out Track: variant): boolean; override;
+  public
+    Db: PDocVariantData; // store the records as JSON, by ID
+  end;
+
+function TTestMonitorUsage.SaveDB(ID: integer; const Track: variant;
+  Gran: TSynMonitorUsageGranularity): boolean;
+begin
+  Db^.U[Int32ToUtf8(ID)] := VariantSaveJson(Track);
+  result := true;
+end;
+
+function TTestMonitorUsage.LoadDB(ID: integer;
+  Gran: TSynMonitorUsageGranularity; out Track: variant): boolean;
+begin
+  Track := _JsonFast(Db^.U[Int32ToUtf8(ID)]);
+  result := not VarIsVoid(Track);
+end;
+
 procedure TTestCoreProcess._TSynMonitorUsage;
 var
   id: TSynMonitorUsageID;
@@ -10633,9 +10768,95 @@ var
   n: TTimeLogBits absolute now;
   i: integer;
   s, s2: RawUtf8;
+
+  procedure CheckTruncate(gran: TSynMonitorUsageGranularity);
+  var
+    trunc: TSynMonitorUsageID;
+  begin
+    Check(id.Granularity = gran);
+    trunc.FromTimeLog(now);
+    trunc.Truncate(gran);
+    CheckEqual(trunc.Value, id.Value, 'truncate');
+  end;
+
+  procedure CheckRestart;
+  var
+    db: TDocVariantData;
+    usage: TTestMonitorUsage;
+    a, b: TSynMonitor;
+
+    procedure OneTask(mon: TSynMonitor; month, day: integer);
+    var
+      t: TTimeLogBits;
+    begin
+      mon.ProcessDoTask;
+      t.From(2026, month, day, 12, 0, 0);
+      usage.Modified(mon, [], t.Value);
+    end;
+
+    procedure CheckTasks(aID: integer; const name: RawUtf8; expected: Int64);
+    var
+      rec: variant;
+      v: PDocVariantData;
+      n: Int64;
+      i: PtrInt;
+    begin
+      rec := _JsonFast(db.U[Int32ToUtf8(aID)]);
+      v := _Safe(rec)^.O[name]^.A['TaskCount'];
+      n := 0;
+      for i := 0 to v^.Count - 1 do
+        inc(n, VariantToInt64Def(v^.Values[i], 0));
+      CheckEqual(n, expected, name);
+    end;
+
+  begin
+    db.InitFast(dvObject);
+    a := TSynMonitor.Create('a');
+    b := TSynMonitor.Create('b');
+    try
+      usage := TTestMonitorUsage.Create;
+      try
+        usage.Db := @db;
+        usage.Track([a, b]);
+        OneTask(a, 1, 30);
+        OneTask(b, 1, 30);
+      finally
+        usage.Free;
+      end;
+      // restart on another day, with b tracked only during the next month
+      usage := TTestMonitorUsage.Create;
+      try
+        usage.Db := @db;
+        usage.Track([a]);
+        OneTask(a, 1, 31);
+        OneTask(a, 2, 1);
+        usage.Track([b]);
+        OneTask(b, 2, 1);
+      finally
+        usage.Free;
+      end;
+      id.From(2026, 1);
+      CheckTasks(id.Value, 'a', 2);
+      CheckTasks(id.Value, 'b', 1);
+      id.From(2026, 2);
+      CheckTasks(id.Value, 'a', 1);
+      CheckTasks(id.Value, 'b', 1);
+      id.From(2026);
+      CheckTasks(id.Value, 'a', 3);
+      CheckTasks(id.Value, 'b', 2);
+    finally
+      b.Free;
+      a.Free;
+    end;
+  end;
+
 begin
+  CheckRestart;
   id.Value := 0;
   now := TimeLogNowUtc and not pred(1 shl 12); // truncate to hour resolution
+  id.FromNowUtc;
+  Check((id.ToTimeLog = now) or
+        (id.ToTimeLog = TimeLogNowUtc and not pred(1 shl 12)), 'FromNowUtc');
   id.FromTimeLog(now);
   s := n.Text(true);
   id2 := id.ToTimeLog;
@@ -10657,11 +10878,11 @@ begin
     CheckEqual(s2, s, 's#');
     Check(id.Granularity = mugHour);
     id.From(n.Year, n.Month, n.Day);
-    Check(id.Granularity = mugDay);
+    CheckTruncate(mugDay);
     id.From(n.Year, n.Month);
-    Check(id.Granularity = mugMonth);
+    CheckTruncate(mugMonth);
     id.From(n.Year);
-    Check(id.Granularity = mugYear);
+    CheckTruncate(mugYear);
   end;
 end;
 
@@ -15950,10 +16171,21 @@ end;
 procedure TTestCoreCompression.InMemoryCompression;
 var
   tmp: RawByteString;
-  hash: cardinal;
+  hash, crc: cardinal;
   len, i: Integer;
+  zlib: boolean;
 begin
   Check(Crc32String('TestCRC32') = $2CB8CDF3);
+  for zlib := false to true do
+    try
+      tmp := CompressZipString('TestCRC32', 6, zlib);
+      CheckEqual(
+        UncompressStream(pointer(tmp), length(tmp), nil, @crc, zlib), 9);
+      CheckEqual(crc, $2CB8CDF3, 'no output stream');
+    except
+      on E: Exception do
+        FailedRaised(E, 'UncompressStream(nil)');
+    end;
   for i := 1 to 10 do
   begin
     tmp := RandomTextParagraph(1000 * i * i * i);
@@ -16113,6 +16345,55 @@ var
     end;
   end;
 
+  procedure Rejected(const content: RawByteString; const ctx: string);
+  // CreateFrom() should not alter a file which it is not able to update
+  begin
+    Check(FileFromString(content, FN2), ctx);
+    try
+      TZipWrite.CreateFrom(FN2).Free;
+      Check(false, ctx);
+    except
+      on E: ESynZip do
+        Check(StringFromFile(FN2) = content, ctx);
+    end;
+  end;
+
+  procedure InterruptedArchive;
+  // EventArchiveZip() should not lose the content of a .zip with no directory
+  var
+    dir, log, zip: TFileName;
+    broken: RawByteString;
+    files: TFileNameDynArray;
+    i: integer;
+  begin
+    dir := EnsureDirectoryExists([WorkDir, 'ziplog']);
+    log := dir + 'test.log';
+    zip := dir + '202601.zip';
+    for i := 1 to 3 do
+    begin
+      Check(FileFromString(Data, log), 'log');
+      Check(EventArchiveZip(log, dir + '202601' + PathDelim), 'archive');
+      EventArchiveZip('', ''); // close the .zip
+      if i > 1 then
+        continue;
+      // as left by a process killed during EventArchiveZip()
+      broken := StringFromFile(zip);
+      SetLength(broken, length(broken) - SizeOf(TLastHeader));
+      Check(FileFromString(broken, zip), 'broken');
+    end;
+    with TZipRead.Create(zip) do
+    try
+      CheckEqual(Count, 2, 'new .zip');
+      Check(TestAll, 'new .zip content');
+    finally
+      Free;
+    end;
+    files := FileNames(dir, FILES_ALL, [ffoSortByFullName]);
+    if CheckEqual(length(files), 2, 'broken .zip') then
+      Check(StringFromFile(files[1]) = broken, 'broken .zip content');
+    Check(DirectoryDelete(dir), 'cleanup');
+  end;
+
   procedure DataDescriptorLastEntry;
   // some tools (e.g. LibreOffice for .xlsx) set FLAG_DATADESCRIPTOR on all
   // entries: retrieving the last one from a memory buffer should not need fSource
@@ -16125,6 +16406,8 @@ var
     p: PAnsiChar;
     tmp: TTemp512;
     info: TFileInfoFull;
+    fn: TFileName;
+    z: TZipRead;
   begin
     p := @tmp;
     for i := 0 to 1 do
@@ -16189,6 +16472,52 @@ var
       finally
         Free;
       end;
+      // append one file: the existing entries are kept in place
+      fn := WorkDir + 'datadescriptor-update.zip';
+      Check(FileFromBuffer(@tmp, p - PAnsiChar(@tmp), fn));
+      with TZipWrite.CreateFrom(fn) do
+      try
+        Check(Dest.Position = cdoffs, 'datadesc append position');
+        AddStored('f2.tx', pointer(DATA[0]), length(DATA[0]));
+      finally
+        Free;
+      end;
+      with TZipRead.Create(fn) do
+      try
+        CheckEqual(Count, 3, 'datadesc append count');
+        Check(TestAll, 'datadesc append testall');
+        for i := 0 to 1 do
+        begin
+          Check(Entry[i].fileinfo.offset = offs[i], 'datadesc append offset');
+          CheckEqual(UnZip(i), DATA[i], 'datadesc append kept');
+        end;
+        CheckEqual(UnZip(2), DATA[0], 'datadesc append added');
+      finally
+        Free;
+      end;
+      // move f1 over f0, then copy f0 from the original archive
+      Check(FileFromBuffer(@tmp, p - PAnsiChar(@tmp), fn));
+      z := TZipRead.Create(@tmp, p - PAnsiChar(@tmp));
+      try
+        with TZipWrite.CreateFromIgnore(fn, ['f0.tx']) do
+        try
+          AddFromZip(z, 0);
+        finally
+          Free;
+        end;
+      finally
+        z.Free;
+      end;
+      with TZipRead.Create(fn) do
+      try
+        CheckEqual(Count, 2, 'datadesc move count');
+        Check(TestAll, 'datadesc move testall');
+        CheckEqual(UnZip(0), DATA[1], 'datadesc moved');
+        CheckEqual(UnZip(1), DATA[0], 'datadesc copied');
+      finally
+        Free;
+      end;
+      Check(DeleteFile(fn));
     except
       on E: Exception do
         FailedRaised(E);
@@ -16458,6 +16787,7 @@ begin
     S.Free;
   end;
   StreamLevel0;
+  InterruptedArchive;
   // onprog := TStreamRedirect.ProgressInfoToConsole;
   onprog := TSynLog.ProgressInfo;
   for m := 1 to 2 do
@@ -16517,6 +16847,9 @@ begin
       mem := mem * 2;
     end;
     test(TZipRead.Create(FN2, 0, 0, mem), 5);
+    Rejected(StringFromFile(FN2), 'not a plain .zip');
+    Rejected(copy(StringFromFile(FN), 1, FileSize(FN) - SizeOf(minim)),
+      'truncated .zip');
     DeleteFile(FN2);
     if zip64 then
       FN2 := TemporaryFileName(WorkDir, 'json64', 'zip')

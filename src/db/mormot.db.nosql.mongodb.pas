@@ -503,6 +503,7 @@ type
   protected
     fCommand: variant;
     fCompressed: integer; // zlib compression ratio, 0 if uncompressed
+    fCommandError: PRawByteString; // assigned by RunCommand() to receive ok:0
   public
     /// initialize a MongoDB client message to access a database instance
     // - Collection is set for "find" and "aggregate" commands, to unest any
@@ -810,7 +811,7 @@ type
     // will raise an EMongoException
     // - then will parse and return a cursor to the reply message as sent back
     // by the database, with logging if necessary
-    // - raise an EMongoException if mrfQueryFailure flag is set in the reply
+    // - raise an EMongoRequestException on a server query failure
     procedure SendAndGetCursor(Request: TMongoRequest; var Result: TMongoReplyCursor);
     /// low-level method to send a query to the server, calling a callback event
     // on each reply
@@ -2542,6 +2543,8 @@ begin
 end;
 
 procedure TMongoReplyCursor.GetDocument(index: integer; var result: variant);
+var
+  b: PByte;
 begin
   if cardinal(index) >= cardinal(fDocumentCount) then
     EMongoException.RaiseUtf8('TMongoReplyCursor.GetDocument(index %>=%)',
@@ -2549,11 +2552,11 @@ begin
   {$ifdef MONGO_OLDPROTOCOL}
   if fDocumentsOffset = nil then
     ComputeDocumentsList;
-  BsonToDoc(pointer(PAnsiChar(fFirstDocument) + fDocumentsOffset[index]),
-    result, 0, asDocVariantPerReference);
-  {$else}
-  BsonToDoc(fFirstDocument, result, 0, asDocVariantPerReference);
   {$endif MONGO_OLDPROTOCOL}
+  b := pointer(fFirstDocument);
+  if fDocumentsOffset <> nil then // may be nil without a batch
+    inc(b, fDocumentsOffset[index]);
+  BsonToDoc(b, result, 0, asDocVariantPerReference);
 end;
 
 function TMongoReplyCursor.Next(out doc: variant;
@@ -2599,7 +2602,7 @@ var
 begin
   if Next(b) then
   begin
-    FastSetRawByteString(Bson, PAnsiChar(b) + 4, PInteger(b)^);
+    FastSetRawByteString(Bson, b, PInteger(b)^);
     result := true;
   end
   else
@@ -3001,6 +3004,7 @@ begin
                      'batchSize', Client.GetMoreBatchSize]),
         [], Request.NumberToReturn);
       try
+        msg.fCommandError := TMongoMsg(Request).fCommandError;
         SendAndGetCursor(msg, reply);
         //writeln('<< ', reply.ToJson);
         if reply.DocumentCount > 0 then
@@ -3135,6 +3139,10 @@ procedure TMongoConnection.SendAndGetCursor(Request: TMongoRequest;
 var
   reply: TMongoReply;
   start: Int64;
+  {$ifndef MONGO_OLDPROTOCOL}
+  item: TBsonElement;
+  bson: PByte;
+  {$endif MONGO_OLDPROTOCOL}
 begin
   if (Client.LogReplyEvent <> sllNone) and
      (Client.Log <> nil) and
@@ -3151,7 +3159,21 @@ begin
   if mrfQueryFailure in Result.ResponseFlags then
     raise EMongoRequestException.Create('Query failure', self, Request, Result);
   {$else}
-  if Request.CollectionName <> '' then
+  // check the OP_MSG command envelope before extracting collection documents
+  bson := Result.fFirstDocument;
+  BsonParseLength(bson);
+  if item.FromSearch(bson, 'ok') and
+     (item.ToInteger(1) = 0) then
+  begin
+    with TMongoMsg(Request) do
+      if fCommandError = nil then
+        raise EMongoRequestException.Create('Query failure', self, Request, Result)
+      else
+        FastSetRawByteString(fCommandError^, Result.fFirstDocument,
+          PInteger(Result.fFirstDocument)^);
+    Result.fDocumentCount := 0; // never append the error to the result set
+  end
+  else if Request.CollectionName <> '' then
     Result.ExtractBatch; // from "find", "aggregate" or "getMore" commands
   {$endif MONGO_OLDPROTOCOL}
 end;
@@ -3247,10 +3269,25 @@ end;
 function TMongoConnection.RunCommand(const aDatabaseName: RawUtf8;
   const command: variant; var returnedValue: variant;
   flags: TMongoQueryFlags; const aCollectionName: RawUtf8): RawUtf8;
+var
+  req: TMongoRequest;
+  {$ifndef MONGO_OLDPROTOCOL}
+  error: TBsonDocument;
+  {$endif MONGO_OLDPROTOCOL}
 begin
-  GetDocumentsAndFree(
-    NewCommand(Client, aDatabaseName, command, flags, aCollectionName),
-    returnedvalue);
+  req := NewCommand(Client, aDatabaseName, command, flags, aCollectionName);
+  {$ifndef MONGO_OLDPROTOCOL}
+  TMongoMsg(req).fCommandError := @error;
+  {$endif MONGO_OLDPROTOCOL}
+  GetDocumentsAndFree(req, returnedValue);
+  {$ifndef MONGO_OLDPROTOCOL}
+  if error = '' then
+  begin
+    FastAssignNew(result);
+    exit;
+  end;
+  BsonToDoc(pointer(error), returnedValue); // discard any previous batches
+  {$endif MONGO_OLDPROTOCOL}
   with _Safe(returnedValue)^ do
     if GetValueOrDefault('ok', 1) <> 0 then
       FastAssignNew(result)
@@ -3262,14 +3299,28 @@ function TMongoConnection.RunCommand(const aDatabaseName: RawUtf8;
   const command: variant; var returnedValue: TBsonDocument;
   flags: TMongoQueryFlags; const aCollectionName: RawUtf8): boolean;
 var
-  item: TBsonElement;
+  req: TMongoRequest;
+  {$ifdef MONGO_OLDPROTOCOL}
+  item: TBsonIterator;
+  {$else}
+  error: TBsonDocument;
+  {$endif MONGO_OLDPROTOCOL}
 begin
-  returnedValue := GetBsonAndFree(
-    NewCommand(Client, aDatabaseName, command, flags, aCollectionName));
-  result := true;
-  item.FromDocument(returnedValue);
-  if item.DocItemToInteger('ok', 1) = 0 then
-    result := false;
+  req := NewCommand(Client, aDatabaseName, command, flags, aCollectionName);
+  {$ifndef MONGO_OLDPROTOCOL}
+  TMongoMsg(req).fCommandError := @error;
+  {$endif MONGO_OLDPROTOCOL}
+  returnedValue := GetBsonAndFree(req);
+  {$ifdef MONGO_OLDPROTOCOL}
+  // GetBsonAndFree returns a BSON array, not the command document itself
+  result := not (item.Init(returnedValue) and
+                 item.Next and
+                 (item.Item.DocItemToInteger('ok', 1) = 0));
+  {$else}
+  result := error = '';
+  if not result then
+    returnedValue := Bson(['0', BsonVariantType.NewDoc[error]]);
+  {$endif MONGO_OLDPROTOCOL}
 end;
 
 procedure TMongoConnection.Lock;
@@ -3362,6 +3413,7 @@ function EMongoRequestException.GetErrorDoc: variant;
 begin
   if TVarData(fErrorDoc).VType = varEmpty then
   begin
+    fError.Rewind; // logging may have already read the error reply
     if not fError.Next(fErrorDoc) then
       SetVariantNull(fErrorDoc);
   end;
@@ -4080,8 +4132,13 @@ end;
 
 function TMongoCollection.AggregateCallFromJson(const pipelineJson: RawUtf8;
   var reply, res: variant): boolean;
+var
+  pipeline: RawUtf8;
 begin
-  result := AggregateCallFromVariant(BsonVariant(pipelineJson), reply, res);
+  pipeline := pipelineJson;
+  if GetFirstJsonToken(pointer(pipeline)) <> jtArrayStart then
+    pipeline := Join(['[', pipeline, ']']); // documented as without the [..]
+  result := AggregateCallFromVariant(BsonVariant(pipeline), reply, res);
 end;
 
 function TMongoCollection.AggregateDoc(const Operators: RawUtf8;
@@ -4542,9 +4599,12 @@ var
   W: TBsonWriter;
   cmd, res: variant;
   errors: PDocVariantData;
+  errmsg: RawUtf8;
   tmp: TTextWriterStackBuffer;
 begin
   result := 0;
+  if length(Docs) <= 5 then
+    exit; // the server refuses a command with no document
   W := TBsonWriter.Create(tmp{%H-});
   try
     W.BsonDocumentBegin;
@@ -4561,7 +4621,10 @@ begin
   finally
     W.Free;
   end;
-  Database.RunCommand(cmd, res);
+  errmsg := Database.RunCommand(cmd, res);
+  if errmsg <> '' then // "ok":0 = the whole command failed
+    EMongoException.RaiseUtf8('%.% on % failed as %',
+      [self, Command, fFullCollectionName, errmsg]);
   with _Safe(res)^ do
     // we can have "ok":1 with some "writeErrors":[..]
     if GetAsArray('writeErrors', errors) then
@@ -4717,11 +4780,12 @@ begin
   if result then
     Insert([Document])
   else
-  begin
-    Update(BsonVariant(['_id', oid]), Document, [mufUpsert]);
-    if deleteIndex >= 0 then // restore _id in place
-      _Safe(Document)^.AddValue('_id', oid, false, deleteIndex);
-  end;
+    try
+      Update(BsonVariant(['_id', oid]), Document, [mufUpsert]);
+    finally
+      if deleteIndex >= 0 then // restore _id in place
+        _Safe(Document)^.AddValue('_id', oid, false, deleteIndex);
+    end;
 end;
 
 procedure TMongoCollection.Save(const Document: RawUtf8;

@@ -409,6 +409,7 @@ begin
   if RangeChecking and
      (result < MinValue) then
   begin
+    result := MinValue;
     Text := MinValue;
     if RaiseExceptionOnError then
       raise ESynLabeledEdit.CreateFmt(SErrorFieldTooSmall,
@@ -417,6 +418,7 @@ begin
   if RangeChecking and
      (result > MaxValue) then
   begin
+    result := MaxValue;
     Text := MaxValue;
     if RaiseExceptionOnError then
       raise ESynLabeledEdit.CreateFmt(SErrorFieldTooLarge,
@@ -552,7 +554,8 @@ end;
 
 procedure TUIComponentsPersist.LoadFromFile;
 begin
-  JsonFileToObject(FileName, fLoadedJson); // detect BOM and JSON5/HJson
+  // detect BOM and JSON5/HJson, in the same layout as SaveToFile
+  fLoadedJson := JsonNormalizeFromFile(FileName, jsonHumanReadable);
   LoadFromVariant(_JsonFast(fLoadedJson));
 end;
 

@@ -120,6 +120,7 @@ function umoddi3(num, den: uint64): uint64; cdecl;
 function divdi3(num, den: int64): int64; cdecl;
 function udivdi3(num, den: uint64): uint64; cdecl;
 function udivmoddi4(a, b: UInt64; var c: UInt64): UInt64; cdecl;
+function __divmoddi4(a, b: Int64; var c: Int64): Int64; cdecl;
 {$ifdef ASMINTEL}
 procedure __chkstk_ms;
 {$endif ASMINTEL}
@@ -170,7 +171,7 @@ var
   /// direct efficient x87 / SSE2 FPU flags for rounding and exceptions
   _FPUFLAGS: array[TFpuFlags] of cardinal = (
     {$ifdef CPU64}
-      $1FA0, $1920);
+      $1F80, $1900);
     {$else}
       $137F, $1372);
     {$endif CPU64}
@@ -198,7 +199,7 @@ var
 /// mask/unmask all FPU exceptions, according to the running CPU
 // - returns the previous exception flags, for ResetFpuFlags() call
 // - x87 flags are $1372 for pascal, or $137F for library
-// - sse flags are $1920 for pascal, or $1FA0 for library
+// - sse flags are $1900 for pascal, or $1F80 for library
 // - on non Intel/AMD CPUs, will use TFPUExceptionMask from the RTL Math unit
 // - do nothing and return -1 if the supplied flags are the one already set
 function SetFpuFlags(flags: TFpuFlags = ffLibrary): cardinal;
@@ -245,6 +246,29 @@ implementation
     {$linklib ..\..\static\arm-linux\libgcc.a}
   {$endif CPUARM}
 {$endif OSLINUX}
+
+{$ifdef MORMOT_FPC_STATIC}
+  {$ifdef OSFREEBSD}
+    {$ifdef CPUX86}
+      {$linklib ..\..\static\i386-freebsd\libgcc.a}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$linklib ..\..\static\x86_64-freebsd\libgcc.a}
+    {$endif CPUX64}
+  {$endif OSFREEBSD}
+  {$ifdef OSOPENBSD}
+    {$ifdef CPUX86}
+      {$linklib ..\..\static\i386-openbsd\libgcc.a}
+    {$endif CPUX86}
+    {$ifdef CPUX64}
+      {$linklib ..\..\static\x86_64-openbsd\libgcc.a}
+    {$endif CPUX64}
+  {$endif OSOPENBSD}
+{$endif MORMOT_FPC_STATIC}
+
+{$if defined(OSPOSIX) and not defined(OSDARWIN)}
+  {$linklib m}
+{$ifend}
 
 {$endif FPC}
 
@@ -729,7 +753,7 @@ function setlocale(category: integer; locale: PAnsiChar): PAnsiChar; cdecl;
 
 const
   LC_CTYPE = 0;
-  LC_NUMERIC = 1;
+  LC_NUMERIC = {$ifdef OSBSDDARWIN} 4 {$else} 1 {$endif};
   LC_ALL = 6;
 
 procedure SetLibcNumericLocale;
@@ -901,6 +925,9 @@ end;
 
 
 { ****************** GCC Math Functions }
+
+// On FPC POSIX use the actual C math ABI from libm/libSystem.
+{$if not defined(FPC) or not defined(OSPOSIX)}
 
 function fabs(x: double): double; cdecl;
   {$ifdef FPC} public name _PREFIX + 'fabs'; {$endif}
@@ -1108,6 +1135,8 @@ function fm1n(x, y: double): double; cdecl;
 begin
   result := min(x, y);
 end;
+
+{$ifend}
 
 // we redirect basic 64-bit computation to the FPC/Delphi RTL
 
@@ -2109,7 +2138,7 @@ function _GetFlags: cardinal;
 begin
   {$ifdef FPUMASK32}
     {$ifdef CPU64}
-    result := GetMXCSR;
+    result := GetMXCSR and $ffc0; // ignore the sticky exception status bits
     {$else}
     result := Get8087CW;
     {$endif CPU64}

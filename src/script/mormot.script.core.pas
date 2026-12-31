@@ -457,8 +457,9 @@ begin
   tobereleased := nil;
   fEngines.Safe.WriteLock;
   try // some exceptions may occur from now on
-    if (existing > fEngines.Count) or
-       (fEngines.List[existing] <> result) then
+    if (existing >= 0) and
+       ((existing >= fEngines.Count) or
+        (fEngines.List[existing] <> result)) then
       existing := GetThreadEngineIndex(tid); // paranoid
     if existing >= 0 then
     begin
@@ -757,8 +758,8 @@ procedure TThreadSafeEngine.DoEndRequest;
 begin
   if fRequestFpuBackup[0] = 0 then
     exit;
-  dec(fRequestFpuBackup[0]);
   ResetFpuFlags(fRequestFpuBackup[fRequestFpuBackup[0]]);
+  dec(fRequestFpuBackup[0]);
 end;
 
 

@@ -563,6 +563,9 @@ type
     // Renders() will fill Output with the outgoing JSON, to be sent back
     procedure Renders(var outContext: variant; status: cardinal;
       forcesError: boolean); override;
+  public
+    /// overriden to never use nor update the cache of the rendered views
+    procedure ExecuteCommand; override;
   end;
 
   /// abstract class used by TMvcApplication to run
@@ -654,12 +657,15 @@ type
     /// method called to flush the caching mechanism for a MVC command
     procedure NotifyContentChangedForMethod(aMethodIndex: integer); override;
     /// defines the caching policy for a given MVC command
-    // - a time expiration period (up to 5 minutes) can also be defined per
-    // MVC command - leaving default 0 will set to 5 minutes expiration delay
+    // - only the rendered views are cached: TMvcRendererJson neither reads nor
+    // updates this cache
+    // - a time expiration period (up to 15 minutes) can also be defined per
+    // MVC command - leaving default 0 will set to 15 minutes expiration delay
     // - function calls can be chained to create some fluent definition interface
-    // like in TAnyBLogapplication.Create:
-    // ! fMainRunner := TMvcRunWithViews.Create(self).
-    // !   SetCache('default', cacheRoot);
+    // as such:
+    // ! fMainRunner := TMvcRunOnRestServer.Create(self, aTemplatesFolder).
+    // !   SetCache('Default', cacheRootIfNoSession, 15).
+    // !   SetCache('ArticleView', cacheWithParametersIfNoSession, 60);
     function SetCache(const aMethodName: RawUtf8;
       aPolicy: TMvcRendererCachePolicy;
       aTimeOutSeconds: cardinal = 0): TMvcRunWithViews; virtual;
@@ -1738,6 +1744,12 @@ begin
   fOutput.Status := status;
 end;
 
+procedure TMvcRendererJson.ExecuteCommand;
+begin
+  fCacheDisabled := true;
+  inherited ExecuteCommand;
+end;
+
 
 { TMvcRun }
 
@@ -1812,7 +1824,7 @@ var
   c: ^TMvcRunCacheMethod;
 begin
   ndx := fApplication.fFactory.CheckMethodIndex(aMethodName);
-  if aTimeOutSeconds - 1 >= MAX_CACHE_TIMEOUT then
+  if cardinal(aTimeOutSeconds - 1) >= MAX_CACHE_TIMEOUT then // 0 = default
     aTimeOutSeconds := MAX_CACHE_TIMEOUT; // c^.TimeOutSeconds is 16-bit
   c := @fMethodCache[ndx];
   c^.Safe.Lock;
@@ -1840,17 +1852,9 @@ begin
   if c^.Policy = cacheNone then
     exit;
   c^.Safe.Lock;
-  case c^.Policy of
-    cacheRootIgnoringSession,
-    cacheRootIfSession,
-    cacheRootIfNoSession:
-      c^.RootValue := '';
-    cacheRootWithSession,
-    cacheWithParametersIgnoringSession,
-    cacheWithParametersIfSession,
-    cacheWithParametersIfNoSession:
-      c^.ParamsValue.Init(false); // reset
-  end;
+  c^.RootValue := '';
+  if c^.Policy >= cacheRootWithSession then
+    c^.ParamsValue.Init({casesensitive=}true); // reset
   c^.Safe.UnLock;
 end;
 
@@ -1892,8 +1896,8 @@ begin
 end;
 
 function CompByTag(const Item, Tix32): integer;
-begin // called as CompByTag(List[], tix32) to return 0 if List[].Tag >= tix32
-  result := ord(cardinal(TSynNameValueItem(Item).Tag) < cardinal(Tix32));
+begin // called as CompByTag(List[], tix32) to return 0 if List[].Tag <= tix32
+  result := ord(cardinal(TSynNameValueItem(Item).Tag) > cardinal(Tix32));
 end;
 
 procedure TMvcRunWithViews.PurgeMethodCache(tix32: cardinal);
@@ -2031,6 +2035,7 @@ var
   sessionID, c32, exp32: cardinal;
   c: ^TMvcRunCacheMethod;
   dv: PDocVariantData;
+  isroot: boolean;
 label
   doRoot, doInput;
 begin
@@ -2069,12 +2074,15 @@ begin
   if c <> nil then
   begin
     FastAssignNew(fCacheCurrentInputValueKey);
+    isroot := false;
     c^.Safe.Lock;
     try
       case c^.Policy of
         cacheRootIgnoringSession:
           if fInput = '' then
-doRoot:     if c^.RootValue <> '' then
+          begin
+doRoot:     isroot := true;
+            if c^.RootValue <> '' then
               if fTix32 < c^.RootValueExpirationTime then
               begin
                 ExecuteFromCache(c^.RootValue);
@@ -2082,9 +2090,10 @@ doRoot:     if c^.RootValue <> '' then
               end
               else
                 c^.RootValue := ''; // free deprecated content from memory
+          end;
         cacheRootIfSession:
           if (fInput = '') and
-             fApplication.CurrentSession.Exists then
+             (fApplication.CurrentSession.CheckAndRetrieve > 0) then
             goto doRoot;
         cacheRootIfNoSession:
           if (fInput = '') and
@@ -2105,7 +2114,7 @@ doInput:  if fInput = '' then
           else if RetrievedFrom(fInput, c^.ParamsValue) then
             exit;
         cacheWithParametersIfSession:
-          if fApplication.CurrentSession.Exists then
+          if fApplication.CurrentSession.CheckAndRetrieve > 0 then
             goto doInput;
         cacheWithParametersIfNoSession:
           if not fApplication.CurrentSession.Exists then
@@ -2114,6 +2123,10 @@ doInput:  if fInput = '' then
     finally
       c^.Safe.UnLock;
     end;
+    if fCacheCurrentInputValueKey <> '' then
+      UniqueRawUtf8(fInput) // will be parsed in-place by ExecuteJson()
+    else if not isroot then
+      c := nil; // this request does not match the caching policy
   end;
   // compute the context and render the page using the corresponding View
   inherited ExecuteCommand;
