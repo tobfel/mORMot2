@@ -98,14 +98,18 @@ type
     procedure DBPropertiesPersistence;
     /// NewStatementPrepared() when NewStatement itself raises an exception
     procedure NewStatementFailure;
+    /// handle doubled SQL quotes when inlining parameters
+    procedure SqlInlinedQuotes;
     /// EngineLockedNextID() when 'select max(ID)' fails (e.g. connection lost)
     procedure NextIDSelectMaxFailure;
     /// SharedTransaction() when the actual Commit fails
     procedure SharedTransactionCommitFailure;
     /// NewStatementPrepared() cache after a connection lost without Disconnect
     procedure StatementCacheLostConnection;
+    /// never retry a statement on a lost transaction
+    procedure StatementLostTransaction;
     /// ReleaseRows should close the SQLite3 cursor of a cached statement
-    procedure SQLite3ReleaseRows;
+    procedure ReleaseRows;
     /// split an external BATCH DELETE and clear the associated references
     procedure BatchDelete;
     /// initialize needed RESTful client (and server) instances
@@ -238,7 +242,7 @@ type
   protected
     procedure CacheChanged(Sender: TObject);
   public
-    Lost: boolean;
+    Lost, LoseOnNewStatement: boolean;
     Created, Destroyed, PublishedRefCount, BoundIDs: integer;
     procedure WatchCachePublication;
     function IsConnected: boolean; override;
@@ -316,6 +320,12 @@ end;
 
 function TSqlDBSQLite3ConnectionLost.NewStatement: TSqlDBStatement;
 begin
+  if LoseOnNewStatement then
+  begin
+    LoseOnNewStatement := false;
+    Lost := true;
+    raise ESynLogSilent.Create('forced connection loss');
+  end;
   Lost := false; // as TSqlDBZeosConnection.NewStatement reconnects
   inc(Created);
   result := TSqlDBSQLite3StatementCounted.Create(self);
@@ -1776,6 +1786,43 @@ begin
   end;
 end;
 
+procedure TTestExternalDatabase.SqlInlinedQuotes;
+var
+  props: TSqlDBSQLite3ConnectionProperties;
+  stmt: ISqlDBStatement;
+  level: TSynLogLevels;
+
+  procedure Test(const sql, expected: RawUtf8);
+  begin
+    stmt := props.NewThreadSafeStatementPrepared(sql, true);
+    if CheckFailed(stmt <> nil) then
+      exit;
+    stmt.BindTextU(1, 'first');
+    stmt.BindTextU(2, 'second');
+    CheckEqual(stmt.Instance.SqlWithInlinedParams, expected, 'issue #1003');
+    stmt := nil;
+  end;
+
+begin
+  level := SynDBLog.Family.Level;
+  SynDBLog.Family.Level := level + [sllSQL];
+  props := nil;
+  try
+    props := TSqlDBSQLite3ConnectionProperties.Create(
+      SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+    Test('select '''' as e, ? as a, ? as b',
+      'select '''' as e, ''first'' as a, ''second'' as b');
+    Test('select ''it''''s ?'' as e, ?, ?',
+      'select ''it''''s ?'' as e, ''first'', ''second''');
+    Test('select '''' as e, ?, '''' as f, ?',
+      'select '''' as e, ''first'', '''' as f, ''second''');
+  finally
+    stmt := nil;
+    props.Free;
+    SynDBLog.Family.Level := level;
+  end;
+end;
+
 procedure TTestExternalDatabase.NewStatementFailure;
 var
   props: TSqlDBConnectionProperties;
@@ -1843,11 +1890,9 @@ begin
 end;
 {$endif USEIBX}
 
-procedure TTestExternalDatabase.SQLite3ReleaseRows;
+procedure TTestExternalDatabase.ReleaseRows;
 var
   props: TSqlDBSQLite3ConnectionProperties;
-  rows: ISqlDBRows;
-  i: integer;
 
   procedure Exec(const sql: RawUtf8);
   var
@@ -1863,13 +1908,14 @@ var
     Check(msg = '', msg);
   end;
 
-begin
-  // a cached SELECT whose rows were not all retrieved was still pending after
-  // ReleaseRows, so DROP TABLE (and also ALTER TABLE DROP COLUMN since SQLite3
-  // 3.55) did fail as SQLITE_LOCKED, even on another table
-  props := TSqlDBSQLite3ConnectionProperties.Create(
-    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
-  try
+  procedure DoTests;
+  var
+    rows: ISqlDBRows;
+    i: integer;
+  begin
+    // a cached SELECT whose rows were not all retrieved was still pending after
+    // ReleaseRows, so DROP TABLE (and also ALTER TABLE DROP COLUMN since SQLite3
+    // 3.55) did fail as SQLITE_LOCKED, even on another table
     Exec('CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b TEXT)');
     Exec('CREATE TABLE u(id INTEGER PRIMARY KEY)');
     Exec('INSERT INTO t VALUES (1,''a'',''b''),(2,''c'',''d'')');
@@ -1884,7 +1930,8 @@ begin
         rows.ReleaseRows; // no-op
         rows := nil;
       end;
-      Exec('ALTER TABLE t DROP COLUMN b');
+      if sqlite3.VersionNumber >= 3035000000 then // DROP COLUMN since 3.35
+        Exec('ALTER TABLE t DROP COLUMN b');
       Exec('DROP TABLE u');
       rows := props.Execute('select count(*) from t', []);
       Check(rows.Step, 'count');
@@ -1895,8 +1942,14 @@ begin
     finally
       TSynLog.Family.ExceptionIgnoreCurrentThread := false;
     end;
+  end;
+
+begin
+  props := TSqlDBSQLite3ConnectionProperties.Create(
+    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+  try
+    DoTests; // local sub-procedure to ensure all local interfaces are cleared
   finally
-    rows := nil;
     props.Free;
   end;
 end;
@@ -2267,6 +2320,69 @@ begin
     end;
   finally
     props.Free;
+  end;
+end;
+
+procedure TTestExternalDatabase.StatementLostTransaction;
+var
+  props: TSqlDBSQLite3ConnectionProperties;
+  conn: TSqlDBSQLite3ConnectionLost;
+  stmt: ISqlDBStatement;
+  raised: TClass;
+
+  procedure Reconnect;
+  begin
+    stmt := conn.NewStatementPrepared('select 1', true, true);
+    Check(stmt <> nil, 'next independent statement reconnects');
+    stmt := nil;
+  end;
+
+begin
+  props := TSqlDBSQLite3ConnectionPropertiesLost.Create(
+    SQLITE_MEMORY_DATABASE_NAME, '', '', '');
+  TSynLog.Family.ExceptionIgnoreCurrentThread := true;
+  try
+    props.ReconnectAfterConnectionError := true;
+    conn := props.NewConnection as TSqlDBSQLite3ConnectionLost;
+    try
+      conn.Connect;
+      conn.StartTransaction;
+      conn.LoseOnNewStatement := true;
+      raised := nil;
+      try
+        stmt := conn.NewStatementPrepared('select 1', true, true);
+      except
+        on E: Exception do
+          raised := E.ClassType;
+      end;
+      Check(raised = ESynLogSilent, 'issue #1010: original error');
+      Check(stmt = nil, 'no retry');
+      stmt := nil;
+      CheckEqual(conn.TransactionCount, 0, 'lost transaction reset');
+      Check(not conn.IsConnected);
+      Reconnect;
+      conn.StartTransaction;
+      conn.LoseOnNewStatement := true;
+      stmt := conn.NewStatementPrepared('select 2', true, false);
+      Check(stmt = nil, 'non-raising path');
+      stmt := nil;
+      Check(conn.LastErrorException = ESynLogSilent);
+      Check(not conn.IsConnected);
+      Reconnect;
+      conn.StartTransaction;
+      conn.Lost := true; // already lost before entering NewStatementPrepared
+      stmt := conn.NewStatementPrepared('select 3', true, false);
+      Check(stmt = nil, 'no implicit reconnect');
+      stmt := nil;
+      CheckEqual(conn.TransactionCount, 0);
+      Reconnect;
+    finally
+      stmt := nil;
+      conn.Free;
+    end;
+  finally
+    props.Free;
+    TSynLog.Family.ExceptionIgnoreCurrentThread := false;
   end;
 end;
 

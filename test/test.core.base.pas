@@ -992,6 +992,22 @@ end;
 
 procedure TTestCoreBase.FastStringCompare;
 
+  procedure CheckUtf8LengthCompare(const a, b: array of byte; expected: integer);
+  var
+    buf: array[0..7] of byte;
+  begin
+    // separate buffers: the identical-pointer shortcut would hide the bug
+    MoveFast(b[0], buf[0], length(b));
+    CheckEqual(ComparePtrInt(Utf8ILComp(pointer(@a[0]), pointer(@buf),
+      length(a), length(b)), 0), expected, 'SYSTEMNOCASE #1074');
+    CheckEqual(ComparePtrInt(Utf8ILComp(pointer(@buf), pointer(@a[0]),
+      length(b), length(a)), 0), -expected);
+    CheckEqual(ComparePtrInt(Utf8ILCompReference(pointer(@a[0]), pointer(@buf),
+      length(a), length(b)), 0), expected, 'UNICODENOCASE #1074');
+    CheckEqual(ComparePtrInt(Utf8ILCompReference(pointer(@buf), pointer(@a[0]),
+      length(b), length(a)), 0), -expected);
+  end;
+
   procedure _HasAnyChar(const text, forbidden: RawUtf8; expected: boolean = true);
   var
     any: TSynAnsicharSet;
@@ -1011,7 +1027,24 @@ procedure TTestCoreBase.FastStringCompare;
 
 var
   fn: TFileName;
+  same: RawUtf8;
 begin
+  CheckUtf8LengthCompare([$ff, ord('a')], [$ff, ord('a')], 0);
+  CheckUtf8LengthCompare([$ff, ord('a')], [$ff, ord('A')], 0);
+  CheckUtf8LengthCompare([$e2, $82], [$e2, $82], 0);
+  CheckUtf8LengthCompare([$c2, ord('a')], [$c2, ord('A')], 0);
+  CheckUtf8LengthCompare([$fe], [$ff], -1);
+  CheckUtf8LengthCompare([$ff], [ord('a')], -1);
+  CheckUtf8LengthCompare([$c0, $80], [0], -1); // overlong encoding
+  CheckUtf8LengthCompare([$c3, $a9], [$c3, $89], 0); // valid folding
+  CheckUtf8LengthCompare([$fe], [ord('a')], -1); // transitivity
+  CheckUtf8LengthCompare([$ff], [$ff, ord('a')], -1);
+  CheckUtf8LengthCompare([$fd, $bf, $bf, $bf, $bf, $bf],
+    [$fd, $bf, $bf, $bf, $bf, $bf], 0); // legacy UCS-4 maximum
+  CheckUtf8LengthCompare([$ff], [$fd, $bf, $bf, $bf, $bf, $bf], -1);
+  same := 'abc';
+  Check(Utf8ILComp(pointer(same), pointer(same), 2, 3) < 0);
+  Check(Utf8ILCompReference(pointer(same), pointer(same), 2, 3) < 0);
   CheckEqual(CompareText('', ''), 0);
   Check(CompareText('abcd', '') > 0);
   Check(CompareText('', 'abcd') < 0);
@@ -1406,11 +1439,49 @@ begin
 end;
 
 procedure TTestCoreBase.Files;
+
+  procedure LogFileAliases;
+  var
+    fn, alias, expected: TFileName;
+    first, second: TFileStreamNoWriteError;
+    a, b: AnsiChar;
+  begin
+    fn := TemporaryFileName(WorkDir, 'log-lock-test', 'log');
+    expected := ChangeFileExt(fn, '-locked1.log');
+    first := nil;
+    second := nil;
+    a := 'a';
+    b := 'b';
+    try
+      alias := fn;
+      first := TFileStreamNoWriteError.CreateAndRenameIfLocked(alias);
+      Check(alias = fn);
+      first.WriteBuffer(a, 1);
+      alias := fn;
+      second := TFileStreamNoWriteError.CreateAndRenameIfLocked(alias, 1);
+      Check(alias = expected, 'issue #1032');
+      second.WriteBuffer(b, 1);
+      FreeAndNil(second);
+      FreeAndNil(first);
+      Check(StringFromFile(fn) = 'a');
+      Check(StringFromFile(expected) = 'b');
+      alias := fn;
+      first := TFileStreamNoWriteError.CreateAndRenameIfLocked(alias);
+      CheckEqual(first.Size, 1, 'no truncation');
+    finally
+      second.Free;
+      first.Free;
+      DeleteFile(expected);
+      DeleteFile(fn);
+    end;
+  end;
+
 var
   src, dst, bak, lnk: TFileName;
   h: THandle;
   t: TUnixTime;
 begin
+  LogFileAliases;
   src := TemporaryFileName(WorkDir, 'replace-file-test');
   dst := src + '.dst';
   bak := dst + '.bak';
@@ -5492,6 +5563,11 @@ begin
     Check(p.Start('sleep 30 & echo $!; sleep 30'), 'terminate');
     bg := ReadFirstLinePid(p);
     Check(ProcessExists(bg), 'terminate probe'); // validate ProcessExists()
+    {$ifdef OSANDROID}
+    // a shell (e.g. Android mksh) and its forked children may catch and lose a
+    // SIGTERM received before execve() of both sleep commands: let them start
+    SleepHiRes(100);
+    {$endif OSANDROID}
     start := GetTickCount64;
     Check(p.Terminate(5000), 'terminate');
     CheckUtf8(GetTickCount64 - start < 3000, 'terminate delay');
@@ -15284,20 +15360,40 @@ procedure TTestCoreBase.Debugging;
     info: TProcessInfo;
     idl, krn, usr: single;
     i, k, u: Int64;
+    {$ifdef OSWINDOWS}
+    i2, k2, u2, firstmax, secondmin: Int64;
+    valid: boolean;
+    {$endif OSWINDOWS}
   begin
     if not RetrieveSystemTimes(i, k, u) then
       exit; // no system monitoring API on this system
     info.Init;
     {$ifdef OSWINDOWS}
-    Check(info.Start, 'start1'); // PerSystem() needs two Start calls on Windows
-    SleepHiRes(50);
-    Check(info.Start, 'start2');
+    Check(info.Start, 'start1'); // first sample is since boot
+    Check(RetrieveSystemTimes(i2, k2, u2), 'after start1');
+    firstmax := k2 + u2;
     {$endif OSWINDOWS}
     Check(info.PerSystem(idl, krn, usr), 'persystem');
     CheckSame(idl + krn + usr, 100, 0.01, 'sum');
-    {$ifndef OSWINDOWS}
-    // on POSIX, returns the values since boot: KernelTime includes IdleTime
-    CheckSame(idl, (i * 100) / (k + u), 1, 'idle');
+    // values since boot: KernelTime includes IdleTime
+    CheckSame(idl, (i * 100.0) / (k + u), 1, 'idle');
+    {$ifdef OSWINDOWS}
+    CheckSame(krn, ((k - i) * 100.0) / (k + u), 1, 'kernel');
+    CheckSame(usr, (u * 100.0) / (k + u), 1, 'user');
+    Check(RetrieveSystemTimes(i2, k2, u2), 'before start2');
+    secondmin := k2 + u2;
+    Check(info.Start, 'start2'); // no wait: the counters may be unchanged
+    valid := info.PerSystem(idl, krn, usr);
+    Check(RetrieveSystemTimes(i2, k2, u2), 'system times2');
+    // independent snapshots bound the interval actually measured by Start
+    if secondmin > firstmax then
+      Check(valid, 'elapsed tick')
+    else if (i2 = i) and (k2 = k) and (u2 = u) then
+      Check(not valid, 'same tick');
+    if valid then
+      CheckSame(idl + krn + usr, 100, 0.01, 'sum2')
+    else
+      Check((idl = 0) and (krn = 0) and (usr = 0), 'no cpu tick');
     {$endif OSWINDOWS}
   end;
 
@@ -15315,24 +15411,11 @@ procedure TTestCoreBase.Debugging;
     data: TSystemUseData;
     idl, krn, usr: single;
     su: TSystemUse;
+    sys, hasdelta: boolean;
     {$ifdef OSLINUXANDROID}
     stat: RawUtf8;
     idleTicks: Int64;
     {$endif OSLINUXANDROID}
-
-    procedure Spin(ms: integer); // consume some user CPU time
-    var
-      start, dummy: Int64;
-    begin
-      start := GetTickCount64;
-      dummy := 0;
-      repeat
-        inc(dummy);
-        DoPause;
-      until GetTickCount64 - start >= ms;
-      Check(dummy <> 0);
-    end;
-
   begin
     {$ifdef OSLINUXANDROID}
     // deterministic /proc fixtures, including values above High(cardinal)
@@ -15386,32 +15469,47 @@ procedure TTestCoreBase.Debugging;
     {$ifdef OSLINUX}
     Check(virt >= work, 'vsz>=rss');
     {$endif OSLINUX}
-    if fOwner.MultiThread then
-      exit; // spining is not expected for quick tests
-    Spin(100);
     Check(RetrieveProcessInfo(pid, k2, u2, work, virt), 'self2');
-    Check(k2 + u2 > k1 + u1, 'cpu time');
+    Check((k2 >= k1) and (u2 >= u1), 'cpu time');
     Check(not RetrieveProcessInfo($7ffffff0, k1, u1, work, virt), 'no pid');
     // TProcessInfo
+    sys := RetrieveSystemTimes(pk, k2, u2);
+    {$ifndef OSANDROID} // /proc/stat may be denied to Android applications
+    Check(sys, 'system times');
+    {$endif OSANDROID}
     Check(info.Init, 'init');
     {$ifdef OSWINDOWS}
     Check(not info.PerSystem(idl, krn, usr), 'no Start');
     {$else}
-    Check(info.PerSystem(idl, krn, usr), 'since boot');
-    CheckSame(idl + krn + usr, 100, 0.01, 'sum');
+    Check(info.PerSystem(idl, krn, usr) = sys, 'since boot');
+    if sys then
+      CheckSame(idl + krn + usr, 100, 0.01, 'sum');
     {$endif OSWINDOWS}
-    Check(info.Start, 'start');
+    Check(info.Start = sys, 'start');
+    Check(info.PerSystem(idl, krn, usr) = sys, 'persystem');
+    if sys then
+      CheckSame(idl + krn + usr, 100, 0.01, 'sum2');
     pk := 0;
     pu := 0;
     Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess1');
-    Check(pk + pu > 0, 'prev');
-    Spin(200);
-    Check(info.Start, 'start2');
+    Check((data.Kernel = 0) and (data.User = 0), 'first sample');
+    Check((pk >= 0) and (pu >= 0), 'prev');
+    // simulate a previous CPU tick using the first (since boot) system sample
+    hasdelta := (pk > 1) or (pu > 1);
+    {$ifdef OSWINDOWS}
+    hasdelta := hasdelta and (pk <> 0); // Windows requires PrevKernel <> 0
+    {$endif OSWINDOWS}
+    if pk > 1 then
+      dec(pk);
+    if pu > 1 then
+      dec(pu);
     Check(info.PerProcess(pid, nil, data, pk, pu), 'perprocess2');
-    Check(data.Kernel + data.User > 0, 'percent');
+    if not sys then
+      Check((data.Kernel = 0) and (data.User = 0), 'no cpu')
+    else if hasdelta then
+      Check(data.Kernel + data.User > 0, 'percent');
     Check(data.WorkKB > 0, 'data.workkb');
-    Check(info.PerSystem(idl, krn, usr), 'persystem');
-    CheckSame(idl + krn + usr, 100, 0.01, 'sum2');
+    Check(info.Start = sys, 'start2');
     {$ifdef OSLINUXANDROID}
     pk := high(Int64);
     pu := high(Int64);
@@ -15424,12 +15522,14 @@ procedure TTestCoreBase.Debugging;
     su := TSystemUse.Create(10);
     try
       su.OnTimerExecute(nil);
-      Spin(200);
       su.OnTimerExecute(nil);
-      Check(su.Percent > 0, 'su.percent');
+      Check(su.Data(data), 'su.data');
+      if sys then
+        Check(su.Percent >= 0, 'su.percent') // may be within the same CPU tick
+      else
+        Check(su.Percent = 0, 'su.percent');
       Check(su.KB > 0, 'su.kb');
       {$ifdef OSLINUXANDROID}
-      data := su.Data;
       CheckEqual(su.KB, data.WorkKB, 'rss only');
       {$endif OSLINUXANDROID}
       CheckEqual(length(su.History), 2, 'su.history');

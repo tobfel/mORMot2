@@ -596,8 +596,8 @@ function FontCharSetCodePage(CharSet: integer): cardinal;
 /// the code page ExtTextOutA reads the bytes of a stock font in
 // - from the charset of GetStockObject(StockFont) on this system, CP_ACP if
 // it gives none or StockFont is no font: ANSI_FIXED_FONT and ANSI_VAR_FONT
-// are ANSI_CHARSET (1252), OEM_FIXED_FONT is OEM_CHARSET, the system fonts
-// follow the system charset
+// are ANSI_CHARSET (1252), OEM_FIXED_FONT is OEM_CHARSET - or the charset of
+// an East Asian system - and the system fonts follow the system charset
 function StockFontCodePage(StockFont: integer): cardinal;
 
 
@@ -1717,8 +1717,10 @@ type
       read fUseFontFallBack write fUseFontFallBack;
     /// set the font name to be used for missing characters
     // - used only if UseFontFallBack is true
-    // - default value is 'Lucida Sans Unicode' or 'Arial Unicode MS', if
-    // available - but you may also consider https://fonts.google.com/noto/fonts
+    // - default value is 'Arial Unicode MS' if available, or the font Windows
+    // uses for the CharSet of a Chinese, Japanese, Korean or Thai document, or
+    // 'Lucida Sans Unicode'
+    // - you may also consider https://fonts.google.com/noto/fonts
     // - here is a list of usual fallback fonts which could potentially work
     // based on the language (any additionnal feedback is welcome):
     // $ Arabic: "Tahoma" or "Amiri"
@@ -1803,6 +1805,12 @@ type
       read GetGeneratePdf20File write SetGeneratePdf20File;
   end;
 
+  /// the text attributes of a TPdfPage, as part of the PDF graphics state
+  TPdfTextState = record
+    Font: TPdfFont;
+    FontSize, CharSpace, WordSpace, HorizontalScaling, Leading: single;
+  end;
+
   /// a PDF page
   TPdfPage = class(TPdfDictionary)
   protected
@@ -1814,6 +1822,11 @@ type
     fFont: TPdfFont;
     fLeading: single;
     fHorizontalScaling: single;
+    fSaved: array of TPdfTextState;
+    fSavedCount: integer;
+    // called by TPdfCanvas.GSave and GRestore
+    procedure SaveTextState;
+    procedure RestoreTextState;
     function GetPageLandscape: boolean;
     procedure SetPageLandscape(Value: boolean);
     procedure SetWordSpace(Value: single);
@@ -1833,10 +1846,11 @@ type
     /// calculate width of specified text according to current attributes
     // - this function is compatible with MBCS strings
     function TextWidth(const Text: PdfString): single;
-    /// calculate the number of chars which can be displayed in the specified
-    // width, according to current attributes
-    // - this function is compatible with MBCS strings, and returns
-    // the index in Text, not the glyphs index
+    /// find the first char which does not fit in the specified width, according
+    // to current attributes
+    // - this function is compatible with MBCS strings, and returns the index of
+    // this char in Text, not the glyphs index: it is length(Text) + 1 if all
+    // chars fit, or 0 if the first one does not
     function MeasureText(const Text: PdfString; Width: single): integer;
   public
     /// retrieve or set the word Space attribute, in PDF coordinates of 1/72 inch
@@ -2224,7 +2238,9 @@ type
     // 'Arial','Courier New','Times New Roman'), either a UTF-8 encoded
     // true Type font name available on the system
     // - if no CharSet is specified (i.e. if it remains -1), the current document
-    // CharSet parameter is used
+    // CharSet parameter is used - or DEFAULT_CHARSET for a Chinese, Japanese,
+    // Korean or Thai document, since GDI would ignore the name of a font which
+    // does not support its CharSet
     function SetFont(const AName: RawUtf8; ASize: single; AStyle: TPdfFontStyles;
       ACharSet: integer = -1; AForceTtf: integer = -1;
       AIsFixedWidth: boolean = false): TPdfFont; overload;
@@ -2245,8 +2261,6 @@ type
     /// show the text in the specified rectangle and alignment
     // - text can be multiline, separated by CR + LF (i.e. #13#10)
     // - text can optionaly word wrap
-    // - note: this method only work with embedded fonts by now, not true type
-    // fonts (because it use text width measuring)
     procedure MultilineTextRect(ARect: TPdfRect; const Text: PdfString;
       WordWrap: boolean);
     /// draw the specified object (typicaly an image) with stretching
@@ -2268,12 +2282,11 @@ type
     // - this function compute the raw width of the specified text, and won't
     // use HorizontalScaling, CharSpace nor WordSpace in its calculation
     function UnicodeTextWidth(PW: PWideChar): single;
-    /// calculate the number of chars which can be displayed in the specified
-    // width, according to current attributes
-    // - this function is compatible with MBCS strings, and returns
-    // the index in Text, not the glyphs index
-    // - note: this method only work with embedded fonts by now, not true type
-    // fonts (because text width measuring is not yet implemented for them)
+    /// find the first char which does not fit in the specified width, according
+    // to current attributes
+    // - this function is compatible with MBCS strings, and returns the index of
+    // this char in Text, not the glyphs index: it is length(Text) + 1 if all
+    // chars fit, or 0 if the first one does not
     function MeasureText(const Text: PdfString; AWidth: single): integer;
     /// get the index of the next word in the supplied text
     // - this function is compatible with MBCS strings, and returns
@@ -2436,6 +2449,10 @@ type
     /// contains a bit for every WinAnsi encoded char
     // - encoding in TPdfFont, even if used by TPdfFontWinAnsi descendent only
     fWinAnsiUsed: TSynAnsicharSet;
+    /// GetAnsiCharWidth() then move APos to the next character
+    // - of one byte by default, but TPdfFontTrueType is MBCS ready
+    function NextAnsiCharWidth(const AText: PdfString;
+      var APos: integer): integer; virtual;
   public
     /// create the PDF font object instance
     constructor Create(AXref: TPdfXref; const AName: PdfString);
@@ -2656,6 +2673,10 @@ type
     fM: TTextMetric;
     fOTM: TOutlineTextmetric;
     procedure CreateAssociatedUnicodeFont;
+    function NextAnsiCharWidth(const AText: PdfString;
+      var APos: integer): integer; override;
+    // GetWideCharWidth(), or in the fallback font if this face lacks the char
+    function GetShownCharWidth(aWideChar: WideChar): integer;
     // update font description from used chars
     procedure PrepareForSaving;
     // low level add glyph (returns the real glyph index found, aGlyph if none)
@@ -2672,6 +2693,11 @@ type
     // - this index is the one just added, or the existing one if the value
     // was found to be already in the fUserWideChar[] array
     function FindOrAddUsedWideChar(aWideChar: WideChar): integer;
+    /// retrieve the width of a specified character, as TPdfCanvas.ShowText()
+    // - AText is WinAnsi in an ANSI_CHARSET document, or is converted from the
+    // document code page into Unicode
+    function GetAnsiCharWidth(const AText: PdfString;
+      APos: integer): integer; override;
     /// retrieve the width of an UTF-16 codepoint
     // - WinAnsi characters are taken from fWinAnsiWidth[], unicode chars from
     // fUsedWide[].Width
@@ -3175,20 +3201,6 @@ end;
 
 // we define here basic MBCS low-level Ansi functions for FPC and Unicode Delphi
 
-function StrCharLength(P: PAnsiChar): PtrUInt;
-  {$ifdef HASINLINE} inline; {$endif}
-begin
-  result := PtrUInt(windows.CharNextA(P)) - PtrUInt(P);
-end;
-
-function NextCharIndex(const S: RawByteString; Index: cardinal): cardinal;
-begin
-  if S[Index] in LeadBytes then
-    result := Index + StrCharLength(PAnsiChar(pointer(S)) + Index - 1)
-  else
-    result := Index + 1;
-end;
-
 function ByteType(P: PAnsiChar; Index: PtrInt): TMbcsByteType;
 var
   i: PtrInt;
@@ -3442,8 +3454,6 @@ begin
       result := CP_OEMCP;
     SYMBOL_CHARSET:
       result := 42; // CP_SYMBOL: $20..$FF as U+F020..U+F0FF, as GDI records them
-    CHINESEBIG5_CHARSET:
-      result := 950;
   else
     result := CharSetToCodePage(CharSet);
   end;
@@ -3646,6 +3656,35 @@ begin
   result := 1;
 end;
 
+const
+  // charsets which most fonts do not support: GDI would then ignore the font
+  // name, and select the one returned by CharSetFontName()
+  ASIAN_CHARSETS = [SHIFTJIS_CHARSET, HANGEUL_CHARSET, GB2312_CHARSET,
+    CHINESEBIG5_CHARSET, THAI_CHARSET];
+
+function CharSetFontName(DC: HDC; CharSet: byte): RawUtf8;
+var
+  lf: TLogFontW;
+  font, old: HGDIOBJ;
+  name: array[0..LF_FACESIZE - 1] of WideChar;
+begin
+  // with no lfFaceName, GDI selects its own font for this charset
+  FillCharFast(lf, SizeOf(lf), 0);
+  lf.lfCharSet := CharSet;
+  lf.lfOutPrecision := OUT_TT_ONLY_PRECIS;
+  {$ifdef FPC}
+  font := CreateFontIndirectW(@lf);
+  {$else}
+  font := CreateFontIndirectW(lf);
+  {$endif FPC}
+  old := SelectObject(DC, font);
+  name[0] := #0;
+  GetTextFaceW(DC, LF_FACESIZE, @name);
+  SelectObject(DC, old);
+  DeleteObject(font);
+  result := RawUnicodeToUtf8(name, StrLenW(name));
+end;
+
 function LCIDToCodePage(ALcid: LCID): integer;
 var
   tmp: array[0..6] of Char;
@@ -3653,82 +3692,6 @@ begin
   GetLocaleInfo(ALcid, LOCALE_IDEFAULTANSICODEPAGE, tmp{%H-}, SizeOf(tmp));
   result := StrToIntDef(tmp, GetACP);
 end;
-
-// GetTtcIndex() is used by TPdfFontTrueType.PrepareForSaving()
-
-function FindSynUnicode(const values: array of SynUnicode;
-  const value: SynUnicode): PtrInt;
-begin
-  for result := 0 to high(values) do
-    if values[result] = value then
-      exit;
-  result := -1;
-end;
-
-// Looks up ttcIndex from list of font names in known ttc font collections.
-// For some locales, the lookup may fail
-// result must not be greater than FontCount-1
-function GetTtcIndex(const FontName: RawUtf8; var TtcIndex: word;
-  FontCount: LongWord): boolean;
-const
-  // lowercased Font names for Simpl/Trad Chinese, Japanese, Korean locales
-  BATANG_KO       = #48148#53461;
-  BATANGCHE_KO    = BATANG_KO + #52404;
-  GUNGSUH_KO      = #44417#49436;
-  GUNGSUHCHE_KO   = GUNGSUH_KO + #52404;
-  GULIM_KO        = #44404#47548;
-  GULIMCHE_KO     = GULIM_KO + #52404;
-  DOTUM_KO        = #46027#50880;
-  DOTUMCHE_KO     = DOTUM_KO + #52404;
-  MINGLIU_CH      = #32048#26126#39636;
-  PMINGLIU_CH     = #26032 + MINGLIU_CH;
-  MINGLIU_HK_CH   = MINGLIU_CH  + '_hkscs';
-  MINGLIU_XB_CH   = MINGLIU_CH  + '-extb';
-  PMINGLIU_XB_CH  = PMINGLIU_CH + '-extb';
-  MINGLIU_XBHK_CH = MINGLIU_CH  + '-extb_hkscs';
-  MSGOTHIC_JA     = #65357#65363#32#12468#12471#12483#12463;
-  MSPGOTHIC_JA    = #65357#65363#32#65328#12468#12471#12483#12463;
-  MSMINCHO_JA     = #65357#65363#32#26126#26397;
-  MSPMINCHO_JA    = #65357#65363#32#65328#26126#26397;
-  SIMSUN_CHS      = #23435#20307;
-  NSIMSUN_CHS     = #26032#23435#20307;
-var
-  lcfn: SynUnicode;
-begin
-  result := true;
-  if FindPropName(['batang', 'cambria', 'gulim', 'mingliu', 'mingliu-extb',
-    'ms gothic', 'ms mincho', 'simsun'], FontName) >= 0 then
-    TtcIndex := 0
-  else if FindPropName(['batangche', 'cambria math', 'gulimche', 'pmingliu',
-    'pmingliu-extb', 'ms pgothic', 'ms pmincho', 'nsimsun'], FontName) >= 0 then
-    TtcIndex := 1
-  else if FindPropName(['gungsuh', 'dotum', 'mingliu_hkscs',
-    'mingliu_hkscs-extb', 'ms ui gothic'], FontName) >= 0 then
-    TtcIndex := 2
-  else if FindPropName(['gungsuhche', 'dotumche'], FontName) >= 0 then
-    TtcIndex := 3
-  else
-  begin
-    lcfn := LowerCaseSynUnicode(Utf8ToSynUnicode(FontName));
-    if FindSynUnicode([BATANG_KO, GULIM_KO, MINGLIU_CH, MINGLIU_XB_CH,
-       MSGOTHIC_JA, MSMINCHO_JA, SIMSUN_CHS], lcfn) >= 0 then
-      TtcIndex := 0
-    else if FindSynUnicode([BATANGCHE_KO, GULIMCHE_KO, MINGLIU_HK_CH,
-       PMINGLIU_XB_CH, MSPGOTHIC_JA, MSPMINCHO_JA, NSIMSUN_CHS], lcfn) >= 0 then
-      TtcIndex := 1
-    else if FindSynUnicode([GUNGSUH_KO, DOTUM_KO, MINGLIU_HK_CH,
-       MINGLIU_XBHK_CH], lcfn) >= 0 then
-      TtcIndex := 2
-    else if FindSynUnicode([GUNGSUHCHE_KO, DOTUMCHE_KO], lcfn) >= 0 then
-      TtcIndex := 3
-    else
-      result := false;
-  end;
-  if result and
-    (TtcIndex > (FontCount - 1)) then
-    result := false;
-end;
-
 
 type
   tcaRes = (
@@ -5504,7 +5467,10 @@ begin
             (fFontFallBackIndex >= 0) then
     begin
       if fAddGlyphFont = fMain then
+      begin
         AddGlyphFlush(Canvas, Ttf, NextLine);
+        changed := true;
+      end;
       fAddGlyphFont := fFallBack;
       fnt := Canvas.SetFont('', Canvas.fPage.FontSize, Ttf.fStyle, -1,
         fFontFallBackIndex) as TPdfFontTrueType;
@@ -5612,6 +5578,10 @@ begin
     until ansi >= 0;
     AddGlyphFlush(Canvas, Ttf, @NextLine);
   end;
+  // the fallback font was only for the missing glyphs, not for the next text
+  if (Ttf <> nil) and
+     (TPdfFontTrueType(Canvas.fPage.Font).WinAnsiFont <> Ttf) then
+    Canvas.SetPdfFont(Ttf, Canvas.fPage.FontSize);
 end;
 
 function TPdfWrite.AddUnicodeHexText(PW: PWideChar; PWLen: integer; NextLine: boolean;
@@ -5987,6 +5957,13 @@ begin
   result := 0;
 end;
 
+function TPdfFont.NextAnsiCharWidth(const AText: PdfString;
+  var APos: integer): integer;
+begin
+  result := GetAnsiCharWidth(AText, APos);
+  inc(APos);
+end;
+
 constructor TPdfFont.Create(AXref: TPdfXref; const AName: PdfString);
 begin
   inherited Create;
@@ -6300,7 +6277,7 @@ type
 function TPdfFontTrueType.FindOrAddUsedWideChar(aWideChar: WideChar): integer;
 var
   n, i: integer;
-  aSymbolAnsiChar: AnsiChar;
+  ansi: array[0..3] of AnsiChar;
 begin
   if fUnicode then // we need fUsedWide[] to be the used glyphs
   begin
@@ -6327,9 +6304,15 @@ begin
   if (i < 0) and
      UnicodeFont.fIsSymbolFont then
   begin
-    fDoc.Engine.UnicodeBufferToAnsi(@aSymbolAnsiChar, @aWideChar, 1);
-    aWideChar := WideChar($f000 + ord(aSymbolAnsiChar));
-    i := UnicodeFont.fUsedWideChar.IndexOf(ord(aWideChar));
+    // the glyphs are at $f000 + the 8-bit char: a MBCS code page would encode
+    // most WinAnsi chars as two bytes
+    if not IsFixedWidthCodePage(fDoc.fCodePage) then
+      i := WideCharToWinAnsi(ord(aWideChar)); // or -1
+    if (i < 0) and
+       (fDoc.Engine.UnicodeBufferToAnsi(@ansi, @aWideChar, 1) = @ansi[1]) then
+      i := ord(ansi[0]);
+    if i >= 0 then
+      i := UnicodeFont.fUsedWideChar.IndexOf($f000 + i);
   end;
   if i < 0 then // if this glyph doesn't exist in this font -> set to zero
     i := 0
@@ -6532,16 +6515,11 @@ begin
         GetCharABCWidthsA(fDoc.fDC, 32, 255, W[0]);
     with W[0] do
       fDefaultWidth := cardinal(abcA + integer(abcB) + abcC);
-    if fM.tmPitchAndFamily and TMPF_FIXED_PITCH = 0 then
-    begin
-      fFixedWidth := true;
-      for c := #32 to #255 do
-        fWinAnsiWidth[c] := fDefaultWidth;
-    end
-    else
-      for c := #32 to #255 do
-        with W[ord(c) - 32] do
-          fWinAnsiWidth[c] := integer(abcA + integer(abcB) + abcC);
+    // a fixed-width East Asian font also has full-width chars, e.g. #$d7
+    fFixedWidth := fM.tmPitchAndFamily and TMPF_FIXED_PITCH = 0;
+    for c := #32 to #255 do
+      with W[ord(c) - 32] do
+        fWinAnsiWidth[c] := integer(abcA + integer(abcB) + abcC);
     // create font descriptor (the WinAnsi one is used also for unicode)
     FFontDescriptor := TPdfDictionary.Create(ADoc.fXRef);
     FFontDescriptor.fSaveAtTheEnd := true;
@@ -6622,6 +6600,60 @@ begin
   begin
     i := FindOrAddUsedWideChar(aWideChar); // may reallocate fUsedWide[]
     result := fUsedWide[i].Glyph = 0;
+  end;
+end;
+
+function TPdfFontTrueType.GetShownCharWidth(aWideChar: WideChar): integer;
+var
+  fallback: TPdfFontTrueType;
+begin
+  result := GetWideCharWidth(aWideChar);
+  // 0 is also the advance of a combining mark: only a glyph the font
+  // lacks is measured in the fallback font, or as DEFAULT_PDF_WIDTH
+  if (result <> 0) or
+     not WideCharMissing(aWideChar) then
+    exit;
+  if fDoc.fUseFontFallBack and
+     (fDoc.fFontFallBackIndex >= 0) then
+  begin
+    fallback := fDoc.fCanvas.SetFont('', 0, fStyle, -1,
+      fDoc.fFontFallBackIndex) as TPdfFontTrueType;
+    result := fallback.GetWideCharWidth(aWideChar);
+    if (result <> 0) or
+       not fallback.WideCharMissing(aWideChar) then
+      exit;
+  end;
+  result := DEFAULT_PDF_WIDTH;
+end;
+
+function TPdfFontTrueType.GetAnsiCharWidth(const AText: PdfString;
+  APos: integer): integer;
+begin
+  result := NextAnsiCharWidth(AText, APos); // APos is a copy
+end;
+
+function TPdfFontTrueType.NextAnsiCharWidth(const AText: PdfString;
+  var APos: integer): integer;
+var
+  p: PAnsiChar;
+  n: integer;
+  w: array[0..3] of WideChar;
+begin
+  if fUnicode then // only the WinAnsi font has fWinAnsiWidth[]
+    result := WinAnsiFont.NextAnsiCharWidth(AText, APos)
+  else if (fDoc.fCharSet = ANSI_CHARSET) or
+          (AText[APos] < #128) then
+  begin
+    result := inherited GetAnsiCharWidth(AText, APos);
+    inc(APos);
+  end
+  else
+  begin
+    p := PAnsiChar(pointer(AText)) + APos - 1;
+    n := windows.CharNextExA(fDoc.fCodePage, p, 0) - p;
+    fDoc.Engine.AnsiBufferToUnicode(@w, p, n);
+    result := GetShownCharWidth(w[0]);
+    inc(APos, n);
   end;
 end;
 
@@ -6738,6 +6770,24 @@ begin
   {%H-}PStrLen(PtrUInt(ttf) - _STRLEN)^ := PtrUInt(d) - PtrUInt(ttf); // resize
 end;
 
+// the index of the selected font in its .ttc collection, for CreateFontPackage
+// - table 0 of GetFontData() starts at this font, but TTCF_TABLE at the file
+// header: their sizes differ by the font offset, which is stored in the header
+function GetTtcIndex(DC: HDC; const Ttf: PdfString): word;
+var
+  p: PCardinalArray;
+  i: PtrInt;
+begin
+  result := 0;
+  p := pointer(Ttf);
+  if p[0] <> TTCF_TABLE then
+    exit; // a regular .ttf file
+  i := IntegerScanIndex(@p[3], MinPtrInt(bswap32(p[2]), length(Ttf) shr 2 - 3),
+    bswap32(cardinal(length(Ttf)) - windows.GetFontData(DC, 0, 0, nil, 0)));
+  if i > 0 then
+    result := i;
+end;
+
 procedure TPdfFontTrueType.PrepareForSaving;
 var
   c: AnsiChar;
@@ -6756,9 +6806,7 @@ var
   used: TSortedWordArray;
   uniflags: word;  // For CreateFontPackage
   {$endif USE_UNISCRIBE}
-  ttcIndex: word; // For CreateFontPackage
   tableTag: LongWord;
-  ttcNumFonts: LongWord;
 begin
   str := TMemoryStream.Create;
   WR := TPdfWrite.Create(fDoc, str);
@@ -6786,17 +6834,13 @@ begin
         fLastChar := WinAnsiFont.fUsedWide[n - 1].Glyph;
       end;
       font.AddItem('DW', WinAnsiFont.fDefaultWidth);
-      if (fDoc.fPdfA <> pdfaNone) or
-         not WinAnsiFont.fFixedWidth then
-      begin
-        WR.Add('['); // fixed width will use /DW value
-        // WinAnsiFont.fUsedWide[] contains glyphs used by ShowText
-        for i := 0 to n - 1 do
-          with WinAnsiFont.fUsedWide[i] do
-            if Used <> 0 then
-              WR.Add(Glyph).Add('[').Add(Width).Add(']');
-        font.AddItem('W', TPdfRawText.Create(WR.Add(']').ToPdfString));
-      end;
+      WR.Add('[');
+      // WinAnsiFont.fUsedWide[] contains glyphs used by ShowText
+      for i := 0 to n - 1 do
+        with WinAnsiFont.fUsedWide[i] do
+          if Used <> 0 then
+            WR.Add(Glyph).Add('[').Add(Width).Add(']');
+      font.AddItem('W', TPdfRawText.Create(WR.Add(']').ToPdfString));
       font.AddItem('FontDescriptor', WinAnsiFont.fFontDescriptor);
       fDoc.fXRef.AddObject(font);
       // create and associate DescendantFonts array
@@ -6878,18 +6922,6 @@ begin
         if ttfSize <> GDI_ERROR then
         begin
           // Yes, the font is in a .ttc collection
-          // find out how many fonts are included in the collection
-          if windows.GetFontData(
-               fDoc.fDC, TTCF_TABLE, 8, @ttcNumFonts, 4) <> GDI_ERROR then
-            ttcNumFonts := bswap32(ttcNumFonts)
-          else
-            ttcNumFonts := 1;
-          // we need to find out the index of the font within the ttc collection
-          // (this is not easy, so GetTtcIndex uses lookup on known ttc fonts)
-          if (ttcNumFonts < 2) or
-             not GetTtcIndex(fDoc.fTrueTypeFonts[fTrueTypeFontsIndex - 1],
-               ttcIndex, ttcNumFonts) then
-            ttcIndex := 0;
           {$ifdef USE_UNISCRIBE}
           uniflags := TTFCFP_FLAGS_SUBSET or TTFCFP_FLAGS_TTC;
           {$endif USE_UNISCRIBE}
@@ -6901,7 +6933,6 @@ begin
           {$ifdef USE_UNISCRIBE}
           uniflags := TTFCFP_FLAGS_SUBSET;
           {$endif USE_UNISCRIBE}
-          ttcIndex := 0;
           tableTag := 0;
         end;
         if ttfSize <> GDI_ERROR then
@@ -6924,7 +6955,7 @@ begin
                 for i := 0 to count - 1 do
                   used.Add(Values[i]);
               if CreateFontPackage(pointer(ttf), ttfSize, subdata, submem,
-                subsize, uniflags, ttcIndex, TTFMFP_SUBSET, 0,
+                subsize, uniflags, GetTtcIndex(fDoc.fDC, ttf), TTFMFP_SUBSET, 0,
                 TTFCFP_MS_PLATFORMID, TTFCFP_DONT_CARE, pointer(used.Values),
                 used.Count, @lpfnAllocate, @lpfnReAllocate, @lpfnFree, nil) = 0 then
               begin
@@ -7273,6 +7304,9 @@ begin
   fUseOutlines := AUseOutlines;
   fUseFontFallBack := true;
   fFontFallBackIndex := GetTrueTypeFontIndex('Arial Unicode MS');
+  if (fFontFallBackIndex < 0) and
+     (fCharSet in ASIAN_CHARSETS) then // e.g. SimSun or MS PGothic
+    fFontFallBackIndex := GetTrueTypeFontIndex(CharSetFontName(fDC, fCharSet));
   if fFontFallBackIndex < 0 then // would handle at least greek/hebrew/cyrillic
     fFontFallBackIndex := GetTrueTypeFontIndex('Lucida Sans Unicode');
   if fFontFallBackIndex < 0 then
@@ -8647,6 +8681,39 @@ begin
   fSaveAtTheEnd := true;
 end;
 
+procedure TPdfPage.SaveTextState;
+begin
+  if fSavedCount = length(fSaved) then
+    SetLength(fSaved, NextGrow(fSavedCount));
+  with fSaved[fSavedCount] do
+  begin
+    Font := fFont;
+    FontSize := fFontSize;
+    CharSpace := fCharSpace;
+    WordSpace := fWordSpace;
+    HorizontalScaling := fHorizontalScaling;
+    Leading := fLeading;
+  end;
+  inc(fSavedCount);
+end;
+
+procedure TPdfPage.RestoreTextState;
+begin
+  if fSavedCount = 0 then
+    exit; // GRestore without GSave
+  dec(fSavedCount);
+  with fSaved[fSavedCount] do
+  begin
+    if Font <> nil then
+      fFont := Font; // no font yet: FontSize is 0, so SetPdfFont will set it
+    fFontSize := FontSize;
+    fCharSpace := CharSpace;
+    fWordSpace := WordSpace;
+    fHorizontalScaling := HorizontalScaling;
+    fLeading := Leading;
+  end;
+end;
+
 function TPdfPage.GetPageHeight: integer;
 begin
   result := TPdfNumber(fMediaBox.Items[3]).Value;
@@ -8680,7 +8747,7 @@ begin
   while i <= Length(Text) do
   begin
     ch := Text[i];
-    w := fFont.GetAnsiCharWidth(Text, i) * fFontSize / 1000;
+    w := fFont.NextAnsiCharWidth(Text, i) * fFontSize / 1000;
     if (fHorizontalScaling <> 0) and
        (fHorizontalScaling <> 100) then
       w := w * fHorizontalScaling / 100;
@@ -8690,15 +8757,11 @@ begin
       w := 0;
     if (ch = ' ') and
        (fWordSpace > 0) and
-       (i <> Length(Text)) then
+       (i <= Length(Text)) then
       w := w + fWordSpace;
     tot := tot + w;
     if tot > Width then
       Break;
-    if SysLocale.FarEast then
-      i := NextCharIndex(Text, i)
-    else
-      inc(i);
     result := i;
   end;
 end;
@@ -8776,7 +8839,7 @@ begin
   while i <= Length(Text) do
   begin
     ch := Text[i];
-    w := fFont.GetAnsiCharWidth(Text, i) * fFontSize / 1000;
+    w := fFont.NextAnsiCharWidth(Text, i) * fFontSize / 1000;
     if (fHorizontalScaling <> 0) and
        (fHorizontalScaling <> 100) then
       w := w * fHorizontalScaling / 100;
@@ -8786,13 +8849,9 @@ begin
       w := 0;
     if (ch = ' ') and
        (fWordSpace > 0) and
-       (i <> Length(Text)) then
+       (i <= Length(Text)) then
       w := w + fWordSpace;
     result := result + w;
-    if SysLocale.FarEast then
-      i := NextCharIndex(Text, i)
-    else
-      inc(i);
   end;
   result := result - fCharSpace;
 end;
@@ -9109,7 +9168,10 @@ begin
     end;
   end;
   if ACharSet < 0 then
-    ACharSet := fDoc.CharSet; // force the current PDF Document charset
+    if fDoc.fCharSet in ASIAN_CHARSETS then
+      ACharSet := DEFAULT_CHARSET // so that GDI does select AName
+    else
+      ACharSet := fDoc.fCharSet; // force the current PDF Document charset
   result := fDoc.GetRegisteredTrueTypeFont(ndx + 1, AStyle, ACharSet);
   if result = nil then
   begin
@@ -9232,7 +9294,22 @@ var
 
   procedure ShowTextClip(txt: PdfString; w: single);
   begin
-    ShowText(copy(txt, 1, MeasureText(txt, w))); // simple clipping
+    // simple clipping: MeasureText() is the index of the first char to remove
+    // - with no CharSpace after the last one, and 0.01 for the rounding errors
+    ShowText(copy(txt, 1, MeasureText(txt, w + fPage.CharSpace + 0.01) - 1));
+  end;
+
+  function TooWide(const line: PdfString): boolean;
+  var
+    n: PtrInt;
+  begin
+    // xp has no CharSpace after each word: measure the whole line, without its
+    // last space (or CRLF) which is not visible
+    n := Length(line);
+    while (n > 0) and
+          (line[n] <= ' ') do
+      dec(n);
+    result := TextWidth(copy(line, 1, n)) > ARect.Right - ARect.Left + 0.01;
   end;
 
 begin
@@ -9262,7 +9339,10 @@ begin
     s1 := GetNextWord(txt, i);
     w := TextWidth(s1);
     xp2 := xp + w;
-    if (WordWrap and (xp2 > ARect.Right)) or
+    if (WordWrap and
+        ((xp2 > ARect.Right) or
+         ((fPage.CharSpace > 0) and
+          TooWide(s2 + s1)))) or
        newline then
     begin
       if s2 <> '' then
@@ -9340,14 +9420,18 @@ end;
 
 procedure TPdfCanvas.GSave;
 begin
-  if fContents <> nil then
-    fContents.Writer.Add('q'#10);
+  if fContents = nil then
+    exit;
+  fContents.Writer.Add('q'#10);
+  fPage.SaveTextState;
 end;
 
 procedure TPdfCanvas.GRestore;
 begin
-  if fContents <> nil then
-    fContents.Writer.Add('Q'#10);
+  if fContents = nil then
+    exit;
+  fContents.Writer.Add('Q'#10);
+  fPage.RestoreTextState;
 end;
 
 procedure TPdfCanvas.ConcatToCTM(a, b, c, d, e, f: single; Decimals: cardinal);
@@ -9696,48 +9780,22 @@ end;
 function TPdfCanvas.UnicodeTextWidth(PW: PWideChar): single;
 var
   s: PdfString;
-  i, w, w2: integer;
-  fallback: TPdfFontTrueType;
+  i, w: integer;
 begin
   w := 0;
   if PW <> nil then
     if fPage.fFont.FTrueTypeFontsIndex = 0 then
     begin
       fDoc.Engine.UnicodeBufferToAnsiVar(PW, StrLenW(PW), s);
-      i := 1;
-      while i <= length(s) do
-      begin // loop is MBCS ready
+      for i := 1 to length(s) do // the standard fonts are WinAnsi only
         inc(w, fPage.fFont.GetAnsiCharWidth(s, i));
-        if SysLocale.FarEast then
-          i := NextCharIndex(s, i)
-        else
-          inc(i);
-      end;
     end
     else
-      with TPdfFontTrueType(fPage.fFont).WinAnsiFont do
-        while PW^ <> #0 do
-        begin
-          w2 := GetWideCharWidth(PW^);
-          // 0 is also the advance of a combining mark: only a glyph the font
-          // lacks is measured in the fallback font, or as DEFAULT_PDF_WIDTH
-          if (w2 = 0) and
-             WideCharMissing(PW^) then
-            if (fDoc.fUseFontFallBack) and
-               (fDoc.fFontFallBackIndex >= 0) then
-            begin
-              fallback := SetFont('', fPage.FontSize, fStyle, -1,
-                fDoc.fFontFallBackIndex) as TPdfFontTrueType;
-              w2 := fallback.GetWideCharWidth(PW^);
-              if (w2 = 0) and
-                 fallback.WideCharMissing(PW^) then
-                w2 := DEFAULT_PDF_WIDTH;
-            end
-            else
-              w2 := DEFAULT_PDF_WIDTH;
-          inc(w, w2);
-          inc(PW);
-        end;
+      while PW^ <> #0 do
+      begin
+        inc(w, TPdfFontTrueType(fPage.fFont).GetShownCharWidth(PW^));
+        inc(PW);
+      end;
   result := (w * fPage.fFontSize) / 1000;
 end;
 

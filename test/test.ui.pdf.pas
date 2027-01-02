@@ -28,6 +28,8 @@ uses
 type
   /// regression tests for mormot.ui.pdf
   TTestUiPdf = class(TSynTestCase)
+  protected
+    procedure FontHashes(CodePage: integer);
   published
     procedure FontEmbeddingAndHashValidation;
     procedure MetafileRenderingAndOrientation;
@@ -117,7 +119,7 @@ uses
 const
   FIXED_DATE = 40339.803675; // forced date to have the exact same Hash32 value
 
-procedure TTestUiPdf.FontEmbeddingAndHashValidation;
+procedure TTestUiPdf.FontHashes(CodePage: integer);
 var
   pdf: TPdfDocument;
   MS: TMemoryStream;
@@ -131,7 +133,7 @@ const
   Name: array[boolean] of PDFString = ('Arial', 'Helvetica');
 begin
   MS := TMemoryStream.Create;
-  pdf := TPdfDocument.Create;
+  pdf := TPdfDocument.Create(false, CodePage);
   try
     for embed := false to true do
     begin
@@ -169,6 +171,17 @@ begin
   end;
 end;
 
+procedure TTestUiPdf.FontEmbeddingAndHashValidation;
+const
+  // system code page, western, and those where Arial has no such charset
+  CODEPAGES: array[0..6] of integer = (0, 1252, 874, 932, 936, 949, 950);
+var
+  i: PtrInt;
+begin
+  for i := 0 to high(CODEPAGES) do
+    FontHashes(CODEPAGES[i]);
+end;
+
 procedure TTestUiPdf.SimplePDFCreation;
 var
   Pdf: TPdfDocument;
@@ -201,6 +214,58 @@ end;
 procedure TTestUiPdf.TextInsertion;
 const
   EXPECTED_TEXT = 'Hello from mORMot PDF';
+
+  // the PDF strings of each line, in a rectangle as wide as Fit plus Delta
+  function Lines(const Text, Fit: RawUtf8; CharSpace, Delta: single): RawUtf8;
+  var
+    pdf: TPdfDocument;
+    s: RawUtf8;
+    i, j: PtrInt;
+  begin
+    result := '';
+    pdf := TPdfDocument.Create(false, 1252);
+    try
+      pdf.AddPage;
+      pdf.Canvas.SetFont('Arial', 10, []);
+      pdf.Canvas.SetCharSpace(CharSpace);
+      pdf.Canvas.MultilineTextRect(PdfRect(20, 700,
+        20 + pdf.Canvas.TextWidth(Fit) + Delta, 600), Text, true);
+      s := pdf.Canvas.Contents.Writer.ToPdfString;
+    finally
+      pdf.Free;
+    end;
+    i := PosEx('(', s);
+    while i > 0 do
+    begin
+      j := PosEx(')', s, i);
+      Append(result, copy(s, i, j - i + 1));
+      i := PosEx('(', s, j);
+    end;
+  end;
+
+  procedure Multiline(CharSpace: single);
+  const
+    CLIP: RawUtf8 = 'ABCDEFGH';
+    WRAP: RawUtf8 = 'IJ KL MN OP QR ST UV';
+  var
+    i: PtrInt;
+    first: RawUtf8;
+  begin
+    for i := 1 to length(CLIP) do
+    begin
+      first := copy(CLIP, 1, i);
+      CheckEqual(Lines(CLIP, first, CharSpace, 0), Join(['(', first, ')']));
+    end;
+    CheckEqual(Lines(WRAP, WRAP, CharSpace, -1), '(IJ KL MN OP QR ST )(UV)');
+    if CharSpace > 0 then
+      for i := 4 to 6 do // the space after the last word is not visible
+      begin
+        first := copy(WRAP, 1, i * 3 - 1);
+        CheckEqual(Lines(WRAP, first, CharSpace, 0),
+          Join(['(', first, ')(', copy(WRAP, i * 3 + 1, 20), ')']));
+      end;
+  end;
+
 var
   Pdf: TPdfDocumentGdi;
   PdfStream: TMemoryStream;
@@ -230,6 +295,8 @@ begin
   finally
     PdfStream.Free;
   end;
+  Multiline(0);
+  Multiline(2.8);
 end;
 
 const
@@ -620,6 +687,37 @@ begin
 end;
 
 procedure TTestUiPdf.UnicodeWidth;
+
+  procedure FallBackFont;
+  const
+    // two characters of Arial, then a math symbol it does not have
+    TXT: array[0..3] of WideChar = (
+      WideChar($0414), WideChar($0430), WideChar($2200), #0);
+  var
+    pdf: TPdfDocument;
+    s, font: RawUtf8;
+    i: PtrInt;
+  begin
+    pdf := TPdfDocument.Create(false, 1252);
+    try
+      pdf.AddPage;
+      font := pdf.Canvas.SetFont('Arial', 10, []).ShortCut;
+      pdf.Canvas.TextOutW(20, 700, @TXT);
+      pdf.Canvas.TextOut(20, 650, 'next');
+      s := pdf.Canvas.Contents.Writer.ToPdfString;
+    finally
+      pdf.Free;
+    end;
+    i := PosEx(' Tf'#10, s, PosEx('> Tj', s));
+    Check((i > 0) and (s[i + 4] = '<'), 'string in the fallback font');
+    i := PosEx('(next)', s);
+    while (i > 0) and
+          (s[i] <> '/') do
+      dec(i);
+    Check((i > 0) and (copy(s, i + 1, length(font) + 1) = font + ' '),
+      'the next text is in Arial');
+  end;
+
 var
   pdf: TPdfDocument;
   w: array[0..1] of WideChar;
@@ -638,6 +736,7 @@ begin
   finally
     pdf.Free;
   end;
+  FallBackFont;
 end;
 
 procedure TTestUiPdf.EscapeBackspace;
@@ -700,6 +799,39 @@ end;
 {$endif NO_USE_PDFSECURITY}
 
 procedure TTestUiPdf.WinAnsiToUnicodeBlocks;
+
+  procedure SymbolFont(CodePage: integer; const Name: RawUtf8;
+    Symbol, AsText: word); // two code points of the same glyph
+  var
+    pdf: TPdfDocument;
+    w: array[0..1] of WideChar;
+    s, glyph: RawUtf8;
+    i, j: PtrInt;
+  begin
+    pdf := TPdfDocument.Create(false, CodePage);
+    try
+      pdf.AddPage;
+      if pdf.Canvas.SetFont(Name, 10, [], SYMBOL_CHARSET).Name <> Name then
+      begin
+        CheckUtf8(true, 'no %', [Name]);
+        exit;
+      end;
+      w[1] := #0;
+      w[0] := WideChar(Symbol);
+      pdf.Canvas.TextOutW(20, 700, @w);
+      w[0] := WideChar(AsText);
+      pdf.Canvas.TextOutW(40, 700, @w);
+      s := pdf.Canvas.Contents.Writer.ToPdfString;
+    finally
+      pdf.Free;
+    end;
+    i := PosEx('> Tj', s);
+    j := PosEx('> Tj', s, i + 1);
+    glyph := copy(s, i - 4, 4);
+    CheckUtf8((i > 4) and (j > 0) and (glyph <> '0000') and
+      (copy(s, j - 4, 4) = glyph), '% in %', [Name, CodePage]);
+  end;
+
 var
   pdf: TPdfDocument;
   txt: PdfString;
@@ -736,6 +868,11 @@ begin
     p := PosEx(' beginbfchar', s, p + 1);
   end;
   Check(blocks > 1, 'the WinAnsi /ToUnicode needs several blocks');
+  // not the first byte of a MBCS character
+  SymbolFont(936, 'Wingdings', $f0fc, $fc);
+  SymbolFont(950, 'Wingdings', $f0fc, $fc);
+  SymbolFont(932, 'Symbol', $f0b7, $ff77);
+  SymbolFont(1251, 'Wingdings', $f088, $20ac); // as in this code page
 end;
 
 procedure TTestUiPdf.OutlineBeforePage;
@@ -857,6 +994,66 @@ end;
 procedure TTestUiPdf.RasterFontCache;
 const
   UNKNOWN = 'No Such mORMot Font';
+  // a circle Arial and Tahoma have, then a character of both GBK and Big5
+  TXT: array[0..2] of WideChar = (WideChar($25cf), WideChar($4e2d), #0);
+
+  procedure ChineseFallBack;
+  const
+    NAMES: array[0..3] of RawUtf8 = ('Arial', 'Tahoma', 'Wingdings', UNKNOWN);
+    SIMSUN: array[0..1] of WideChar = (WideChar($5b8b), WideChar($4f53));
+  var
+    pdf: TPdfDocumentAccess;
+    s: RawByteString;
+    i: PtrInt;
+  begin
+    pdf := TPdfDocumentAccess.Create(false, 936);
+    try
+      if (pdf.GetTrueTypeFontIndex('SimSun') < 0) and
+         (pdf.GetTrueTypeFontIndex(RawUnicodeToUtf8(@SIMSUN, 2)) < 0) then
+      begin
+        Check(true, 'no SimSun');
+        exit;
+      end;
+      pdf.GeneratePdf15File := false;
+      pdf.CompressionMethod := cmNone;
+      pdf.AddPage;
+      for i := 0 to high(NAMES) do
+      begin
+        pdf.Canvas.SetFont(NAMES[i], 1000, []);
+        CheckEqual(round(pdf.Canvas.UnicodeTextWidth(@TXT[1])), 1000, NAMES[i]);
+        pdf.Canvas.TextOutW(20, 700, @TXT);
+      end;
+      s := SavedPdf(pdf);
+    finally
+      pdf.Free;
+    end;
+    // Arial shows the circle only, then another string is in the fallback font
+    i := PosEx(' Tf'#10, s, PosEx('> Tj', s));
+    Check((i > 0) and (s[i + 4] = '<'), 'string after Arial');
+    Check(PosEx('0000> Tj', s) = 0, 'missing glyph');
+  end;
+
+  procedure Big5;
+  var
+    pdf: TPdfDocument;
+    s: RawByteString;
+  begin
+    pdf := TPdfDocument.Create(false, 950);
+    try
+      CheckEqual(pdf.CharSet, CHINESEBIG5_CHARSET, 'Big5');
+      pdf.GeneratePdf15File := false;
+      pdf.CompressionMethod := cmNone;
+      pdf.AddPage;
+      pdf.Canvas.SetFont('Arial', 10, []);
+      pdf.Engine.UnicodeBufferToAnsiVar(@TXT[1], 1, s);
+      pdf.Canvas.TextOut(20, 700, s);
+      s := SavedPdf(pdf);
+    finally
+      pdf.Free;
+    end;
+    Check(PosEx('> Tj', s) > 0, 'PdfString is Big5, not WinAnsi');
+  end;
+
 var
   pdf: TPdfDocument;
   form: TPdfFormWithCanvas;
@@ -882,6 +1079,8 @@ begin
   finally
     pdf.Free;
   end;
+  ChineseFallBack; // the default fallback should have Chinese characters
+  Big5;
 end;
 
 procedure TTestUiPdf.NewDocRenewsKey;
@@ -1046,6 +1245,39 @@ begin
 end;
 
 procedure TTestUiPdf.ZeroAdvanceMeasured;
+
+  procedure SameWidth(CodePage: integer; Standard: boolean;
+    const Chars: array of word; Expected: integer);
+  var
+    pdf: TPdfDocument;
+    u: SynUnicode;
+    s: PdfString;
+    w: single;
+    i: integer;
+  begin
+    SetString(u, PWideChar(@Chars[0]), length(Chars));
+    pdf := TPdfDocument.Create(false, CodePage);
+    try
+      pdf.StandardFontsReplace := Standard;
+      pdf.Engine.UnicodeBufferToAnsiVar(pointer(u), length(u), s);
+      pdf.AddPage;
+      pdf.Canvas.SetFont('Arial', 1000, [], DEFAULT_CHARSET);
+      for i := 1 to 2 do
+      begin
+        w := pdf.Canvas.UnicodeTextWidth(pointer(u));
+        if Expected <> 0 then
+          CheckEqual(round(w), Expected);
+        CheckSame(pdf.Canvas.TextWidth(s), w, 1E-3, 'as displayed');
+        CheckEqual(pdf.Canvas.MeasureText(s, w + 0.1), length(s) + 1);
+        CheckEqual(pdf.Canvas.MeasureText(s, w - 0.1),
+          length(s) - ord(CodePage = 936), 'index of the last character');
+        pdf.Canvas.TextOut(20, 700, s); // now with the associated Unicode font
+      end;
+    finally
+      pdf.Free;
+    end;
+  end;
+
 var
   pdf: TPdfDocument;
   w: array[0..2] of WideChar;
@@ -1062,9 +1294,22 @@ begin
     w[2] := #0;
     w2 := pdf.Canvas.UnicodeTextWidth(@w);
     CheckSame(w1, w2, 1E-6, 'a combining mark adds no width');
+    w[0] := WideChar($2200); // a math symbol Arial does not have
+    w[1] := #0;
+    w1 := pdf.Canvas.UnicodeTextWidth(@w);
+    pdf.UseFontFallBack := false;
+    CheckSame(pdf.Canvas.UnicodeTextWidth(@w), 6, 1E-6, 'default width');
+    pdf.Canvas.SetFont(StringToUtf8(pdf.FontFallBackName), 10, []);
+    w2 := pdf.Canvas.UnicodeTextWidth(@w);
+    CheckSame(w1, w2, 1E-6, 'width in the fallback font');
   finally
     pdf.Free;
   end;
+  // whatever the system code page is
+  SameWidth(1252, true, [$e9, ord('t'), $e9], 1390);
+  SameWidth(1252, false, [$e9, ord('t'), $e9], 1390);
+  SameWidth(1251, false, [ord('i'), $0416, $0438], 1704);
+  SameWidth(936, false, [ord('i'), $4e2d, $6587], 0);
 end;
 
 procedure TTestUiPdf.ReducedFontChecksum;
@@ -2075,9 +2320,12 @@ begin
     code page is not 1252, the code page everywhere }
   CheckEqual(StockFontCodePage(ANSI_VAR_FONT), 1252, 'ANSI_VAR_FONT');
   CheckEqual(StockFontCodePage(ANSI_FIXED_FONT), 1252, 'ANSI_FIXED_FONT');
-  CheckEqual(StockFontCodePage(OEM_FIXED_FONT), CP_OEMCP, 'OEM_FIXED_FONT');
+  // OEM_CHARSET, or the charset of an East Asian system
+  Check((StockFontCodePage(OEM_FIXED_FONT) = CP_OEMCP) or
+        (StockFontCodePage(OEM_FIXED_FONT) = GetOEMCP), 'OEM_FIXED_FONT');
   CheckEqual(FontCharSetCodePage(DEFAULT_CHARSET), CP_ACP, 'DEFAULT_CHARSET');
   CheckEqual(FontCharSetCodePage(GREEK_CHARSET), 1253, 'GREEK_CHARSET');
+  CheckEqual(FontCharSetCodePage(CHINESEBIG5_CHARSET), 950, 'BIG5');
   CheckEqual(StockFontCodePage(BLACK_BRUSH), CP_ACP, 'no font');
 end;
 
@@ -2224,12 +2472,66 @@ end;
 
 procedure TTestUiPdf.ReducedFontSearchFields;
 {$ifndef NO_USE_UNISCRIBE}
+
+  procedure InCollection(const Name: RawUtf8); // from a .ttc file
+  const
+    TE: array[0..1] of WideChar = (WideChar($30c6), #0); // a katakana
+  var
+    pdf: TPdfDocumentAccess;
+    s: RawByteString;
+    font, loca, i: PtrInt;
+    glyph: word;
+
+    function Table(const Tag: RawByteString): PtrInt; // its position in s
+    begin
+      result := PosEx(Tag, s, font); // listed before any table content
+      if result > 0 then
+        result := font + PtrInt(bswap32(PCardinal(@s[result + 8])^));
+    end;
+
+  begin
+    pdf := TPdfDocumentAccess.Create(false, 1252);
+    try
+      if pdf.GetTrueTypeFontIndex(Name) < 0 then
+      begin
+        CheckUtf8(true, 'no %', [Name]);
+        exit;
+      end;
+      pdf.GeneratePdf15File := false;
+      pdf.CompressionMethod := cmNone;
+      pdf.EmbeddedTtf := true;
+      pdf.AddPage;
+      pdf.Canvas.SetFont(Name, 10, [], DEFAULT_CHARSET);
+      pdf.Canvas.TextOutW(20, 700, @TE);
+      s := SavedPdf(pdf);
+    finally
+      pdf.Free;
+    end;
+    // the embedded subset should have the outline of the glyph which is shown
+    i := PosEx('> Tj', s);
+    font := PosEx('stream'#10, s, PosEx('/Length1 ', s)) + 7;
+    loca := Table('loca');
+    if not Check((i > 4) and
+                 HexDisplayToBin(@s[i - 4], @glyph, SizeOf(glyph)) and
+                 (glyph <> 0) and
+                 (loca > 0), 'tables') then
+      exit;
+    i := 4;
+    if s[Table('head') + 51] = #0 then
+      i := 2; // indexToLocFormat of 16-bit offsets
+    inc(loca, glyph * i);
+    CheckUtf8(not CompareMem(@s[loca], @s[loca + i], i),
+      'outline in %', [Name]);
+  end;
+
 var
   pdf: TPdfDocument;
   s: RawByteString;
   hex: RawUtf8;
   p: integer;
 begin
+  InCollection('MS PGothic');
+  InCollection('Yu Gothic UI');
   { ReduceTTF wrote the binary search fields of ten tables whatever their
     number: Mongolian Baiti has no 'cvt ', its subset keeps nine tables }
   pdf := TPdfDocument.Create;
@@ -2598,6 +2900,42 @@ var
     DeleteObject(rgn);
   end;
 
+  procedure TextState; // Q restores the font and the spacing too
+  var
+    pdf: TPdfDocument;
+    page: TPdfPage;
+    arial: TPdfFont;
+    s: RawUtf8;
+    k: integer;
+  begin
+    pdf := TPdfDocument.Create(false, 1251);
+    try
+      pdf.AddPage;
+      page := pdf.Canvas.Page;
+      arial := pdf.Canvas.SetFont('Arial', 10, []);
+      pdf.Canvas.GSave;
+      pdf.Canvas.SetFont('Arial', 20, [pfsBold]);
+      pdf.Canvas.SetCharSpace(1);
+      pdf.Canvas.SetWordSpace(2);
+      pdf.Canvas.SetHorizontalScaling(90);
+      pdf.Canvas.SetLeading(30);
+      pdf.Canvas.GRestore;
+      Check((page.Font = arial) and
+            (page.FontSize = 10) and
+            (page.CharSpace = 0) and
+            (page.WordSpace = 0) and
+            (page.HorizontalScaling = 0) and
+            (page.Leading = 0), 'GRestore');
+      for k := 1 to 2 do // two Cyrillic letters, clipped
+        pdf.Canvas.TextRect(PdfRect(20, 700, 120, 680), BinaryOf([$c6, $e8]),
+          paLeftJustify, true);
+      s := pdf.Canvas.Contents.Writer.ToPdfString;
+    finally
+      pdf.Free;
+    end;
+    CheckEqual(CountOccurrences(' Tf'#10'<', s), 2, 'the Unicode font of each');
+  end;
+
 begin
   { EMR_RESTOREDC kept the clip of EMR_EXTSELECTCLIPRGN: the inner one stayed
     and its q was left open; the Q of a new clip kept the pen of before }
@@ -2818,6 +3156,8 @@ begin
     'the pen width after Q');
   Check(PosBefore(txt, '(Pen)', ' d'#10) > PosBefore(txt, '(Pen)', #10'Q'#10),
     'the pen dash after Q');
+  Check(PosBefore(txt, '(Pen)', ' Tf'#10) > PosBefore(txt, '(Pen)', #10'Q'#10),
+    'the font after Q');
   CheckEqual(CountOccurrences('q'#10, meta), CountOccurrences('Q'#10, meta),
     'q and Q balanced with SetMetaRgn');
   CheckEqual(OpenBefore(meta, '(Meta)'), 3, 'the meta region kept');
@@ -2845,6 +3185,7 @@ begin
   Check(PosBefore(meta, '(After)', ' re'#10) > PosBefore(meta, '(After)', ' l'#10),
     'a clip after SelectClipPath');
   Check(PosEx(' l'#10'S'#10, two) > 0, 'a line after a path never painted');
+  TextState;
 end;
 
 procedure TTestUiPdf.EmfUnderlineClipped;
@@ -4624,6 +4965,35 @@ begin
 end;
 
 procedure TTestUiPdf.WinAnsiUnhintedWidths;
+
+  procedure FullWidth; // MS Gothic is fixed-width: 500, or 1000 for CJK chars
+  const
+    TXT: array[0..3] of WideChar = ('a', WideChar($d7), WideChar($30c6), #0);
+  var
+    pdf: TPdfDocumentAccess;
+    s: RawByteString;
+  begin
+    pdf := TPdfDocumentAccess.Create(false, 1252);
+    try
+      if pdf.GetTrueTypeFontIndex('MS Gothic') < 0 then
+      begin
+        Check(true, 'MS Gothic not installed');
+        exit;
+      end;
+      pdf.GeneratePdf15File := false;
+      pdf.CompressionMethod := cmNone;
+      pdf.AddPage;
+      pdf.Canvas.SetFont('MS Gothic', 1000, [], DEFAULT_CHARSET);
+      CheckEqual(round(pdf.Canvas.UnicodeTextWidth(@TXT)), 2500, 'measured');
+      pdf.Canvas.TextOutW(20, 700, @TXT);
+      s := SavedPdf(pdf);
+    finally
+      pdf.Free;
+    end;
+    Check(PosEx(' 1000 ]', s) > 0, 'WinAnsi /Widths');
+    Check(PosEx('[1000]', s) > 0, 'Unicode /W');
+  end;
+
 var
   pdf: TPdfDocumentAccess;
   s: RawByteString;
@@ -4660,6 +5030,7 @@ begin
   finally
     pdf.Free;
   end;
+  FullWidth;
 end;
 
 {$else}
